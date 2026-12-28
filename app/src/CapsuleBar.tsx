@@ -67,7 +67,6 @@ export function CapsuleBar() {
       nextCaption: string;
       nextFontPx: number;
       hasConfirm: boolean;
-      hasElevButton: boolean;
       isHandsFree: boolean;
       orbPillKind: 'none' | 'muted' | 'wake';
       protectionMessage: string | null;
@@ -104,16 +103,15 @@ export function CapsuleBar() {
 
       if (hasCaption) {
         const estChars = Math.min(opts.nextCaption.length, 32);
-        const extraCtrlW = opts.hasElevButton ? 132 : 0;
         const capW = Math.max(
-          300 + extraCtrlW,
-          Math.min(780, estChars * opts.nextFontPx * 1.05 + 150 + extraCtrlW),
+          300,
+          Math.min(780, estChars * opts.nextFontPx * 1.05 + 150),
         );
         const lines = Math.max(
           1,
           Math.ceil(
             (opts.nextCaption.length * opts.nextFontPx * 0.98) /
-              Math.max(180, capW - 120 - extraCtrlW),
+              Math.max(180, capW - 120),
           ),
         );
         const capH = Math.ceil(lines * opts.nextFontPx * 1.48 + 30);
@@ -302,16 +300,8 @@ export function CapsuleBar() {
       ? rawProtectionNotice
       : null;
 
-  // Keep backwards-compatible legacy elevation caption ONLY if backend hasn't populated v2.3
-  // `foreground_protection` field; otherwise Item #6 renders the calm frosted notice card cleanly.
-  const hasProtectionField = snap !== null && 'foreground_protection' in snap;
-  const legacyElevWarn =
-    !hasProtectionField &&
-    Boolean(snap?.elevation.foreground_elevated && !snap?.elevation.self_elevated);
   const hasPendingConfirmation = Boolean(snap?.pending_confirmation);
-  const visibleCaption = legacyElevWarn
-    ? `管理员窗口「${snap?.elevation.foreground_title}」需提权操控`
-    : captionText;
+  const visibleCaption = captionText;
 
   const showMutedPill = effectiveMuted;
   const showWakeActivePill =
@@ -335,7 +325,6 @@ export function CapsuleBar() {
       nextCaption: visibleCaption,
       nextFontPx: captionFontPx,
       hasConfirm: hasPendingConfirmation,
-      hasElevButton: legacyElevWarn,
       isHandsFree,
       orbPillKind,
       protectionMessage: activeProtectionNotice?.message ?? null,
@@ -349,7 +338,6 @@ export function CapsuleBar() {
     visibleCaption,
     captionFontPx,
     hasPendingConfirmation,
-    legacyElevWarn,
     isHandsFree,
     orbPillKind,
     activeProtectionNotice,
@@ -547,7 +535,6 @@ export function CapsuleBar() {
     captionText.trim().length > 0 &&
     !captionStreaming &&
     !isSpeaking &&
-    !legacyElevWarn &&
     !hasPendingConfirmation &&
     panel === 'none' &&
     settledForAutoHide &&
@@ -723,7 +710,7 @@ export function CapsuleBar() {
       {visibleCaption && (
         <div
           className="liquid-glass caption-glass"
-          data-closing={captionClosing && !legacyElevWarn ? 'true' : undefined}
+          data-closing={captionClosing ? 'true' : undefined}
           onMouseEnter={() => setIsHoveringCaption(true)}
           onMouseLeave={() => setIsHoveringCaption(false)}
           onWheel={(e) => {
@@ -734,30 +721,12 @@ export function CapsuleBar() {
         >
           <div
             className="caption-text"
-            data-warn={legacyElevWarn}
-            data-streaming={captionStreaming && !legacyElevWarn}
+            data-streaming={captionStreaming}
             style={{ fontSize: `${captionFontPx}px` }}
           >
             {visibleCaption}
-            {captionStreaming && !legacyElevWarn && (
-              <span className="caption-caret" aria-hidden="true" />
-            )}
+            {captionStreaming && <span className="caption-caret" aria-hidden="true" />}
           </div>
-
-          {legacyElevWarn && (
-            <button
-              type="button"
-              className="elevate-btn"
-              title="以管理员身份重启 Antigravity Skydive，以便操控当前管理员窗口"
-              onClick={() => {
-                invoke('relaunch_as_admin').catch((err) => {
-                  setCaptionText(`提权重启失败：${String(err)}`);
-                });
-              }}
-            >
-              一键提权重启
-            </button>
-          )}
 
           <div className="caption-controls">
             <button

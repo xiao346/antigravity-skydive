@@ -3242,17 +3242,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]
 name = "skydive-vision"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
+ "base64 0.22.1",
  "image",
  "serde",
- "serde_json",
  "skydive-protocol",
  "thiserror 2.0.24",
  "tracing",

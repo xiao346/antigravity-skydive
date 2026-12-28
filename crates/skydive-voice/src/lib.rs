@@ -400,7 +400,6 @@ impl VoiceEngine {
 
         let worker = CaptureWorker::spawn(
             self.inner.config.capture.preferred_input_device.clone(),
-            self.inner.config.capture.enable_wasapi_communications_apo,
             Arc::clone(&self.inner.processor),
             Arc::clone(&self.inner.capturing),
             Arc::clone(&self.inner.active_input_device),
@@ -467,7 +466,7 @@ impl VoiceEngine {
             .and_then(|g| g.clone())
     }
 
-    /// Returns the active microphone capture backend name (`"wasapi-communications"` or `"cpal"`).
+    /// Returns the active microphone capture backend name (e.g., `"cpal"`).
     pub fn active_capture_backend(&self) -> Option<String> {
         self.inner
             .active_capture_backend

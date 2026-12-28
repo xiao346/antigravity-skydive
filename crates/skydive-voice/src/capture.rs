@@ -81,10 +81,6 @@ pub struct CaptureConfig {
     pub trim_pad_ms: u32,
     /// Preferred input device name substring (`None` = smart physical mic selection).
     pub preferred_input_device: Option<String>,
-    /// Optional opt-in to Windows WASAPI `AudioCategory_Communications` APO (`false` by default;
-    /// `cpal` raw physical mic capture is the default so vendor Communications APOs never mute
-    /// or narrow user speech).
-    pub enable_wasapi_communications_apo: bool,
 }
 
 impl Default for CaptureConfig {
@@ -99,7 +95,6 @@ impl Default for CaptureConfig {
             trim_threshold_rms: 0.008,
             trim_pad_ms: 160,
             preferred_input_device: None,
-            enable_wasapi_communications_apo: false,
         }
     }
 }
@@ -743,7 +738,6 @@ pub(crate) struct CaptureWorker {
 impl CaptureWorker {
     pub fn spawn(
         preferred_device: Option<String>,
-        enable_wasapi_communications_apo: bool,
         processor: Arc<Mutex<CaptureProcessor>>,
         active_flag: Arc<AtomicBool>,
         active_device_name: Arc<Mutex<Option<String>>>,
@@ -757,13 +751,14 @@ impl CaptureWorker {
         let thread = std::thread::Builder::new()
             .name("skydive-voice-capture".into())
             .spawn(move || {
-                match open_and_run_capture(
+                let mut ready_sent = false;
+                match open_and_run_cpal_capture(
                     preferred_device,
-                    enable_wasapi_communications_apo,
                     processor,
                     Arc::clone(&active_device_name),
                     Arc::clone(&active_backend_name),
                     &ready_tx,
+                    &mut ready_sent,
                     stop_rx,
                     stop_flag_bg,
                 ) {
@@ -1005,57 +1000,6 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device, VoiceErr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn open_and_run_capture(
-    preferred_device: Option<String>,
-    enable_wasapi_communications_apo: bool,
-    processor: Arc<Mutex<CaptureProcessor>>,
-    active_device_name: Arc<Mutex<Option<String>>>,
-    active_backend_name: Arc<Mutex<Option<String>>>,
-    ready_tx: &mpsc::Sender<Result<(), VoiceError>>,
-    stop_rx: mpsc::Receiver<()>,
-    stop_flag: Arc<AtomicBool>,
-) -> Result<(), VoiceError> {
-    let mut ready_sent = false;
-
-    #[cfg(windows)]
-    if enable_wasapi_communications_apo {
-        match wasapi_comms::try_open_and_run(
-            preferred_device.as_deref(),
-            Arc::clone(&processor),
-            Arc::clone(&active_device_name),
-            Arc::clone(&active_backend_name),
-            ready_tx,
-            &mut ready_sent,
-            Arc::clone(&stop_flag),
-        ) {
-            Ok(()) => return Ok(()),
-            Err(reason) => {
-                if stop_flag.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                warn!(
-                    reason = %reason,
-                    "Opt-in WASAPI Communications capture failed/disconnected; falling back seamlessly to self-healing cpal"
-                );
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = enable_wasapi_communications_apo;
-
-    open_and_run_cpal_capture(
-        preferred_device,
-        processor,
-        active_device_name,
-        active_backend_name,
-        ready_tx,
-        &mut ready_sent,
-        stop_rx,
-        stop_flag,
-    )
-}
-
 fn open_cpal_input_stream(
     preferred_device: Option<&str>,
     processor: Arc<Mutex<CaptureProcessor>>,
@@ -1268,368 +1212,6 @@ fn open_and_run_cpal_capture(
 
     debug!("Stopped cpal microphone capture");
     Ok(())
-}
-
-#[cfg(windows)]
-mod wasapi_comms {
-    use super::*;
-    use std::ffi::c_void;
-    use std::ptr::{addr_of, read_unaligned};
-    use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, AudioCategory_Communications, AudioClientProperties,
-        IAudioCaptureClient, IAudioClient2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        AUDCLNT_STREAMOPTIONS_NONE, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    };
-    use windows::Win32::Media::KernelStreaming::{
-        KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
-    };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED, STGM_READ,
-    };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-
-    const WAVE_FORMAT_PCM_TAG: u32 = 1;
-    const WAVE_FORMAT_IEEE_FLOAT_TAG: u32 = 3;
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
-        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-
-    struct ComMtaGuard(bool);
-    impl ComMtaGuard {
-        fn enter() -> Self {
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            Self(hr.is_ok())
-        }
-    }
-    impl Drop for ComMtaGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    struct CoTaskMemGuard(*mut c_void);
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CoTaskMemFree(Some(self.0 as *const c_void)) };
-            }
-        }
-    }
-
-    struct EventHandleGuard(HANDLE);
-    impl Drop for EventHandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum SampleKind {
-        F32,
-        I16,
-    }
-
-    fn device_friendly_name(device: &IMMDevice) -> Option<String> {
-        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
-        let prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
-        let pwstr = unsafe { PropVariantToStringAlloc(&prop) }.ok()?;
-        if pwstr.is_null() {
-            return None;
-        }
-        let s = unsafe { pwstr.to_string().ok() };
-        unsafe { CoTaskMemFree(Some(pwstr.0 as *const c_void)) };
-        s
-    }
-
-    fn select_wasapi_capture_device(
-        enumerator: &IMMDeviceEnumerator,
-        preferred: Option<&str>,
-    ) -> Result<(IMMDevice, String), String> {
-        let default_dev = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-            .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) })
-            .ok();
-        let default_name = default_dev.as_ref().and_then(device_friendly_name);
-
-        let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
-            .map_err(|e| format!("EnumAudioEndpoints(eCapture) failed: {e}"))?;
-        let count = unsafe { collection.GetCount() }
-            .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
-
-        let mut pool: Vec<(IMMDevice, String)> = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            if let Ok(dev) = unsafe { collection.Item(i) } {
-                if let Some(name) = device_friendly_name(&dev) {
-                    pool.push((dev, name));
-                }
-            }
-        }
-
-        let names: Vec<String> = pool.iter().map(|(_, n)| n.clone()).collect();
-        match choose_input_device(default_name.as_deref(), &names, preferred) {
-            Some(InputDeviceChoice::UseDefault) => {
-                if let Some(dev) = default_dev {
-                    let name = default_name.unwrap_or_else(|| "unknown-mic".into());
-                    Ok((dev, name))
-                } else {
-                    pool.into_iter()
-                        .next()
-                        .ok_or_else(|| "no active WASAPI capture endpoint found".into())
-                }
-            }
-            Some(InputDeviceChoice::UseCandidate(idx)) => pool
-                .into_iter()
-                .nth(idx)
-                .ok_or_else(|| "selected WASAPI capture endpoint index out of range".into()),
-            None => Err("no active WASAPI capture endpoint found".into()),
-        }
-    }
-
-    fn parse_mix_format(mix_fmt: *const WAVEFORMATEX) -> Result<(u32, u16, SampleKind), String> {
-        if mix_fmt.is_null() {
-            return Err("GetMixFormat returned null".into());
-        }
-        unsafe {
-            let tag = read_unaligned(addr_of!((*mix_fmt).wFormatTag)) as u32;
-            let channels = read_unaligned(addr_of!((*mix_fmt).nChannels));
-            let sample_rate = read_unaligned(addr_of!((*mix_fmt).nSamplesPerSec));
-            let bits = read_unaligned(addr_of!((*mix_fmt).wBitsPerSample));
-            let cb_size = read_unaligned(addr_of!((*mix_fmt).cbSize));
-
-            if channels == 0 || sample_rate == 0 {
-                return Err("invalid WASAPI mix format (zero rate or channels)".into());
-            }
-
-            let kind = match tag {
-                WAVE_FORMAT_IEEE_FLOAT_TAG if bits == 32 => SampleKind::F32,
-                WAVE_FORMAT_PCM_TAG if bits == 16 => SampleKind::I16,
-                WAVE_FORMAT_EXTENSIBLE if cb_size >= 22 => {
-                    let ext = mix_fmt as *const WAVEFORMATEXTENSIBLE;
-                    let sub_format = read_unaligned(addr_of!((*ext).SubFormat));
-                    if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID && bits == 32 {
-                        SampleKind::F32
-                    } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
-                        SampleKind::I16
-                    } else {
-                        return Err(format!(
-                            "unsupported WAVEFORMATEXTENSIBLE subformat ({bits}-bit)"
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported WASAPI format tag={other} bits={bits}"
-                    ));
-                }
-            };
-
-            Ok((sample_rate, channels, kind))
-        }
-    }
-
-    pub fn try_open_and_run(
-        preferred: Option<&str>,
-        processor: Arc<Mutex<CaptureProcessor>>,
-        active_device_name: Arc<Mutex<Option<String>>>,
-        active_backend_name: Arc<Mutex<Option<String>>>,
-        ready_tx: &mpsc::Sender<Result<(), VoiceError>>,
-        ready_sent: &mut bool,
-        stop_flag: Arc<AtomicBool>,
-    ) -> Result<(), String> {
-        let _com = ComMtaGuard::enter();
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                .map_err(|e| format!("MMDeviceEnumerator init failed: {e}"))?;
-
-        let (device, dev_name) = select_wasapi_capture_device(&enumerator, preferred)?;
-
-        let audio_client: IAudioClient2 =
-            unsafe { device.Activate(CLSCTX_ALL, None) }
-                .map_err(|e| format!("Activate(IAudioClient2) failed: {e}"))?;
-
-        // Enable Windows Voice Communications APO (hardware AEC + AI noise suppression when
-        // provided by Realtek / Intel SST drivers).
-        let props = AudioClientProperties {
-            cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
-            bIsOffload: false.into(),
-            eCategory: AudioCategory_Communications,
-            Options: AUDCLNT_STREAMOPTIONS_NONE,
-        };
-        unsafe { audio_client.SetClientProperties(&props) }
-            .map_err(|e| format!("SetClientProperties(AudioCategory_Communications) failed: {e}"))?;
-
-        let mix_fmt = unsafe { audio_client.GetMixFormat() }
-            .map_err(|e| format!("GetMixFormat failed: {e}"))?;
-        let _fmt_guard = CoTaskMemGuard(mix_fmt as *mut c_void);
-
-        let (in_rate, in_channels, sample_kind) = parse_mix_format(mix_fmt)?;
-
-        unsafe {
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                0,
-                0,
-                mix_fmt,
-                None,
-            )
-        }
-        .map_err(|e| format!("IAudioClient2::Initialize(SHARED|EVENTCALLBACK) failed: {e}"))?;
-
-        let raw_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-            .map_err(|e| format!("CreateEventW failed: {e}"))?;
-        let event = EventHandleGuard(raw_event);
-
-        unsafe { audio_client.SetEventHandle(event.0) }
-            .map_err(|e| format!("SetEventHandle failed: {e}"))?;
-
-        let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
-            .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
-
-        unsafe { audio_client.Start() }.map_err(|e| format!("IAudioClient2::Start failed: {e}"))?;
-
-        info!(
-            device = %dev_name,
-            sample_rate = in_rate,
-            channels = in_channels,
-            format = ?sample_kind,
-            backend = "wasapi-communications",
-            "Starting Windows WASAPI AudioCategory_Communications capture"
-        );
-
-        if let Ok(mut name_guard) = active_device_name.lock() {
-            *name_guard = Some(dev_name);
-        }
-        if let Ok(mut backend_guard) = active_backend_name.lock() {
-            *backend_guard = Some("wasapi-communications".into());
-        }
-
-        if !*ready_sent {
-            let _ = ready_tx.send(Ok(()));
-            *ready_sent = true;
-        }
-
-        let mut resampler =
-            LinearResampler::new(in_rate, in_channels, TARGET_CAPTURE_SAMPLE_RATE);
-        let mut f32_scratch: Vec<f32> = Vec::with_capacity(2048);
-        let mut i16_scratch: Vec<i16> = Vec::with_capacity(2048);
-        let mut runtime_error: Option<String> = None;
-        let mut consecutive_get_buf_errors: u32 = 0;
-
-        while !stop_flag.load(Ordering::Acquire) && runtime_error.is_none() {
-            // Wake immediately on every WASAPI audio buffer event, or check stop_flag every 20ms.
-            unsafe {
-                let _ = WaitForSingleObject(event.0, 20);
-            }
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-
-            loop {
-                let packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
-                    Ok(n) => n,
-                    Err(e) => {
-                        warn!("WASAPI GetNextPacketSize error (falling back to cpal): {e}");
-                        runtime_error = Some(format!("WASAPI GetNextPacketSize failed: {e}"));
-                        break;
-                    }
-                };
-                if packet_frames == 0 {
-                    break;
-                }
-
-                let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                let mut num_frames: u32 = 0;
-                let mut flags: u32 = 0;
-
-                if let Err(e) = unsafe {
-                    capture_client.GetBuffer(
-                        &mut data_ptr,
-                        &mut num_frames,
-                        &mut flags,
-                        None,
-                        None,
-                    )
-                } {
-                    consecutive_get_buf_errors += 1;
-                    warn!(
-                        consecutive_get_buf_errors,
-                        "WASAPI GetBuffer error: {e}"
-                    );
-                    if consecutive_get_buf_errors >= 5 {
-                        runtime_error = Some(format!("WASAPI GetBuffer failed repeatedly: {e}"));
-                    }
-                    break;
-                }
-                consecutive_get_buf_errors = 0;
-
-                let total_samples = (num_frames as usize).saturating_mul(in_channels as usize);
-                let is_silent =
-                    (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
-
-                let pcm_16k = if total_samples == 0 {
-                    Vec::new()
-                } else {
-                    match sample_kind {
-                        SampleKind::F32 => {
-                            f32_scratch.clear();
-                            if is_silent {
-                                f32_scratch.resize(total_samples, 0.0);
-                            } else {
-                                let byte_len = total_samples * 4;
-                                let bytes = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                                f32_scratch.reserve(total_samples);
-                                for &chunk in bytes.as_chunks::<4>().0 {
-                                    f32_scratch.push(f32::from_ne_bytes(chunk));
-                                }
-                            }
-                            resampler.process_interleaved_f32(&f32_scratch)
-                        }
-                        SampleKind::I16 => {
-                            i16_scratch.clear();
-                            if is_silent {
-                                i16_scratch.resize(total_samples, 0);
-                            } else {
-                                let byte_len = total_samples * 2;
-                                let bytes = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                                i16_scratch.reserve(total_samples);
-                                for &chunk in bytes.as_chunks::<2>().0 {
-                                    i16_scratch.push(i16::from_ne_bytes(chunk));
-                                }
-                            }
-                            resampler.process_interleaved_i16(&i16_scratch)
-                        }
-                    }
-                };
-
-                let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
-
-                if !pcm_16k.is_empty() {
-                    if let Ok(mut guard) = processor.lock() {
-                        guard.push_pcm_16k(&pcm_16k);
-                    }
-                }
-            }
-        }
-
-        let _ = unsafe { audio_client.Stop() };
-        debug!("Stopped Windows WASAPI AudioCategory_Communications capture");
-        if let Some(err) = runtime_error {
-            Err(err)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 /// Helper building an `Arc<dyn Fn() + Send + Sync>` barge-in hook for `CaptureProcessor`.

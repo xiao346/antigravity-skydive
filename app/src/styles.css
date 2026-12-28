@@ -308,10 +308,6 @@ body,
   word-break: break-word;
 }
 
-.caption-text[data-warn='true'] {
-  color: #fde68a;
-}
-
 .caption-caret {
   display: inline-block;
   width: 2px;
@@ -331,34 +327,6 @@ body,
   50% {
     opacity: 1;
   }
-}
-
-.elevate-btn {
-  position: relative;
-  z-index: 1;
-  flex-shrink: 0;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid rgba(253, 230, 138, 0.48);
-  background: rgba(245, 158, 11, 0.22);
-  color: #fef3c7;
-  font-size: 12px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease);
-}
-
-.elevate-btn:hover {
-  background: rgba(245, 158, 11, 0.38);
-  border-color: rgba(253, 230, 138, 0.8);
-  color: #ffffff;
-}
-
-.elevate-btn:active {
-  transform: scale(0.95);
 }
 
 /* Quiet hover-revealed naked hairline size controls — collapses to 0 width at rest so text stays dead-center! */

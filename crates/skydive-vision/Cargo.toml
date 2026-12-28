@@ -6,10 +6,9 @@ edition.workspace = true
 [dependencies]
 skydive-protocol.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-base64 = "0.23"
+base64.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [target.'cfg(windows)'.dependencies]
