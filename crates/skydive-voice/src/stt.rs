@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default wall-clock ceiling (ms) for bounded local SenseVoice transcription.
-/// Typical 1–5s utterances complete in ~60–190ms on CPU (`num_threads=2..4`).
-pub const DEFAULT_FAST_STT_TIMEOUT_MS: u64 = 800;
+/// Typical 1–5s utterances complete in ~50–150ms on CPU (`num_threads=2..4`); generous 1500ms
+/// cap ensures longer 8–12s sentences never time out mid-decode.
+pub const DEFAULT_FAST_STT_TIMEOUT_MS: u64 = 1_500;
 
 /// Combined single-pass local STT output containing BOTH the full open transcript and any
 /// matched canonical local fast command.

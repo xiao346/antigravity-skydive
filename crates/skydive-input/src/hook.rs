@@ -536,6 +536,15 @@ mod imp {
     /// pay zero lock contention when a mouse side button is NOT the bound PTT key.
     static LIVE_ACTIVE_PTT_VK: AtomicU32 = AtomicU32::new(VK_RMENU_CODE as u32);
     static LIVE_RECORDING_HOTKEY: AtomicBool = AtomicBool::new(false);
+    static LIVE_PTT_ENGAGED: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    fn sync_ptt_engaged_flag(ptt: &PttStateMachine) {
+        LIVE_PTT_ENGAGED.store(
+            ptt.active || ptt.primary_down || ptt.combo_suppressed,
+            Ordering::Release,
+        );
+    }
 
     #[inline]
     unsafe fn is_vk_down(vk: i32) -> bool {
@@ -562,6 +571,7 @@ mod imp {
         if let Some(lock) = KEYBOARD_HOOK_STATE.get() {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             let eff = st.ptt.set_spec(spec.clone(), already_held);
+            sync_ptt_engaged_flag(&st.ptt);
             st.last_primary_hook_down = None;
             st.pending_clean_alt_up = None;
             if let Some(active) = eff.emit_ptt {
@@ -576,6 +586,7 @@ mod imp {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if recording {
                 let eff = st.ptt.cancel_active();
+                sync_ptt_engaged_flag(&st.ptt);
                 st.last_primary_hook_down = None;
                 st.pending_clean_alt_up = None;
                 if let Some(active) = eff.emit_ptt {
@@ -584,6 +595,7 @@ mod imp {
             } else {
                 let already_held = unsafe { is_vk_down(current_vk as i32) };
                 st.ptt.suppress_if_already_held(already_held);
+                sync_ptt_engaged_flag(&st.ptt);
             }
         }
     }
@@ -700,6 +712,7 @@ mod imp {
                                     && st.ptt.spec.vk_code == vk as u32
                                 {
                                     let eff = st.ptt.on_trigger_event(vk, is_down, is_up, mods);
+                                    sync_ptt_engaged_flag(&st.ptt);
                                     if is_down && st.ptt.is_active() {
                                         st.last_primary_hook_down = Some(now);
                                     } else if is_up || !st.ptt.is_active() {
@@ -798,6 +811,7 @@ mod imp {
                         && vk as u32 == st.ptt.spec.vk_code
                     {
                         let ptt_eff = st.ptt.on_trigger_event(vk, is_down, is_up, mods);
+                        sync_ptt_engaged_flag(&st.ptt);
 
                         if is_down && (st.ptt.is_active() || st.ptt.primary_down) {
                             st.last_primary_hook_down = Some(now);
@@ -919,8 +933,17 @@ mod imp {
                                 && reconcile_timer_id != 0
                                 && msg.wParam.0 == reconcile_timer_id
                             {
-                                let vk_code = LIVE_ACTIVE_PTT_VK.load(Ordering::SeqCst);
+                                let vk_code = LIVE_ACTIVE_PTT_VK.load(Ordering::Relaxed);
                                 let raw_vk_down = is_vk_down(vk_code as i32);
+                                // Ultra-fast zero-lock idle path: when PTT isn't engaged and the
+                                // bound physical key isn't pressed, skip all 8 modifier syscalls
+                                // and mutex locking completely!
+                                if !raw_vk_down
+                                    && !LIVE_PTT_ENGAGED.load(Ordering::Acquire)
+                                    && !LIVE_RECORDING_HOTKEY.load(Ordering::Relaxed)
+                                {
+                                    continue;
+                                }
                                 let phys_mods = read_physical_modifiers();
 
                                 let mut should_mask = false;
@@ -928,6 +951,7 @@ mod imp {
                                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                                     if st.recording_hotkey.load(Ordering::SeqCst) {
                                         let eff = st.ptt.cancel_active();
+                                        sync_ptt_engaged_flag(&st.ptt);
                                         st.last_primary_hook_down = None;
                                         if let Some(active) = eff.emit_ptt {
                                             let _ = st
@@ -976,6 +1000,7 @@ mod imp {
 
                                         let eff =
                                             st.ptt.reconcile_physical(primary_phys, phys_mods);
+                                        sync_ptt_engaged_flag(&st.ptt);
                                         if !primary_phys {
                                             st.last_primary_hook_down = None;
                                         }

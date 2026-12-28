@@ -282,10 +282,10 @@ mod platform {
     const RESTORE_STEP_DURATION: Duration = Duration::from_millis(20);
 
     /// Lightweight peak telemetry cadence while capturing in Hands-Free VAD mode.
-    const PEAK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+    const PEAK_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
-    /// Periodically refresh cached `IAudioMeterInformation` (~2s) to track default output changes.
-    const METER_REFRESH_POLLS: u32 = 80;
+    /// Periodically refresh cached `IAudioMeterInformation` (~10s) to track default output changes.
+    const METER_REFRESH_POLLS: u32 = 160;
 
     struct ComMtaGuard(bool);
     impl ComMtaGuard {

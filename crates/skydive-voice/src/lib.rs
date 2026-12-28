@@ -2168,8 +2168,8 @@ mod tests {
         let t_music = vad.effective_threshold(music_ctx);
         let t_max = vad.effective_threshold(max_music_ctx);
         assert!(
-            (t_quiet - 0.012).abs() < 1e-4,
-            "quiet threshold should be 0.012, got {t_quiet}"
+            (t_quiet - 0.006).abs() < 1e-4,
+            "quiet threshold should be 0.006, got {t_quiet}"
         );
         assert!(
             t_music > 0.035 && t_music < 0.052,
@@ -3587,6 +3587,240 @@ mod tests {
             assert!(engine.is_loopback_active());
             engine.stop_capture();
             assert!(!engine.is_loopback_active());
+        }
+    }
+
+    #[test]
+    fn cascaded_hpf_130hz_crushes_laptop_fan_rumble_and_far_field_vad_hears_soft_voice() {
+        use crate::dsp::{prepare_utterance_for_asr, CascadedHighPass};
+
+        // 1) Verify 4th-order 130Hz Butterworth HPF crushes 60/80Hz laptop fan hum while passing 220-1000Hz voice.
+        let n = 3200;
+        let hum_80 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 80.0, 0.036, n);
+        let voice_240 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 240.0, 0.05, n);
+        let mut hpf = CascadedHighPass::voice_130hz();
+        let out_80 = hpf.process_i16(&hum_80);
+        let ratio_80 = compute_rms_i16(&out_80[1600..]) / compute_rms_i16(&hum_80[1600..]);
+        assert!(
+            ratio_80 < 0.18,
+            "4th-order 130Hz HPF must crush 80Hz laptop fan resonance >15dB, ratio={ratio_80:.3}"
+        );
+        hpf.reset();
+        let out_240 = hpf.process_i16(&voice_240);
+        let ratio_240 = compute_rms_i16(&out_240[1600..]) / compute_rms_i16(&voice_240[1600..]);
+        assert!(
+            ratio_240 > 0.96,
+            "240Hz human voice must pass >96% flat through 130Hz 4th-order HPF, ratio={ratio_240:.3}"
+        );
+
+        // 2) Full HandsFreeVad pipeline: 0.025 RMS 60+80+100Hz laptop fan hum -> ZERO false triggers & calm orb!
+        let make_fan_hum = |frames: usize| -> Vec<i16> {
+            let total = FRAME_SAMPLES_16K_20MS * frames;
+            let h60 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 60.0, 0.020, total);
+            let h80 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 80.0, 0.026, total);
+            let h100 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 100.0, 0.012, total);
+            mix_pcm16(&mix_pcm16(&h60, &h80), &h100)
+        };
+
+        let engine = VoiceEngine::new(VoiceConfig {
+            disable_hardware_audio: true,
+            trigger_mode: VoiceTriggerMode::HandsFreeVad,
+            ..Default::default()
+        });
+        let mut rx = engine.subscribe();
+
+        let idle_fan = make_fan_hum(45); // 900ms steady laptop fan rumble (~0.025 RMS!)
+        assert!(compute_rms_i16(&idle_fan) > 0.022);
+        engine.feed_pcm_16k(&idle_fan);
+        let mut max_idle_amp_tail = 0.0f32;
+        let mut amp_idx = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEvent::Amplitude(a) => {
+                    amp_idx += 1;
+                    if amp_idx > 15 {
+                        max_idle_amp_tail = max_idle_amp_tail.max(a);
+                    }
+                }
+                VoiceEvent::SpeechStarted | VoiceEvent::UtteranceWav(_) => {
+                    panic!("80Hz laptop fan rumble must NOT falsely trigger HandsFreeVad: {ev:?}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            max_idle_amp_tail < 0.08,
+            "orb amplitude must stay calm during steady laptop fan rumble, got {max_idle_amp_tail:.3}"
+        );
+
+        // 3) Far-field soft human speech (only 0.008 RMS!) over the EXACT same 0.025 RMS fan rumble
+        //    MUST trigger effortlessly and produce a normalized ~0.10-0.16 RMS UtteranceWav!
+        let soft_voice = synthetic_voice_band_stream(
+            0x3141_5926,
+            FRAME_SAMPLES_16K_20MS * 18,
+            230.0,
+            0.009,
+        );
+        let voice_rms = compute_rms_i16(&soft_voice);
+        assert!(
+            voice_rms < 0.011 && voice_rms > 0.005,
+            "far-field voice fixture should be ~0.008 RMS, got {voice_rms:.4}"
+        );
+        let fan_during = make_fan_hum(18);
+        let fan_after = make_fan_hum(30); // 600ms trailing pause
+        engine.feed_pcm_16k(&mix_pcm16(&soft_voice, &fan_during));
+        engine.feed_pcm_16k(&fan_after);
+
+        let mut saw_start = false;
+        let mut wav_out: Option<Vec<u8>> = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEvent::SpeechStarted => saw_start = true,
+                VoiceEvent::UtteranceWav(w) => wav_out = Some(w),
+                _ => {}
+            }
+        }
+        assert!(
+            saw_start,
+            "far-field 0.008 RMS speech over 0.025 RMS laptop fan rumble MUST trigger HandsFreeVad"
+        );
+        let wav = wav_out.expect("expected clean far-field UtteranceWav");
+        let decoded = decode_wav_pcm16(&wav).unwrap();
+        let out_rms = compute_rms_i16(&decoded.samples);
+        assert!(
+            out_rms >= 0.045,
+            "SNR-aware far-field normalization must lift 0.008 RMS voice cleanly for SenseVoice, got {out_rms:.4}"
+        );
+
+        // 4) Direct check of SNR-aware ASR conditioning on quiet far-field voice (0.007 RMS, quiet floor 0.001).
+        let quiet_speech = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 500.0, 0.010, 4800);
+        let conditioned = prepare_utterance_for_asr(&quiet_speech, 0.001);
+        let cond_rms = compute_rms_i16(&conditioned);
+        assert!(
+            (0.075..=0.16).contains(&cond_rms),
+            "quiet-room far-field voice should boost cleanly up to 12x toward ~0.14 RMS, got {cond_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn sensevoice_postprocess_preserves_speech_over_bgm_and_expanded_sky_aliases() {
+        // Real speech over light BGM or Event_UNK MUST be preserved, while generic BGM/laughter stays filtered.
+        assert_eq!(
+            postprocess_sensevoice_output("sky", "<|BGM|>", 0.05).as_deref(),
+            Some("sky")
+        );
+        assert_eq!(
+            postprocess_sensevoice_output("打开浏览器。", "<|BGM|>", 0.06).as_deref(),
+            Some("打开浏览器。")
+        );
+        assert_eq!(
+            postprocess_sensevoice_output("sky，打开浏览器", "<|Event_UNK|>", 0.05).as_deref(),
+            Some("sky，打开浏览器")
+        );
+        assert_eq!(postprocess_sensevoice_output("bgm", "<|BGM|>", 0.08), None);
+        assert_eq!(postprocess_sensevoice_output("音乐", "<|BGM|>", 0.08), None);
+        assert_eq!(
+            postprocess_sensevoice_output("哈哈", "<|Laughter|>", 0.08),
+            None
+        );
+
+        // Expanded multilingual SenseVoice "sky" outputs match cleanly without mid-word false triggers.
+        for bare in ["스카이", "スカーイ。", "丝凯", "小sky", "死开。", "四开！", "s guy."] {
+            assert_eq!(
+                match_and_strip_wake_word(bare, "sky"),
+                WakeMatch::BareWake,
+                "expected {bare:?} to match BareWake"
+            );
+        }
+        assert_eq!(
+            match_and_strip_wake_word("小sky，打开浏览器", "sky"),
+            WakeMatch::WakeWithCommand("打开浏览器".into())
+        );
+        assert_eq!(
+            match_and_strip_wake_word("스카이，下一首", "sky"),
+            WakeMatch::WakeWithCommand("下一首".into())
+        );
+        // Must NEVER falsely wake on ordinary words or mid-sentence mentions!
+        for non_wake in ["四开本画纸", "下载 skype", "今天天气不错", "开始吧"] {
+            assert_eq!(
+                match_and_strip_wake_word(non_wake, "sky"),
+                WakeMatch::NotMatched,
+                "expected {non_wake:?} NOT to wake"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_far_field_sky_over_80hz_fan_rumble_recognized_by_sensevoice() {
+        let paths = SenseVoicePaths::default_paths();
+        if !paths.is_all_ready() {
+            return;
+        }
+        let mut tts = NativeTtsSession::new();
+        let tts_cfg = TtsConfig::default();
+        let Ok(synth) = tts.synthesize_clause("sky，打开浏览器", &tts_cfg, None) else {
+            return;
+        };
+        let mut rs = LinearResampler::new(
+            synth.sample_rate,
+            synth.channels,
+            TARGET_CAPTURE_SAMPLE_RATE,
+        );
+        let speech_16k = rs.process_interleaved_i16(&synth.samples);
+        let src_rms = compute_rms_i16(&speech_16k).max(1e-4);
+
+        // Attenuate speech down to realistic far-field 1.5m laptop distance (0.008 RMS)
+        // and mix with 0.025 RMS 60/80/100Hz laptop fan rumble!
+        let scale = 0.008 / src_rms;
+        let far_speech: Vec<i16> = speech_16k
+            .iter()
+            .map(|&s| ((s as f32) * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+
+        let make_fan = |len: usize| -> Vec<i16> {
+            let h60 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 60.0, 0.020, len);
+            let h80 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 80.0, 0.026, len);
+            let h100 = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 100.0, 0.012, len);
+            mix_pcm16(&mix_pcm16(&h60, &h80), &h100)
+        };
+
+        let engine = VoiceEngine::new(VoiceConfig {
+            disable_hardware_audio: true,
+            trigger_mode: VoiceTriggerMode::HandsFreeVad,
+            ..Default::default()
+        });
+        let mut rx = engine.subscribe();
+
+        // Feed 0.7s fan rumble -> far-field "sky，打开浏览器" + fan -> 0.7s fan pause.
+        let lead = make_fan(FRAME_SAMPLES_16K_20MS * 35);
+        let during = mix_pcm16(&far_speech, &make_fan(far_speech.len()));
+        let tail = make_fan(FRAME_SAMPLES_16K_20MS * 35);
+        engine.feed_pcm_16k(&lead);
+        engine.feed_pcm_16k(&during);
+        engine.feed_pcm_16k(&tail);
+
+        let mut wav_out: Option<Vec<u8>> = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let VoiceEvent::UtteranceWav(w) = ev {
+                wav_out = Some(w);
+            }
+        }
+        let wav = wav_out.expect("far-field 0.008 RMS 'sky，打开浏览器' over 80Hz fan rumble MUST produce UtteranceWav");
+        let hook = SenseVoiceAsrHook::new();
+        let decoded = decode_wav_pcm16(&wav).unwrap();
+        let text = hook
+            .transcribe_16k(&decoded.samples)
+            .expect("SenseVoice far-field decode failed");
+        println!("[far-field-live-e2e] 0.008 RMS over 0.025 RMS 80Hz fan -> {text:?}");
+        match match_and_strip_wake_word(&text, "sky") {
+            WakeMatch::WakeWithCommand(cmd) => {
+                assert!(
+                    cmd.contains("浏览器") || cmd.contains("打开"),
+                    "expected far-field command to recognize '打开浏览器', got {cmd:?} (raw={text:?})"
+                );
+            }
+            other => panic!("expected WakeWithCommand from far-field {text:?}, got {other:?}"),
         }
     }
 }

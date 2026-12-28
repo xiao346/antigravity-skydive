@@ -47,11 +47,11 @@ pub const SENSEVOICE_MODEL_BYTES: u64 = 239_233_841;
 /// Exact verified byte size of `sensevoice-small-int8-2024-07-17/tokens.txt`.
 pub const SENSEVOICE_TOKENS_BYTES: u64 = 315_894;
 
-/// Minimum PCM length (160ms @ 16kHz = 2560 samples) worth decoding.
-pub const MIN_ASR_SAMPLES_16K: usize = (TARGET_CAPTURE_SAMPLE_RATE as usize * 160) / 1000;
+/// Minimum PCM length (120ms @ 16kHz = 1920 samples) worth decoding (allows crisp short "sky").
+pub const MIN_ASR_SAMPLES_16K: usize = (TARGET_CAPTURE_SAMPLE_RATE as usize * 120) / 1000;
 
 /// Minimum RMS threshold before invoking FFI (<0.1ms silence fast-reject).
-pub const MIN_ASR_SIGNAL_RMS: f32 = 0.003;
+pub const MIN_ASR_SIGNAL_RMS: f32 = 0.0015;
 
 /// Default bounded timeout for warm `OfflineAsrHook::transcribe_16k` calls.
 pub const DEFAULT_SENSEVOICE_TIMEOUT_MS: u64 = 1_500;
@@ -205,16 +205,13 @@ pub fn recommended_num_threads() -> i32 {
 }
 
 /// Post-processes raw SenseVoice text + event metadata with audio-energy noise gating:
-/// - Rejects non-speech acoustic events when `event` is non-empty and `!= "<|Speech|>"`.
 /// - Strips any stray `<|...|>` metadata tags.
+/// - Preserves real human speech even when SenseVoice tags `<|BGM|>` (speaking over light music)
+///   or `<|Event_UNK|>`, while still rejecting pure non-speech events (`<|Laughter|>`, `<|Applause|>`,
+///   `<|Cough|>`, `<|Sneeze|>`, `<|Cry|>`, `<|Breath|>`) and generic `"bgm"` / `"music"` hallucinations.
 /// - Rejects punctuation-only outputs and 1-char noise hallucinations (such as `"그."`)
 ///   when audio energy is low.
 pub fn postprocess_sensevoice_output(text: &str, event: &str, audio_rms: f32) -> Option<String> {
-    let ev = event.trim();
-    if !ev.is_empty() && ev != "<|Speech|>" {
-        return None;
-    }
-
     let cleaned = strip_sensevoice_tags(text);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -232,6 +229,20 @@ pub fn postprocess_sensevoice_output(text: &str, event: &str, audio_rms: f32) ->
         return None;
     }
 
+    let ev = event.trim();
+    if !ev.is_empty() && ev != "<|Speech|>" && ev != "<|Event_UNK|>" {
+        if ev == "<|BGM|>" {
+            let lower: String = meaningful_chars.iter().flat_map(|c| c.to_lowercase()).collect();
+            if meaningful_chars.len() <= 1
+                || matches!(lower.as_str(), "bgm" | "music" | "音乐" | "伴奏" | "纯音乐")
+            {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
     if meaningful_chars.len() == 1 {
         let only = meaningful_chars[0];
         // SenseVoice empirically produces single Hangul syllables like `"그."` on quiet white noise.
@@ -239,7 +250,7 @@ pub fn postprocess_sensevoice_output(text: &str, event: &str, audio_rms: f32) ->
             return None;
         }
         // Reject any single-character noise hallucination when audio energy is low.
-        if audio_rms < 0.020 {
+        if audio_rms < 0.018 {
             return None;
         }
     }
@@ -1013,17 +1024,14 @@ fn sensevoice_worker_loop(
                     continue;
                 };
 
-                // If an utterance ends abruptly right on a consonant (e.g., tight PTT release),
-                // append 120ms of silence so SenseVoice's final LFR frame never clips trailing stops.
-                let tail_window = pcm_16k.len().min(1_280); // 80ms @ 16kHz
-                let needs_tail_pad =
-                    tail_window > 0 && compute_rms_i16(&pcm_16k[pcm_16k.len() - tail_window..]) > 0.004;
-                let extra = if needs_tail_pad { 1_920 } else { 0 };
-                let mut samples_f32 = Vec::with_capacity(pcm_16k.len() + extra);
+                // Always wrap utterances with 160ms leading & 160ms trailing silence (2560 samples each)
+                // so SenseVoice's LFR (m=7, n=6) frame-stacking boundaries NEVER clip opening sibilants
+                // (like "s" in "sky") or final consonants (<5ms extra decode time).
+                const PAD_SAMPLES: usize = 2_560; // 160ms @ 16kHz
+                let mut samples_f32 = Vec::with_capacity(PAD_SAMPLES + pcm_16k.len() + PAD_SAMPLES);
+                samples_f32.resize(PAD_SAMPLES, 0.0);
                 samples_f32.extend(pcm_16k.iter().map(|&s| s as f32 / 32768.0));
-                if extra > 0 {
-                    samples_f32.resize(pcm_16k.len() + extra, 0.0);
-                }
+                samples_f32.resize(PAD_SAMPLES + pcm_16k.len() + PAD_SAMPLES, 0.0);
                 let res = rec
                     .decode_f32(TARGET_CAPTURE_SAMPLE_RATE as i32, &samples_f32)
                     .map(|out| {

@@ -6,7 +6,7 @@
 //! [`crate::extension::OfflineVadHook`].
 
 use crate::dsp::{
-    compute_rms_i16, compute_voice_band_ratio_16k, compute_zcr_i16, FRAME_SAMPLES_16K_20MS,
+    compute_rms_i16, compute_voice_band_stats_16k, compute_zcr_i16, FRAME_SAMPLES_16K_20MS,
 };
 use std::collections::VecDeque;
 
@@ -59,20 +59,20 @@ impl Default for VadConfig {
         Self {
             sample_rate: 16_000,
             frame_ms: 20,
-            min_speech_rms: 0.012,
-            noise_multiplier: 2.2,
-            zcr_min: 0.012,
-            zcr_max: 0.45,
-            speech_start_frames: 3,        // 60ms
-            speech_end_silence_frames: 28, // 560ms
-            pre_roll_frames: 15,           // 300ms
+            min_speech_rms: 0.006,
+            noise_multiplier: 2.1,
+            zcr_min: 0.010,
+            zcr_max: 0.68,
+            speech_start_frames: 2,        // 40ms (catches crisp far-field "sky" immediately)
+            speech_end_silence_frames: 22, // 440ms (snappy wake & response without clipping pauses)
+            pre_roll_frames: 20,           // 400ms (guarantees unvoiced "s"+"k" onset is never lost)
             max_utterance_ms: 30_000,
             echo_gate_multiplier: 3.2,
             echo_playback_coupling: 0.45,
             echo_barge_in_frames: 5, // 100ms
             echo_tail_ms: 180,
             system_playback_threshold: 0.08,
-            system_playback_coupling: 0.045,
+            system_playback_coupling: 0.050,
             system_playback_start_frames: 4, // 80ms
             system_voice_band_min_ratio: 0.34,
         }
@@ -122,11 +122,12 @@ pub enum VadDecision {
     SpeechEnded,
 }
 
-/// Frame-by-frame adaptive energy + ZCR VAD with speaker echo-suppression gate.
+/// Frame-by-frame adaptive energy + voice-band + ZCR VAD with speaker echo-suppression gate.
 #[derive(Debug, Clone)]
 pub struct AdaptiveVad {
     cfg: VadConfig,
     noise_floor_rms: f32,
+    vb_noise_floor_rms: f32,
     in_speech: bool,
     voiced_streak: usize,
     silence_streak: usize,
@@ -139,7 +140,8 @@ impl AdaptiveVad {
         let cap = cfg.pre_roll_frames.max(1);
         Self {
             cfg,
-            noise_floor_rms: 0.004,
+            noise_floor_rms: 0.0025,
+            vb_noise_floor_rms: 0.0012,
             in_speech: false,
             voiced_streak: 0,
             silence_streak: 0,
@@ -154,6 +156,10 @@ impl AdaptiveVad {
 
     pub fn noise_floor_rms(&self) -> f32 {
         self.noise_floor_rms
+    }
+
+    pub fn voice_band_noise_floor_rms(&self) -> f32 {
+        self.vb_noise_floor_rms
     }
 
     pub fn is_in_speech(&self) -> bool {
@@ -199,13 +205,18 @@ impl AdaptiveVad {
 
         let rms = compute_rms_i16(frame);
         let zcr = compute_zcr_i16(frame);
+        let (vb_rms, vb_ratio) = compute_voice_band_stats_16k(frame);
         let echo_active = echo.echo_gate_active(self.cfg.echo_tail_ms);
         let system_active =
             !echo_active && echo.system_audio_active(self.cfg.system_playback_threshold);
         let threshold = self.effective_threshold(echo);
+        // Far-field 300–3400 Hz voice-band threshold: stays razor-sensitive even when laptop
+        // fans produce residual 140–260 Hz airflow rumble!
+        let vb_threshold = (self.cfg.min_speech_rms * 0.68)
+            .max(self.vb_noise_floor_rms * 2.35);
 
         let zcr_speech_like = if system_active {
-            zcr >= self.cfg.zcr_min.max(0.015) && zcr <= self.cfg.zcr_max.min(0.35)
+            zcr >= self.cfg.zcr_min.max(0.015) && zcr <= 0.35
         } else {
             zcr >= self.cfg.zcr_min && zcr <= self.cfg.zcr_max
         };
@@ -220,19 +231,28 @@ impl AdaptiveVad {
                 return VadDecision::Silence;
             }
 
-            // Update pre-roll ring buffer before checking speech onset.
-            if self.pre_roll.len() >= self.cfg.pre_roll_frames.max(1) {
-                self.pre_roll.pop_front();
-            }
-            self.pre_roll.push_back(frame.to_vec());
-
-            let voice_band_ok = if system_active || echo_active {
-                compute_voice_band_ratio_16k(frame) >= self.cfg.system_voice_band_min_ratio
+            // Update pre-roll ring buffer before checking speech onset (reusing allocation when full).
+            let cap = self.cfg.pre_roll_frames.max(1);
+            if self.pre_roll.len() >= cap {
+                if let Some(mut recycled) = self.pre_roll.pop_front() {
+                    recycled.clear();
+                    recycled.extend_from_slice(frame);
+                    self.pre_roll.push_back(recycled);
+                }
             } else {
-                true
-            };
+                self.pre_roll.push_back(frame.to_vec());
+            }
 
-            let frame_voiced = rms >= threshold && zcr_speech_like && voice_band_ok;
+            let frame_voiced = if system_active || echo_active {
+                rms >= threshold && zcr_speech_like && vb_ratio >= self.cfg.system_voice_band_min_ratio
+            } else {
+                // In quiet rooms, accept either 300–3400 Hz voice-band energy (`vb_rms`) OR
+                // full-band energy that isn't low-frequency fan/chassis beat rumble (`vb_ratio >= 0.20`
+                // or high-frequency sibilants `zcr >= 0.25`).
+                let has_vocal_or_sibilant = vb_ratio >= 0.20 || zcr >= 0.25;
+                (vb_rms >= vb_threshold || (rms >= threshold && has_vocal_or_sibilant))
+                    && zcr_speech_like
+            };
             if frame_voiced {
                 self.voiced_streak += 1;
                 let required = if echo_active {
@@ -270,9 +290,15 @@ impl AdaptiveVad {
                 self.voiced_streak = 0;
                 // Only adapt ambient noise floor when speakers are quiet so TTS or loud music
                 // bleed never permanently raises the ambient noise floor.
-                if !echo_active && !system_active && rms < threshold * 1.15 {
-                    self.noise_floor_rms =
-                        (self.noise_floor_rms * 0.96 + rms * 0.04).clamp(0.001, 0.08);
+                if !echo_active && !system_active {
+                    if rms < threshold * 1.15 {
+                        self.noise_floor_rms =
+                            (self.noise_floor_rms * 0.95 + rms * 0.05).clamp(0.0005, 0.05);
+                    }
+                    if vb_rms < vb_threshold * 1.15 {
+                        self.vb_noise_floor_rms =
+                            (self.vb_noise_floor_rms * 0.95 + vb_rms * 0.05).clamp(0.0003, 0.025);
+                    }
                 }
             }
 
@@ -292,10 +318,16 @@ impl AdaptiveVad {
                         * (self.cfg.system_playback_coupling * 0.65))
                     .min(0.055)
             } else {
-                base_keep * 0.72
+                base_keep * 0.68
+            };
+            let energy_still_voiced = if system_active || echo_active {
+                rms >= keep_threshold
+            } else {
+                let has_vocal_or_sibilant = vb_ratio >= 0.20 || zcr >= 0.25;
+                vb_rms >= vb_threshold * 0.72 || (rms >= keep_threshold && has_vocal_or_sibilant)
             };
             let still_voiced = !echo.echo_dominated
-                && rms >= keep_threshold
+                && energy_still_voiced
                 && (zcr_speech_like || rms >= keep_threshold * 1.8);
 
             if still_voiced {

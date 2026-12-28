@@ -2064,10 +2064,31 @@ fn main() {
                 loop {
                     match voice_rx.recv().await {
                         Ok(VoiceEvent::Amplitude(level)) => {
-                            if (level - last_emitted_amp).abs() > 0.012
-                                || (level <= 0.005 && last_emitted_amp > 0.0)
+                            // Silence 50Hz IPC spam completely during Hands-Free Standby (waiting
+                            // for "sky") so WebView2 & GlassOrb stay in ultra-low-power 24 FPS idle!
+                            let suppress_standby_amp = {
+                                let is_listening =
+                                    *voice_state.agent_state.lock().unwrap() == AgentState::Listening;
+                                if is_listening || voice_state.voice.is_ptt_active() {
+                                    false
+                                } else {
+                                    let hands_free = voice_state.config.lock().unwrap().voice_trigger
+                                        == VoiceTriggerMode::HandsFreeVad;
+                                    hands_free
+                                        && voice_state
+                                            .wake_tracker
+                                            .lock()
+                                            .unwrap()
+                                            .current_state(true, Instant::now())
+                                            .0
+                                            == WakeState::Standby
+                                }
+                            };
+                            let gated_level = if suppress_standby_amp { 0.0 } else { level };
+                            if (gated_level - last_emitted_amp).abs() > 0.015
+                                || (gated_level <= 0.008 && last_emitted_amp > 0.0)
                             {
-                                let out = if level <= 0.005 { 0.0 } else { level };
+                                let out = if gated_level <= 0.008 { 0.0 } else { gated_level };
                                 last_emitted_amp = out;
                                 emit_voice_level(&voice_handle, out);
                             }
@@ -2299,20 +2320,24 @@ fn main() {
 
                                 sync_asr_engine_status(&h_turn, &s_turn);
 
-                                if let Some(expected_gen) = pre_turn_gen {
+                                let standby_superseded = if let Some(expected_gen) = pre_turn_gen {
                                     if s_turn.safety.is_aborted()
                                         || s_turn.turn_generation.load(Ordering::Acquire)
                                             != expected_gen
                                     {
                                         return;
                                     }
-                                } else if s_turn.speech_session_id.load(Ordering::Acquire)
-                                    != standby_session
-                                {
-                                    return;
-                                }
+                                    false
+                                } else {
+                                    s_turn.speech_session_id.load(Ordering::Acquire)
+                                        != standby_session
+                                };
 
                                 // 2) Hands-Free optional "sky" wake-word & anti-tedium follow-up gate.
+                                //    Even if the user started speaking their follow-up command while
+                                //    SenseVoice was still decoding "sky" (`standby_superseded == true`),
+                                //    we STILL activate the wake window so neither "sky" nor the
+                                //    immediate follow-up command is ever lost!
                                 let (effective_transcript, turn_gen) = if hands_free_active
                                     && s_turn.wake_tracker.lock().unwrap().is_enabled()
                                 {
@@ -2323,6 +2348,9 @@ fn main() {
                                         .evaluate_utterance(&tr.text, true, Instant::now());
                                     match decision {
                                         WakeDecision::IgnoredStandby => {
+                                            if standby_superseded {
+                                                return;
+                                            }
                                             // Quietly discard background chatter: ZERO TTS, ZERO cloud call, ZERO caption.
                                             let mut cur = s_turn.agent_state.lock().unwrap();
                                             if *cur == AgentState::Listening {
@@ -2355,6 +2383,15 @@ fn main() {
                                         }
                                         WakeDecision::AwakenedBare => {
                                             s_turn.voice.play_cue(AudioCue::ListenStart);
+                                            if standby_superseded {
+                                                // User already started speaking their command right after "sky":
+                                                // wake window is now Active, so stay quiet (don't talk over them!)
+                                                // and let their active utterance flow straight through!
+                                                *s_turn.agent_state.lock().unwrap() =
+                                                    AgentState::Listening;
+                                                emit_state(&h_turn, &s_turn);
+                                                return;
+                                            }
                                             s_turn.wake_tracker.lock().unwrap().set_busy(true);
                                             *s_turn.agent_state.lock().unwrap() = AgentState::Idle;
                                             let reply = "我在。".to_string();
@@ -2768,41 +2805,34 @@ fn main() {
                 }
             });
 
-            // 4) Windows UIPI Foreground Elevation Watchdog (800ms)
-            let elev_handle = handle.clone();
-            let elev_state = Arc::clone(&shared_state);
-            std::thread::spawn(move || {
-                let mut last_elev = false;
-                let mut last_title = String::new();
-                loop {
-                    std::thread::sleep(Duration::from_millis(800));
-                    let elev = foreground_elevation();
-                    if elev.foreground_elevated != last_elev
-                        || (elev.foreground_elevated && elev.foreground_title != last_title)
-                    {
-                        last_elev = elev.foreground_elevated;
-                        last_title = elev.foreground_title.clone();
-                        emit_state(&elev_handle, &elev_state);
-                    }
-                }
-            });
-
-            // 4b) Item #6: Lightweight Background Foreground Protection Check (1200ms)
-            //     Proactively surfaces FullscreenExclusiveGame & ProtectedSecurityControl (unless
-            //     dismissed for that exact window) and auto-clears upon leaving. Never spams banners
-            //     for casual ElevatedWindow unless an action actually hits elevation/protection.
+            // 4) Unified Low-Overhead Foreground Elevation & Protection Watchdog (1200ms)
+            //    Combines UIPI elevation tracking + FullscreenExclusiveGame / ProtectedSecurityControl
+            //    detection into a single lightweight background pass (cutting syscalls & threads >50%).
             let prot_handle = handle.clone();
             let prot_state = Arc::clone(&shared_state);
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(1200));
+                let mut last_elev = false;
+                let mut last_elev_title = String::new();
                 loop {
                     ticker.tick().await;
-                    let detected = tokio::task::spawn_blocking(inspect_foreground_protection)
-                        .await
-                        .ok()
-                        .flatten();
+                    let (elev, detected) = tokio::task::spawn_blocking(|| {
+                        let elev = foreground_elevation();
+                        let prot = inspect_foreground_protection();
+                        (elev, prot)
+                    })
+                    .await
+                    .unwrap_or_else(|_| (foreground_elevation(), None));
 
                     let mut changed = false;
+                    if elev.foreground_elevated != last_elev
+                        || (elev.foreground_elevated && elev.foreground_title != last_elev_title)
+                    {
+                        last_elev = elev.foreground_elevated;
+                        last_elev_title = elev.foreground_title.clone();
+                        changed = true;
+                    }
+
                     match detected {
                         Some(mut notice)
                             if matches!(

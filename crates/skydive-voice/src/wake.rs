@@ -49,23 +49,49 @@ pub enum WakeDecision {
 }
 
 const GREETING_PREFIXES: &[&str] = &[
-    "hello", "okay", "hey", "hi", "ok", "yo", "哈喽", "你好", "嗨", "嘿", "喂",
+    "hello", "okay", "hey", "hi", "ok", "yo", "哈喽", "你好", "嗨", "嘿", "喂", "小",
 ];
 
-/// Longest-first alias list when the configured wake word is `"sky"`.
+/// Longest-first prefix/standalone alias list when the configured wake word is `"sky"`.
 ///
-/// Includes SenseVoice's empirically observed Chinese-accent bare/prefix outputs
-/// (`"スカイ"`, `"使カい"`, `"skype"`), always constrained strictly to utterance start or
-/// standalone so mid-sentence mentions like `"下载 skype"` NEVER falsely wake Skydive.
+/// Covers SenseVoice's empirically verified multilingual outputs for Chinese-accent `"sky"`
+/// (English, Japanese katakana, Korean Hangul, and Chinese phonetic transliterations),
+/// always strictly anchored to utterance start or standalone so mid-sentence mentions like
+/// `"下载 skype"` NEVER falsely wake Skydive.
 const SKY_ALIASES_LONGEST_FIRST: &[&str] = &[
     "skydive",
     "skype",
+    "sakai",
     "skye",
+    "skyi",
+    "skai",
+    "scai",
     "sky",
+    "スカーイ",
     "スカイ",
     "使カい",
+    "스카이",
     "斯凯",
     "思凯",
+    "丝凯",
+    "司凯",
+    "史凯",
+    "世凯",
+    "士凯",
+    "斯盖",
+    "思盖",
+    "斯卡",
+];
+
+/// Additional short phonetic near-misses that ONLY match when spoken standalone or followed by
+/// an explicit pause/punctuation (never triggering mid-word on normal Chinese/English phrases).
+const SKY_STANDALONE_OR_PUNCT_ALIASES: &[&str] = &[
+    "s guy",
+    "sky's",
+    "スカ",
+    "스카",
+    "死开",
+    "四开",
 ];
 
 const DISMISSAL_PHRASES: &[&str] = &[
@@ -228,6 +254,13 @@ pub fn match_and_strip_wake_word(transcript: &str, wake_word: &str) -> WakeMatch
             for &alias in SKY_ALIASES_LONGEST_FIRST {
                 if let Some(rest) = strip_prefix_word_ci(candidate, alias) {
                     return finalize_wake_remainder(rest);
+                }
+            }
+            for &alias in SKY_STANDALONE_OR_PUNCT_ALIASES {
+                if let Some(rest) = strip_prefix_word_ci(candidate, alias) {
+                    if rest.is_empty() || rest.chars().next().is_some_and(is_separator_or_punct) {
+                        return finalize_wake_remainder(rest);
+                    }
                 }
             }
         } else if let Some(rest) = strip_prefix_word_ci(candidate, effective_wake) {

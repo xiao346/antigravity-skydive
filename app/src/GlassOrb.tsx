@@ -1,11 +1,13 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
 import type { AgentState } from './types';
 
 interface GlassOrbProps {
   size: number;
   state: AgentState;
   voiceLevel?: number;
+  voiceLevelRef?: MutableRefObject<number>;
   mouseOffset?: { x: number; y: number };
+  mouseOffsetRef?: MutableRefObject<{ x: number; y: number }>;
   showCausticShadow?: boolean;
   muted?: boolean;
 }
@@ -50,6 +52,7 @@ uniform float u_danger;
 uniform float u_muted;
 uniform vec2 u_tilt;
 uniform float u_shadow;
+uniform float u_aa;
 
 mat2 rot(float a) {
   float c = cos(a), s = sin(a);
@@ -173,9 +176,8 @@ void main() {
     shadowOut = vec4(sRgb, sAlpha);
   }
 
-  // Subpixel-accurate anti-aliased sphere mask
-  float aa = clamp(fwidth(r) * 1.05, 0.007, 0.020);
-  float mask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
+  // Subpixel-accurate analytical anti-aliased sphere mask (avoids 2x2 quad derivative stalls)
+  float mask = 1.0 - smoothstep(1.0 - u_aa, 1.0 + u_aa, r);
   if (mask <= 0.001) {
     fragColor = shadowOut;
     return;
@@ -193,15 +195,11 @@ void main() {
   float fresnelRim = pow(1.0 - ndotv, 6.40);
   float schlick = 0.043 + 0.957 * pow(1.0 - ndotv, 4.7);
 
-  // Physical Snell refracted rays inside solid K9 crystal (mean IOR = 1.52, RGB spectral split)
+  // Physical Snell refracted ray inside solid K9 crystal (mean IOR = 1.52)
   vec3 T_mid = refract(-V, N, 1.0 / 1.52);
-  vec3 T_r   = refract(-V, N, 1.0 / 1.488);
-  vec3 T_b   = refract(-V, N, 1.0 / 1.564);
 
-  // Exact geometric chord length through the unit sphere along each refracted ray
+  // Exact geometric chord length through the unit sphere along the refracted ray
   float tExit  = max(-2.0 * dot(P0, T_mid), 0.001);
-  float tExitR = max(-2.0 * dot(P0, T_r), 0.001);
-  float tExitB = max(-2.0 * dot(P0, T_b), 0.001);
 
   // 3 depth-separated 3D internal optical layers along the Snell-refracted ray:
   //   qBack  (86% chord depth) -> concave rear glass wall internal reflection & refracted echo
@@ -233,10 +231,6 @@ void main() {
   vec2 qBack  = qBackRaw  + flowCurlBack;
   vec2 qMid   = qMidRaw   + flowCurlMid;
   vec2 qFront = qFrontRaw + flowCurlFront;
-
-  // Chromatically dispersed mid-sphere coordinates for internal crystal dispersion on silk crests
-  vec2 qMidR = ((P0 + (0.48 * tExitR) * T_r).xy * 1.38 + u_tilt * 0.015) / breath + flowCurlMid;
-  vec2 qMidB = ((P0 + (0.48 * tExitB) * T_b).xy * 1.38 + u_tilt * 0.015) / breath + flowCurlMid;
 
   // 3) Ultra-Refined Liquid Jewel Palette:
   // Sapphire Cyan, Iridescent Amethyst Violet, Opalescent Rose-Pearl, Warm Champagne-Gold
@@ -317,17 +311,9 @@ void main() {
     0.17, 0.40 + vNorm * 0.08, 3.4, 0.92
   );
 
-  // Real physical Snell RGB crest dispersion on hero silk folds
-  float midRoseDispR = auroraSilkRibbon(
-    qMidR, offMidRose, angRose,
-    1.78, flow * 1.02 + 1.9, waveAmp * 1.06, -0.52,
-    0.18, 0.43 + vNorm * 0.10 + u_energy * 0.05, 1.8, 0.96
-  ).y;
-  float midCyanDispB = auroraSilkRibbon(
-    qMidB, offMidCyan, angCyan,
-    1.85, flow * 1.10, waveAmp * 1.04, 0.54,
-    0.19, 0.45 + vNorm * 0.11 + u_energy * 0.05, 0.0, 0.96
-  ).y;
+  // Fast internal Snell RGB crest dispersion derived directly from hero silk crests (zero extra ribbon passes!)
+  float midRoseDispR = lMidRose.y * (0.78 + 0.22 * smoothstep(-0.4, 0.7, p.x));
+  float midCyanDispB = lMidCyan.y * (0.78 + 0.22 * smoothstep(-0.4, 0.7, -p.x));
 
   // --- LAYER 3: Front-Dome Shimmering Veil (20% chord depth, floating right beneath front optical lens) ---
   vec2 offFrontVeil = vec2(cos(-flow * 0.30 + 4.9), sin(flow * 0.34 + 0.9)) * (driftR * 0.80);
@@ -618,32 +604,47 @@ export function GlassOrb({
   size,
   state,
   voiceLevel = 0,
+  voiceLevelRef: externalVoiceRef,
   mouseOffset = { x: 0, y: 0 },
+  mouseOffsetRef: externalMouseRef,
   showCausticShadow = true,
   muted = false,
 }: GlassOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AgentState>(state);
-  const voiceLevelRef = useRef<number>(voiceLevel);
-  const mouseRef = useRef(mouseOffset);
+  const fallbackVoiceRef = useRef<number>(voiceLevel);
+  const fallbackMouseRef = useRef(mouseOffset);
   const mutedRef = useRef<boolean>(muted);
+  const wakeNowRef = useRef<(() => void) | null>(null);
   stateRef.current = state;
-  voiceLevelRef.current = voiceLevel;
-  mouseRef.current = mouseOffset;
+  fallbackVoiceRef.current = voiceLevel;
+  fallbackMouseRef.current = mouseOffset;
   mutedRef.current = muted;
+
+  useEffect(() => {
+    wakeNowRef.current?.();
+  }, [state, muted]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
     canvas.width = Math.round(size * dpr);
     canvas.height = Math.round(size * dpr);
 
+    // CRITICAL FOR HYBRID-GPU LAPTOPS (Intel Iris Xe + NVIDIA dGPU):
+    // - `powerPreference: 'low-power'` keeps the 74px orb strictly on the iGPU driving the display,
+    //   eliminating discrete GPU wakeups and cross-GPU PCIe readback copies every frame!
+    // - `antialias: false` avoids 4x MSAA buffer allocation + resolve on a 2-triangle fragment shader
+    //   that already computes analytical subpixel anti-aliasing.
     const gl = canvas.getContext('webgl2', {
       alpha: true,
-      antialias: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
       premultipliedAlpha: false,
-      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+      powerPreference: 'low-power',
     });
     if (!gl) return;
 
@@ -687,25 +688,87 @@ export function GlassOrb({
     const locMuted = gl.getUniformLocation(prog, 'u_muted');
     const locTilt = gl.getUniformLocation(prog, 'u_tilt');
     const locShadow = gl.getUniformLocation(prog, 'u_shadow');
+    const locAa = gl.getUniformLocation(prog, 'u_aa');
+
+    const sphereRadiusUv = showCausticShadow ? 0.388 : 0.476;
+    const analyticalAa = Math.max(0.008, Math.min(0.022, 1.35 / (canvas.width * sphereRadiusUv)));
 
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.useProgram(prog);
     gl.enableVertexAttribArray(locPos);
     gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform1f(locShadow, showCausticShadow ? 1.0 : 0.0);
+    gl.uniform1f(locAa, analyticalAa);
 
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const IDLE_MIN_FRAME_MS = 16.5;
+    const ACTIVE_MIN_FRAME_MS = 16.0; // Silky 60 FPS for active states / listening / hover
+    const IDLE_MIN_FRAME_MS = 55.0;   // Ultra-low-power 18 FPS for calm ambient breathing
     let rafId = 0;
+    let timerId = 0;
+    let disposed = false;
     let hasRenderedOnce = false;
     let lastRenderNow = performance.now();
     let accumTime = 1.6;
     let accumPhase = 1.6;
-    const cur = paramsForState(stateRef.current, voiceLevelRef.current, mutedRef.current);
+
+    const readVoice = () =>
+      mutedRef.current ? 0 : (externalVoiceRef ? externalVoiceRef.current : fallbackVoiceRef.current);
+    const readMouse = () =>
+      externalMouseRef ? externalMouseRef.current : fallbackMouseRef.current;
+
+    const cur = paramsForState(stateRef.current, readVoice(), mutedRef.current);
     const curTilt = { x: 0, y: 0 };
 
+    const scheduleNext = (delayMs: number) => {
+      if (disposed || reducedMotion || document.hidden) return;
+      if (delayMs <= 0) {
+        rafId = requestAnimationFrame(draw);
+      } else {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (!disposed && !document.hidden) {
+            rafId = requestAnimationFrame(draw);
+          }
+        }, delayMs);
+      }
+    };
+
+    const wakeNow = () => {
+      if (disposed || document.hidden) return;
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (!rafId) {
+        rafId = requestAnimationFrame(draw);
+      }
+    };
+    wakeNowRef.current = wakeNow;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (timerId) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+      } else {
+        lastRenderNow = performance.now();
+        wakeNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     const draw = (now: number) => {
-      const tgt = paramsForState(stateRef.current, voiceLevelRef.current, mutedRef.current);
-      const tgtT = mouseRef.current;
+      rafId = 0;
+      if (disposed) return;
+
+      const liveVoice = readVoice();
+      const tgt = paramsForState(stateRef.current, liveVoice, mutedRef.current);
+      const tgtT = readMouse();
       const isHovered = Math.abs(tgtT.x) > 0.001 || Math.abs(tgtT.y) > 0.001;
       const isTransitioning =
         Math.abs(cur.speed - tgt.speed) > 0.01 ||
@@ -717,25 +780,22 @@ export function GlassOrb({
         Math.abs(curTilt.y - tgtT.y) > 0.005;
       const isSettledIdle =
         (stateRef.current === 'idle' || mutedRef.current) &&
-        (mutedRef.current || voiceLevelRef.current <= 0.01) &&
+        (mutedRef.current || liveVoice <= 0.01) &&
         !isHovered &&
         !isTransitioning;
 
-      // Adaptive GPU frame pacing: keep full 144 FPS for active states, hover, and smooth
-      // parameter transitions; drop cleanly to 60 FPS (16.5ms min interval) when settled in idle
-      // to cut idle GPU power ~55-60% with zero visible difference.
-      if (hasRenderedOnce && isSettledIdle && now - lastRenderNow < IDLE_MIN_FRAME_MS) {
-        if (!reducedMotion) {
-          rafId = requestAnimationFrame(draw);
-        }
+      const targetInterval = isSettledIdle ? IDLE_MIN_FRAME_MS : ACTIVE_MIN_FRAME_MS;
+      const elapsedSinceRender = now - lastRenderNow;
+      if (hasRenderedOnce && elapsedSinceRender < targetInterval - 1.5) {
+        scheduleNext(Math.max(0, targetInterval - elapsedSinceRender - 4));
         return;
       }
 
-      const dt = Math.min(0.05, Math.max(0, (now - lastRenderNow) / 1000));
+      const dt = Math.min(0.06, Math.max(0, elapsedSinceRender / 1000));
       lastRenderNow = now;
       hasRenderedOnce = true;
 
-      // Frame-rate independent exponential smoothing so 60Hz/144Hz/240Hz feel identical
+      // Frame-rate independent exponential smoothing so 24/60/144Hz feel identical
       const speedAlpha = 1 - Math.exp(-5.0 * dt);
       const voiceAlpha = 1 - Math.exp(-(tgt.voice > cur.voice ? 16.0 : 6.5) * dt);
       const energyAlpha = 1 - Math.exp(-4.8 * dt);
@@ -767,23 +827,26 @@ export function GlassOrb({
       gl.uniform1f(locDanger, cur.danger);
       gl.uniform1f(locMuted, cur.muted);
       gl.uniform2f(locTilt, curTilt.x, curTilt.y);
-      gl.uniform1f(locShadow, showCausticShadow ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      if (!reducedMotion) {
-        rafId = requestAnimationFrame(draw);
-      }
+      // Sleep between frames via setTimeout instead of spinning 144Hz rAF wakeups!
+      const sleepMs = isSettledIdle ? IDLE_MIN_FRAME_MS - 6 : ACTIVE_MIN_FRAME_MS - 6;
+      scheduleNext(sleepMs);
     };
 
     rafId = requestAnimationFrame(draw);
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      wakeNowRef.current = null;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
       gl.deleteBuffer(buf);
       gl.deleteProgram(prog);
       gl.deleteShader(vs);
       gl.deleteShader(fs);
     };
-  }, [size, showCausticShadow]);
+  }, [size, showCausticShadow, externalVoiceRef, externalMouseRef]);
 
   return (
     <canvas

@@ -425,11 +425,10 @@ impl AcousticEchoCanceller {
                 mic_exceeds_echo || residual_jumped || low_echo_coherence
             }
         } else {
-            // Cold filter: only freeze if loud mic audio is clearly uncorrelated with speakers
-            // (user speaking right as playback starts).
-            mic_rms > 0.028
+            // Cold filter: freeze if clearly uncorrelated near-end human voice arrives as playback starts.
+            mic_rms > 0.018
                 && corr_mic_ref < 0.28
-                && mic_rms > delayed_ref_rms * 0.35
+                && mic_rms > delayed_ref_rms * 0.28
         };
 
         if raw_double_talk {
@@ -492,7 +491,7 @@ impl AcousticEchoCanceller {
         };
 
         let strong_uncorrelated_near_end = raw_double_talk
-            && res_rms >= 0.016
+            && res_rms >= 0.010
             && corr_res_final_ref < 0.34;
 
         let echo_dominated = if strong_uncorrelated_near_end {
@@ -502,11 +501,11 @@ impl AcousticEchoCanceller {
                 || (filter_warm && corr_y_yhat >= 0.72 && res_rms <= mic_rms * 0.75);
             let correlated_echo = corr_mic_ref >= 0.36 || corr_res_final_ref >= 0.35;
             let tiny_residual_during_playback =
-                active_ref_rms >= 0.012 && res_rms < 0.016 && (corr_mic_ref >= 0.25 || filter_warm);
+                active_ref_rms >= 0.015 && res_rms < 0.010 && (corr_mic_ref >= 0.28 || filter_warm);
             converged_echo || correlated_echo || tiny_residual_during_playback
         } else {
             // Weak residual during DTD hangover without strong uncorrelated speech.
-            res_rms < 0.014 && (echo_cancelled_ratio >= 0.45 || corr_mic_ref >= 0.40)
+            res_rms < 0.009 && (echo_cancelled_ratio >= 0.45 || corr_mic_ref >= 0.40)
         };
 
         let mut cleaned_pcm = Vec::with_capacity(n);
@@ -893,50 +892,64 @@ impl LoopbackReferenceBuffer {
         }
     }
 
-    /// Pops `out_len` (typically 320 = 20 ms) 16 kHz loopback samples for the AEC.
-    ///
-    /// Automatically maintains a jitter-free cushion during active playback without splicing
-    /// zero-holes into continuous waveforms, and returns exact zeros when playback is idle.
-    pub fn pop_frame_16k(&self, out_len: usize) -> Vec<i16> {
-        let mut out = vec![0i16; out_len];
-        if out_len == 0 {
-            return out;
+    /// Zero-allocation pop into `out` (typically 320 samples = 20 ms).
+    /// Returns `true` if any non-zero speaker audio was populated, `false` when completely silent.
+    pub fn pop_frame_16k_into(&self, out: &mut [i16]) -> bool {
+        out.fill(0);
+        if out.is_empty() {
+            return false;
         }
         let Ok(mut guard) = self.inner.lock() else {
-            return out;
+            return false;
         };
 
+        let out_len = out.len();
         if guard.samples.len() >= out_len {
             if guard.samples.len() > MAX_LOOPBACK_BACKLOG_SAMPLES {
                 let excess = guard.samples.len() - TARGET_LOOPBACK_CUSHION_SAMPLES;
                 guard.samples.drain(..excess);
             }
             let take = out_len.min(guard.samples.len());
+            let mut any_nonzero = false;
             for (dst, src) in out.iter_mut().zip(guard.samples.drain(..take)) {
                 *dst = src;
+                if src != 0 {
+                    any_nonzero = true;
+                }
             }
-            return out;
+            return any_nonzero;
         }
 
         if guard.samples.is_empty() {
-            return out;
+            return false;
         }
 
-        // Partial samples available (< out_len):
-        // If playback just went idle (> 45 ms since last packet), drain the remaining tail.
-        // If playback is actively streaming, leave the partial chunk as a natural 10-20 ms jitter
-        // cushion so the next 20 ms frame reads a completely continuous waveform with zero holes!
         let stale = guard
             .last_push_at
             .map(|t| t.elapsed() >= Duration::from_millis(LOOPBACK_IDLE_FLUSH_MS))
             .unwrap_or(true);
         if stale {
             let take = guard.samples.len().min(out_len);
+            let mut any_nonzero = false;
             for (dst, src) in out.iter_mut().zip(guard.samples.drain(..take)) {
                 *dst = src;
+                if src != 0 {
+                    any_nonzero = true;
+                }
             }
             guard.last_push_at = None;
+            return any_nonzero;
         }
+        false
+    }
+
+    /// Pops `out_len` (typically 320 = 20 ms) 16 kHz loopback samples for the AEC.
+    ///
+    /// Automatically maintains a jitter-free cushion during active playback without splicing
+    /// zero-holes into continuous waveforms, and returns exact zeros when playback is idle.
+    pub fn pop_frame_16k(&self, out_len: usize) -> Vec<i16> {
+        let mut out = vec![0i16; out_len];
+        let _ = self.pop_frame_16k_into(&mut out);
         out
     }
 
@@ -1073,12 +1086,14 @@ mod platform {
     /// 100 ms shared-mode loopback buffer duration in 100-nanosecond units.
     const LOOPBACK_BUFFER_DURATION_HNS: i64 = 1_000_000;
 
-    /// Polling interval (ms) for shared-mode loopback capture (works on 100% of Windows drivers
-    /// even when the render endpoint goes completely silent).
-    const LOOPBACK_POLL_INTERVAL: Duration = Duration::from_millis(8);
+    /// Polling intervals for shared-mode loopback capture:
+    /// - 8 ms while active speaker audio is streaming (low-latency AEC alignment),
+    /// - 22 ms while speakers are completely silent (cuts idle loopback CPU ~3x).
+    const LOOPBACK_POLL_ACTIVE: Duration = Duration::from_millis(8);
+    const LOOPBACK_POLL_IDLE: Duration = Duration::from_millis(22);
 
-    /// Check every ~2 seconds whether the Windows default render endpoint changed.
-    const ENDPOINT_CHANGE_CHECK_POLLS: u32 = 250;
+    /// Check every ~4 seconds whether the Windows default render endpoint changed.
+    const ENDPOINT_CHANGE_CHECK_POLLS: u32 = 200;
 
     struct ComMtaGuard(bool);
     impl ComMtaGuard {
@@ -1331,9 +1346,12 @@ mod platform {
                 TARGET_CAPTURE_SAMPLE_RATE,
             );
             let mut poll_ticks: u32 = 0;
+            let mut silent_polls: u32 = 0;
             let mut needs_reopen = false;
 
             while !stop_flag.load(Ordering::Acquire) {
+                let mut saw_active_audio = false;
+
                 // Drain every packet currently available in the shared-mode loopback queue.
                 loop {
                     let packet_frames = match unsafe { stream.capture_client.GetNextPacketSize() } {
@@ -1371,56 +1389,51 @@ mod platform {
                     let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                         || data_ptr.is_null();
 
-                    let pcm_16k = if total_samples == 0 {
-                        Vec::new()
-                    } else {
-                        match stream.sample_kind {
-                            SampleKind::F32 => {
-                                f32_scratch.clear();
-                                if is_silent {
-                                    f32_scratch.resize(total_samples, 0.0);
-                                } else {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(data_ptr, total_samples * 4)
-                                    };
-                                    f32_scratch.reserve(total_samples);
-                                    for &chunk in bytes.as_chunks::<4>().0 {
-                                        f32_scratch.push(f32::from_ne_bytes(chunk));
-                                    }
-                                }
-                                resampler.process_interleaved_f32(&f32_scratch)
+                    // Fast zero-CPU skip when Windows marks the loopback packet silent:
+                    // avoids allocating/resampling 48kHz zeros 125 times/sec when no audio plays!
+                    if total_samples == 0 || is_silent {
+                        let _ = unsafe { stream.capture_client.ReleaseBuffer(num_frames) };
+                        if silent_polls == 6 {
+                            resampler.reset();
+                        }
+                        continue;
+                    }
+
+                    saw_active_audio = true;
+                    let pcm_16k = match stream.sample_kind {
+                        SampleKind::F32 => {
+                            f32_scratch.clear();
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(data_ptr, total_samples * 4)
+                            };
+                            f32_scratch.reserve(total_samples);
+                            for &chunk in bytes.as_chunks::<4>().0 {
+                                f32_scratch.push(f32::from_ne_bytes(chunk));
                             }
-                            SampleKind::I16 => {
-                                i16_scratch.clear();
-                                if is_silent {
-                                    i16_scratch.resize(total_samples, 0);
-                                } else {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(data_ptr, total_samples * 2)
-                                    };
-                                    i16_scratch.reserve(total_samples);
-                                    for &chunk in bytes.as_chunks::<2>().0 {
-                                        i16_scratch.push(i16::from_ne_bytes(chunk));
-                                    }
-                                }
-                                resampler.process_interleaved_i16(&i16_scratch)
+                            resampler.process_interleaved_f32(&f32_scratch)
+                        }
+                        SampleKind::I16 => {
+                            i16_scratch.clear();
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(data_ptr, total_samples * 2)
+                            };
+                            i16_scratch.reserve(total_samples);
+                            for &chunk in bytes.as_chunks::<2>().0 {
+                                i16_scratch.push(i16::from_ne_bytes(chunk));
                             }
-                            SampleKind::I32 => {
-                                f32_scratch.clear();
-                                if is_silent {
-                                    f32_scratch.resize(total_samples, 0.0);
-                                } else {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(data_ptr, total_samples * 4)
-                                    };
-                                    f32_scratch.reserve(total_samples);
-                                    const SCALE: f32 = 1.0 / 2_147_483_648.0;
-                                    for &chunk in bytes.as_chunks::<4>().0 {
-                                        f32_scratch.push(i32::from_ne_bytes(chunk) as f32 * SCALE);
-                                    }
-                                }
-                                resampler.process_interleaved_f32(&f32_scratch)
+                            resampler.process_interleaved_i16(&i16_scratch)
+                        }
+                        SampleKind::I32 => {
+                            f32_scratch.clear();
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(data_ptr, total_samples * 4)
+                            };
+                            f32_scratch.reserve(total_samples);
+                            const SCALE: f32 = 1.0 / 2_147_483_648.0;
+                            for &chunk in bytes.as_chunks::<4>().0 {
+                                f32_scratch.push(i32::from_ne_bytes(chunk) as f32 * SCALE);
                             }
+                            resampler.process_interleaved_f32(&f32_scratch)
                         }
                     };
 
@@ -1433,6 +1446,12 @@ mod platform {
 
                 if needs_reopen {
                     break;
+                }
+
+                if saw_active_audio {
+                    silent_polls = 0;
+                } else {
+                    silent_polls = silent_polls.saturating_add(1);
                 }
 
                 // Periodically detect Windows default render endpoint switches (e.g. speakers -> headset).
@@ -1451,7 +1470,12 @@ mod platform {
                     }
                 }
 
-                match stop_rx.recv_timeout(LOOPBACK_POLL_INTERVAL) {
+                let sleep_dur = if silent_polls >= 10 {
+                    LOOPBACK_POLL_IDLE
+                } else {
+                    LOOPBACK_POLL_ACTIVE
+                };
+                match stop_rx.recv_timeout(sleep_dur) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }

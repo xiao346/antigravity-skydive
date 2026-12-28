@@ -121,6 +121,9 @@ body,
   height: 26px;
   border-radius: 999px;
   padding: 0;
+  /* Skip full Gaussian backdrop-filter on the 26px satellite beside the animated WebGL2 orb
+     to avoid re-blurring on every idle animation frame in WebView2's GPU compositor. */
+  backdrop-filter: none;
   display: grid;
   place-items: center;
   color: rgba(236, 242, 255, 0.88);

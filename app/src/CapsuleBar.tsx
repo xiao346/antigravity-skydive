@@ -43,15 +43,14 @@ export function CapsuleBar() {
   const [isHoveringCaption, setIsHoveringCaption] = useState<boolean>(false);
   const [isResizingCaption, setIsResizingCaption] = useState<boolean>(false);
   const [captionActivityTick, setCaptionActivityTick] = useState<number>(0);
-  const [voiceLevel, setVoiceLevel] = useState<number>(0);
   const [inputText, setInputText] = useState('');
-  const [mouseOffset, setMouseOffset] = useState({ x: 0, y: 0 });
   const [optimisticMuted, setOptimisticMuted] = useState<boolean | null>(null);
   const [dismissedProtectionSig, setDismissedProtectionSig] = useState<string | null>(null);
   const [settingsHotkeyExpanded, setSettingsHotkeyExpanded] = useState<boolean>(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const voiceLevelRef = useRef<number>(0);
+  const mouseOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isSpeakingRef = useRef<boolean>(false);
   const captionTextRef = useRef<string>('');
   const dismissedTextRef = useRef<string | null>(null);
@@ -198,7 +197,6 @@ export function CapsuleBar() {
       }
       if (next.state !== 'listening' && voiceLevelRef.current !== 0) {
         voiceLevelRef.current = 0;
-        setVoiceLevel(0);
       }
     });
 
@@ -221,13 +219,8 @@ export function CapsuleBar() {
     const unlistenVoiceLevel = listen<number>('skydive://voice-level', (ev) => {
       const raw = typeof ev.payload === 'number' ? ev.payload : 0;
       const clamped = Math.max(0, Math.min(1, Number.isFinite(raw) ? raw : 0));
-      if (
-        Math.abs(clamped - voiceLevelRef.current) > 0.015 ||
-        (clamped === 0 && voiceLevelRef.current !== 0)
-      ) {
-        voiceLevelRef.current = clamped;
-        setVoiceLevel(clamped);
-      }
+      // Write directly to ref so 50Hz microphone levels NEVER re-render the React tree!
+      voiceLevelRef.current = clamped;
     });
 
     const unlistenCaptionDelta = listen<CaptionDeltaPayload | string>(
@@ -382,12 +375,12 @@ export function CapsuleBar() {
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Parallax glass highlight tracking when hovering the orb
+  // Parallax glass highlight tracking when hovering the orb (ref-only: 0 React re-renders!)
   const handleOrbHoverMove = (e: React.PointerEvent) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
     const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
-    setMouseOffset({ x: nx, y: ny });
+    mouseOffsetRef.current = { x: nx, y: ny };
 
     const origin = dragOriginRef.current;
     if (!origin || origin.dragged) return;
@@ -615,14 +608,16 @@ export function CapsuleBar() {
           title={orbTitle}
           onPointerDown={handleOrbPointerDown}
           onPointerMove={handleOrbHoverMove}
-          onPointerLeave={() => setMouseOffset({ x: 0, y: 0 })}
+          onPointerLeave={() => {
+            mouseOffsetRef.current = { x: 0, y: 0 };
+          }}
           onClick={handleOrbClick}
         >
           <GlassOrb
             size={ORB_SIZE_PX}
             state={state}
-            voiceLevel={effectiveMuted ? 0 : voiceLevel}
-            mouseOffset={mouseOffset}
+            voiceLevelRef={voiceLevelRef}
+            mouseOffsetRef={mouseOffsetRef}
             showCausticShadow
             muted={effectiveMuted}
           />
