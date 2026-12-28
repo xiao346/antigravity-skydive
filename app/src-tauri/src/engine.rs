@@ -2,14 +2,18 @@
 //! `skydive-voice`, and `skydive-input` inside the single Tauri desktop engine.
 
 use serde::Serialize;
-use skydive_brain::{needs_visual_inspection, should_attach_image, CaptionScaleDirective};
+use skydive_brain::{
+    is_pixel_free_action_prompt, needs_visual_inspection, should_attach_image,
+    CaptionScaleDirective,
+};
 use skydive_input::{InputError, SafetyController};
 use skydive_protocol::{
     ActionBatch, AgentState, BrainProvider, DangerConfirmationRequest, DesktopAction,
     OverlayCommand, RiskLevel, ScreenFrameSummary, ScreenPoint, ScreenRect,
 };
 use skydive_vision::{
-    compute_frame_fingerprint, frames_differ, FrameFingerprint, UiTreeSnapshot, VisionBackend,
+    compute_frame_fingerprint, compute_local_patch_fingerprint, frames_differ,
+    local_patches_differ, FrameFingerprint, LocalPatchFingerprint, UiTreeSnapshot, VisionBackend,
     WindowsVisionBackend,
 };
 use std::sync::Mutex;
@@ -58,6 +62,19 @@ pub fn capture_screen_smart_with_prefetched_ui(
 ) -> Option<ScreenFrameSummary> {
     if provider == BrainProvider::AntigravityAcp {
         if let Some(prompt) = prompt_hint {
+            // Fast branch 0: pure pixel-free action (scroll, refresh, tab/window/app/edit shortcut)
+            // skips slow +2.5s screenshot upload completely while still running through the real AI!
+            if is_pixel_free_action_prompt(prompt) {
+                if let Some(ui) = prefetched_ui.take() {
+                    if let Ok(fast_frame) = vision.assemble_from_precaptured_ui(ui, false) {
+                        return Some(fast_frame);
+                    }
+                }
+                if let Ok(fast_frame) = vision.capture_snapshot(false) {
+                    return Some(fast_frame);
+                }
+            }
+
             // Fast branch 1: we already have a fresh UIA snapshot extracted in parallel with ASR!
             if let Some(ui) = prefetched_ui.take() {
                 if needs_visual_inspection(prompt) {
@@ -203,21 +220,41 @@ pub const MAX_CONTINUATION_STEPS: u8 = 5;
 /// Checked in 15ms slices for 1ms-responsive abort.
 pub const CONTINUATION_RENDER_DELAY_MS: u64 = 140;
 
-/// Maximum bounded post-action visual verification retries per user turn.
-pub const MAX_VERIFY_RETRIES: u8 = 2;
+/// Maximum bounded post-action visual verification retries per user turn (1 crisp retry max so
+/// Skydive never gets stuck in sluggish multi-round retry loops).
+pub const MAX_VERIFY_RETRIES: u8 = 1;
 
-/// Short settle window (ms) after an interactive GUI batch before taking the lightweight
-/// post-action frame fingerprint (~15-20ms, zero UIA, zero JPEG).
+/// Short settle window (ms) after a pointer GUI batch before taking the lightweight
+/// post-action frame & local-patch fingerprint (~20ms, zero UIA, zero JPEG).
 pub const POST_ACTION_SETTLE_MS: u64 = 95;
 
 /// Normalized frame-diff threshold used to confirm a visible screen change after GUI input.
-const VISUAL_VERIFY_DIFF_THRESHOLD: f32 = 0.004;
+const VISUAL_VERIFY_DIFF_THRESHOLD: f32 = 0.003;
 
-/// Lightweight pre/post action checkpoint (zero UIA tree walk, zero JPEG encoding).
+/// Lightweight pre/post action checkpoint (zero UIA tree walk, zero JPEG encoding),
+/// including a dense 16x16 local patch right around the pointer target when available.
 #[derive(Debug, Clone)]
 pub struct PostActionCheckpoint {
     pub fingerprint: FrameFingerprint,
+    pub local_patch: Option<LocalPatchFingerprint>,
     pub foreground_title: String,
+}
+
+/// Extracts the primary pointer target screen point from a batch for dense local-patch diffing.
+pub fn extract_primary_pointer_point(batch: &ActionBatch) -> Option<ScreenPoint> {
+    for act in &batch.actions {
+        match act {
+            DesktopAction::Click { at, .. } => return Some(*at),
+            DesktopAction::Drag { to, .. } => return Some(*to),
+            DesktopAction::DrawPath { points, .. } => {
+                if let Some(mid) = points.get(points.len() / 2) {
+                    return Some(*mid);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Result of zero-LLM post-action visual verification.
@@ -228,46 +265,50 @@ pub enum VerificationOutcome {
     ObstructedByPopup { popup_title: String },
 }
 
-/// Capture a lightweight screen fingerprint + foreground window title (~15-20ms, zero UIA, zero JPEG).
-pub fn capture_lightweight_checkpoint(
+/// Capture a lightweight screen fingerprint + dense local target patch + foreground title (~20ms).
+pub fn capture_lightweight_checkpoint_for_point(
     vision: &WindowsVisionBackend,
+    target_point: Option<ScreenPoint>,
 ) -> Option<PostActionCheckpoint> {
     let frame = vision.capture_screen_frame().ok()?;
     let fingerprint = compute_frame_fingerprint(&frame.rgba, frame.width, frame.height);
+    let local_patch = target_point.map(|pt| {
+        compute_local_patch_fingerprint(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            frame.origin_x,
+            frame.origin_y,
+            pt.x,
+            pt.y,
+        )
+    });
     let foreground_title = skydive_vision::display::foreground_window_meta().title;
     Some(PostActionCheckpoint {
         fingerprint,
+        local_patch,
         foreground_title,
     })
 }
 
-/// Fast pre-action checkpoint that reuses a very recent (`<= max_age_ms`) cached screen
-/// fingerprint in 0ms when the brain JUST captured the screen, avoiding a redundant ~26ms
-/// screen capture right before clicking!
+/// Fast pre-action checkpoint: captures a fresh local target patch when `target_point` is present
+/// (or reuses a very recent cached global fingerprint in 0ms when no local point is needed).
 pub fn capture_lightweight_checkpoint_or_cached(
     vision: &WindowsVisionBackend,
     max_age_ms: u64,
+    target_point: Option<ScreenPoint>,
 ) -> Option<PostActionCheckpoint> {
-    if let Some(fingerprint) = vision.recent_fingerprint_if_fresh(max_age_ms) {
-        let foreground_title = skydive_vision::display::foreground_window_meta().title;
-        return Some(PostActionCheckpoint {
-            fingerprint,
-            foreground_title,
-        });
+    if target_point.is_none() {
+        if let Some(fingerprint) = vision.recent_fingerprint_if_fresh(max_age_ms) {
+            let foreground_title = skydive_vision::display::foreground_window_meta().title;
+            return Some(PostActionCheckpoint {
+                fingerprint,
+                local_patch: None,
+                foreground_title,
+            });
+        }
     }
-    capture_lightweight_checkpoint(vision)
-}
-
-/// Returns `true` when a hotkey performs a non-visual clipboard/save/select operation whose
-/// success does NOT guarantee a >=0.4% pixel change (so visual-diff retry would be a false alarm).
-fn is_non_visual_hotkey(keys: &[String]) -> bool {
-    if keys.len() != 2 {
-        return false;
-    }
-    let k0 = keys[0].trim().to_ascii_lowercase();
-    let k1 = keys[1].trim().to_ascii_lowercase();
-    let ctrl_first = matches!(k0.as_str(), "ctrl" | "control");
-    ctrl_first && matches!(k1.as_str(), "c" | "s" | "a" | "x")
+    capture_lightweight_checkpoint_for_point(vision, target_point)
 }
 
 /// Returns `true` ONLY when a batch should undergo post-action visual verification:
@@ -282,22 +323,22 @@ pub fn should_run_post_action_verification(
     !already_approved && turn_gen > 0 && batch_needs_visual_verification(batch)
 }
 
-/// Returns `true` ONLY when `batch` is non-high-risk AND contains at least one interactive GUI
-/// action whose effect should be visually verified (`Click`, `Drag`, `DrawPath`, `TypeText`,
-/// `Scroll`, `Hotkey`). Pure `MediaControl`, `Wait`, `Annotate`, `MoveMouse`, `LaunchApp`-only,
-/// `FocusWindow`-only, and `OpenUrl`-only batches return `false` for exact 0ms overhead.
+/// Returns `true` ONLY when `batch` is non-high-risk AND contains a spatial pointer action
+/// (`Click`, `Drag`, `DrawPath`) where coordinate miss detection is valuable.
+/// Pure `TypeText`, `Scroll`, `Hotkey`, `MediaControl`, `Wait`, `Annotate`, `MoveMouse`,
+/// `LaunchApp`-only, `FocusWindow`-only, and `OpenUrl`-only batches return `false` so Skydive
+/// NEVER wastes 4–5 seconds double-typing or double-pressing hotkeys on subtle screen changes!
 pub fn batch_needs_visual_verification(batch: &ActionBatch) -> bool {
     if batch.risk_hint == RiskLevel::HighRisk {
         return false;
     }
-    batch.actions.iter().any(|act| match act {
-        DesktopAction::Click { .. }
-        | DesktopAction::Drag { .. }
-        | DesktopAction::DrawPath { .. }
-        | DesktopAction::TypeText { .. }
-        | DesktopAction::Scroll { .. } => true,
-        DesktopAction::Hotkey { keys } => !is_non_visual_hotkey(keys),
-        _ => false,
+    batch.actions.iter().any(|act| {
+        matches!(
+            act,
+            DesktopAction::Click { .. }
+                | DesktopAction::Drag { .. }
+                | DesktopAction::DrawPath { .. }
+        )
     })
 }
 
@@ -354,8 +395,14 @@ pub fn evaluate_post_action_verification(
         };
     }
 
-    // 2. Any legitimate foreground window change OR >= 0.4% screen luminance diff -> Succeeded!
+    // 2. Any legitimate foreground window change OR dense local target-patch change
+    //    OR >= 0.3% global screen luminance diff -> Succeeded!
+    let local_changed = match (&pre.local_patch, &post.local_patch) {
+        (Some(a), Some(b)) => local_patches_differ(a, b),
+        _ => false,
+    };
     if title_changed
+        || local_changed
         || frames_differ(
             &pre.fingerprint,
             &post.fingerprint,
@@ -443,6 +490,7 @@ pub fn resolve_continuation_goal(
             || t == "正在聆听..."
             || t == "…"
             || t == "..."
+            || (t.starts_with('「') && t.ends_with("」…"))
     };
 
     if let Some(goal) = active_goal.map(str::trim).filter(|g| !is_generic(g)) {
@@ -836,7 +884,7 @@ mod tests {
             );
         }
 
-        // Interactive GUI batches MUST return true
+        // Spatial pointer batches MUST return true
         let interactive_cases = vec![
             DesktopAction::Click {
                 at: ScreenPoint { x: 100, y: 100 },
@@ -857,6 +905,16 @@ mod tests {
                 button: MouseButton::Left,
                 duration_ms: 300,
             },
+        ];
+
+        for act in interactive_cases {
+            let batch = sample_batch(vec![act], RiskLevel::Safe);
+            assert!(batch_needs_visual_verification(&batch));
+        }
+
+        // Pure TypeText / Scroll / Hotkey batches MUST skip visual-diff auto-retry so Skydive
+        // NEVER double-types text or wastes 4s retrying hotkeys on subtle screen changes!
+        for no_retry_act in [
             DesktopAction::TypeText {
                 text: "hello".into(),
                 press_enter: true,
@@ -867,25 +925,14 @@ mod tests {
                 delta_y: -240,
             },
             DesktopAction::Hotkey {
-                keys: vec!["Ctrl".into(), "T".into()],
+                keys: vec!["Ctrl".into(), "C".into()],
             },
-        ];
-
-        for act in interactive_cases {
-            let batch = sample_batch(vec![act], RiskLevel::Safe);
-            assert!(batch_needs_visual_verification(&batch));
-        }
-
-        // Pure non-visual clipboard/save/select hotkeys MUST skip visual diff verification
-        // so e.g. Ctrl+C / Ctrl+S never trigger a false "NoVisibleChange" LLM retry!
-        for key in ["C", "S", "A", "X"] {
-            let non_visual = sample_batch(
-                vec![DesktopAction::Hotkey {
-                    keys: vec!["Ctrl".into(), key.into()],
-                }],
-                RiskLevel::Safe,
-            );
-            assert!(!batch_needs_visual_verification(&non_visual));
+            DesktopAction::Hotkey {
+                keys: vec!["F5".into()],
+            },
+        ] {
+            let batch = sample_batch(vec![no_retry_act], RiskLevel::Safe);
+            assert!(!batch_needs_visual_verification(&batch));
         }
 
         // CRITICAL SAFETY: user-approved Tier-1 High-Risk confirmation batches (even when model
@@ -932,10 +979,12 @@ mod tests {
         // 1. Happy path: same window title, pixels changed visibly -> Succeeded
         let pre = PostActionCheckpoint {
             fingerprint: fp_dark.clone(),
+            local_patch: None,
             foreground_title: "Google Chrome".into(),
         };
         let post_changed = PostActionCheckpoint {
             fingerprint: fp_bright.clone(),
+            local_patch: None,
             foreground_title: "Google Chrome".into(),
         };
         assert_eq!(
@@ -946,6 +995,7 @@ mod tests {
         // 2. Happy path: legitimate window navigation to another app -> Succeeded
         let post_nav = PostActionCheckpoint {
             fingerprint: fp_dark.clone(),
+            local_patch: None,
             foreground_title: "设置 - 显示".into(),
         };
         assert_eq!(
@@ -956,6 +1006,7 @@ mod tests {
         // 3. Unchanged: same title + identical fingerprint -> NoVisibleChange
         let post_same = PostActionCheckpoint {
             fingerprint: fp_dark.clone(),
+            local_patch: None,
             foreground_title: "Google Chrome".into(),
         };
         assert_eq!(
@@ -966,6 +1017,7 @@ mod tests {
         // 4. Popup obstruction (Chinese & English signals) -> ObstructedByPopup
         let post_popup_zh = PostActionCheckpoint {
             fingerprint: fp_bright.clone(),
+            local_patch: None,
             foreground_title: "发现新版本更新提示".into(),
         };
         assert_eq!(
@@ -977,6 +1029,7 @@ mod tests {
 
         let post_popup_en = PostActionCheckpoint {
             fingerprint: fp_bright.clone(),
+            local_patch: None,
             foreground_title: "Software Update Alert".into(),
         };
         assert_eq!(
@@ -1016,7 +1069,7 @@ mod tests {
 
     #[test]
     fn build_verification_retry_prompt_merges_continue_after_into_single_prompt() {
-        assert_eq!(MAX_VERIFY_RETRIES, 2);
+        assert_eq!(MAX_VERIFY_RETRIES, 1);
         assert_eq!(POST_ACTION_SETTLE_MS, 95);
 
         let p_no_change = build_verification_retry_prompt(

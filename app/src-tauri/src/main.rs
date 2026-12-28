@@ -7,9 +7,10 @@ mod win_overlay;
 
 use engine::{
     build_continuation_prompt, build_verification_retry_prompt, caption_scale_reply,
-    caption_scale_str, capture_lightweight_checkpoint, capture_lightweight_checkpoint_or_cached,
-    capture_screen_smart, capture_screen_smart_with_prefetched_ui,
-    evaluate_post_action_verification, execute_approved_batch, extract_target_rect,
+    caption_scale_str, capture_lightweight_checkpoint_for_point,
+    capture_lightweight_checkpoint_or_cached, capture_screen_smart,
+    capture_screen_smart_with_prefetched_ui, evaluate_post_action_verification,
+    execute_approved_batch, extract_primary_pointer_point, extract_target_rect,
     prepare_safety_for_approval, reconcile_approved_target_window, resolve_continuation_goal,
     should_preserve_agent_state_on_brain_status, should_run_post_action_verification,
     sleep_abortable_ms, take_pending_approval, CaptionDeltaPayload, PendingApprovalEntry,
@@ -660,8 +661,13 @@ fn execute_batch_sync(
     // OpenUrl-only pay 0ms!
     let needs_verify = !opts.skip_verify
         && should_run_post_action_verification(&batch, opts.already_approved, opts.turn_gen);
+    let verify_point = if needs_verify {
+        extract_primary_pointer_point(&batch)
+    } else {
+        None
+    };
     let pre_checkpoint = if needs_verify {
-        capture_lightweight_checkpoint_or_cached(&state.vision, 1200)
+        capture_lightweight_checkpoint_or_cached(&state.vision, 1200, verify_point)
     } else {
         None
     };
@@ -742,7 +748,9 @@ fn execute_batch_sync(
                         && !state.safety.is_aborted()
                         && state.turn_generation.load(Ordering::Acquire) == opts.turn_gen
                     {
-                        if let Some(post) = capture_lightweight_checkpoint(&state.vision) {
+                        if let Some(post) =
+                            capture_lightweight_checkpoint_for_point(&state.vision, verify_point)
+                        {
                             let outcome =
                                 evaluate_post_action_verification(&pre, &post, &batch);
                             match outcome {
@@ -1476,11 +1484,17 @@ fn dispatch_user_text_command_with_prefetched_ui(
         return;
     }
 
-    // 3. Complex LLM turn: stay quiet and serene ("…") when `generate_instant_ack` returns `None`
-    //    (zero canned double-speaking!), concurrently capture & stream Gemini's concise reply ONCE.
+    // 3. Complex LLM turn: immediately show the heard command preview (`「...」…`) within <100ms
+    //    so the user gets instant visual confirmation without double-speaking, then stream Gemini's reply!
     *state.active_goal.lock().unwrap() = Some(trimmed.clone());
     let ack_opt = generate_instant_ack(Some(&trimmed), false);
-    let display_status = ack_opt.clone().unwrap_or_else(|| "…".to_string());
+    let display_status = ack_opt.clone().unwrap_or_else(|| {
+        let mut preview: String = trimmed.chars().take(18).collect();
+        if trimmed.chars().count() > 18 {
+            preview.push('…');
+        }
+        format!("「{preview}」…")
+    });
     *state.agent_state.lock().unwrap() = AgentState::Thinking;
     *state.subtitle.lock().unwrap() = display_status.clone();
     emit_caption_delta(app, display_status, true, false);
@@ -1903,7 +1917,7 @@ fn main() {
                     ticker.tick().await;
                     let status = sync_asr_engine_status(&asr_handle, &asr_state);
                     if asr_state.voice.is_asr_loaded() || status == "sensevoice-small-int8" {
-                        info!(asr_engine = %status, "Offline SenseVoice ASR engine ready");
+                        info!(asr_engine = %status, "Offline ASR engine ready");
                         break;
                     }
                 }

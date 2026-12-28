@@ -47,8 +47,9 @@ pub use parser::{
 };
 pub use router::{
     detect_caption_scale, has_drawing_intent, is_act_request, is_deep_coding_task,
-    is_guide_request, is_pure_caption_scale_request, needs_visual_inspection, route_turn,
-    should_attach_image, IntentRoute, ModelTier, SuggestedIntent,
+    is_guide_request, is_pixel_free_action_prompt, is_pure_caption_scale_request,
+    needs_visual_inspection, route_turn, should_attach_image, IntentRoute, ModelTier,
+    SuggestedIntent,
 };
 pub use tools::{
     dispatch_tool_call, gemini_live_tool_definitions, openai_realtime_tool_definitions,
@@ -1500,6 +1501,40 @@ mod tests {
         );
         assert_eq!(plan_code_route.model_tier, ModelTier::Deep);
         assert!(!plan_code_route.attach_image);
+
+        // Pixel-free scroll/refresh/tab/shortcut/app intents MUST skip slow +2.5s screenshot upload
+        // even on sparse UIA windows while still running through the real AI brain!
+        let sparse = sample_screen(1, true);
+        for pixel_free in [
+            "把当前页面往下滑一点",
+            "刷新一下页面",
+            "帮我关闭当前标签页",
+            "回到桌面",
+            "复制一下",
+            "撤销刚才的操作",
+            "打开终端",
+        ] {
+            assert!(
+                is_pixel_free_action_prompt(pixel_free),
+                "expected pixel-free action for '{pixel_free}'"
+            );
+            assert!(
+                !should_attach_image(Some(pixel_free), Some(&sparse), false),
+                "pixel-free prompt '{pixel_free}' should skip screenshot even when UIA is sparse"
+            );
+        }
+        // Visual click/inspect/draw requests MUST still attach image on sparse UIA windows!
+        for needs_pixels in [
+            "点击右上角关闭按钮",
+            "帮我点一下中间那个按钮",
+            "看看屏幕上写了什么",
+            "在画图里画个太阳",
+        ] {
+            assert!(
+                should_attach_image(Some(needs_pixels), Some(&sparse), false),
+                "visual prompt '{needs_pixels}' MUST attach screenshot"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@ pub mod som;
 pub mod uia;
 
 pub use capture::{
-    compute_frame_fingerprint, frames_differ, CaptureMethod, CapturedFrame, FrameFingerprint,
+    compute_frame_fingerprint, compute_local_patch_fingerprint, frames_differ,
+    local_patches_differ, CaptureMethod, CapturedFrame, FrameFingerprint, LocalPatchFingerprint,
 };
 pub use som::{
     format_elements_compact, lookup_som_center, lookup_som_element, render_som_image,
@@ -62,8 +63,8 @@ pub struct VisionConfig {
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
-            max_image_width: 1152,
-            jpeg_quality: 72,
+            max_image_width: 960,
+            jpeg_quality: 68,
             uia: UiaExtractionConfig::default(),
             frame_diff_threshold: 0.012,
             prefer_wgc: true,
@@ -786,8 +787,8 @@ mod tests {
             .unwrap();
         assert_eq!(with_img.width, 1920);
         assert_eq!(with_img.height, 1080);
-        assert_eq!(with_img.image_width, Some(1152));
-        assert_eq!(with_img.image_height, Some(648));
+        assert_eq!(with_img.image_width, Some(960));
+        assert_eq!(with_img.image_height, Some(540));
         assert!(with_img.image_base64.is_some());
 
         let without_img = backend.assemble_summary(Some(&frame), ui, false).unwrap();

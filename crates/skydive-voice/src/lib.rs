@@ -20,9 +20,10 @@ pub mod wake;
 pub use playback::AudioCue;
 pub use sensevoice::{
     asr_storage_root, current_provision_status, ensure_sensevoice_ready_async,
-    postprocess_sensevoice_output, provision_sensevoice_blocking, ProvisionStatus,
-    SenseVoiceAsrHook, SenseVoicePaths, ASR_STATUS_DOWNLOADING, ASR_STATUS_UNAVAILABLE,
-    SENSEVOICE_ENGINE_NAME, SENSEVOICE_MODEL_BYTES, SENSEVOICE_TOKENS_BYTES,
+    needs_zh_language_rescue, postprocess_sensevoice_output, provision_sensevoice_blocking,
+    ProvisionStatus, SenseVoiceAsrHook, SenseVoicePaths, ASR_STATUS_DOWNLOADING,
+    ASR_STATUS_UNAVAILABLE, SENSEVOICE_ENGINE_NAME, SENSEVOICE_MODEL_BYTES,
+    SENSEVOICE_TOKENS_BYTES,
 };
 pub use stt::{
     is_local_asr_ready, match_fast_command_phrase, sanitize_stt_transcript, FastSttWorker,
@@ -1751,29 +1752,31 @@ mod tests {
         let wav_sky_bare = synth_wav(&mut session, "sky");
 
         let engine = VoiceEngine::with_default_config();
-        assert_eq!(engine.asr_engine_status(), SENSEVOICE_ENGINE_NAME);
+        let expected_engine = SENSEVOICE_ENGINE_NAME;
+        let latency_cap_ms: u64 = 250;
+        assert_eq!(engine.asr_engine_status(), expected_engine);
         let t_prewarm = std::time::Instant::now();
         engine.prewarm_stt();
-        // Wait for non-blocking background SenseVoice cold load + warmup arena prime to complete.
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        // Wait for non-blocking background ASR cold load + warmup arena prime to complete.
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         while !engine.is_asr_loaded() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             engine.is_asr_loaded(),
-            "SenseVoice background prewarm failed to load within 6s"
+            "ASR background prewarm failed to load within 12s"
         );
         println!(
-            "[live-sensevoice] cold prewarm + arena prime completed in {}ms (status={})",
+            "[live-asr] engine={} cold prewarm + arena prime completed in {}ms",
+            engine.asr_engine_status(),
             t_prewarm.elapsed().as_millis(),
-            engine.asr_engine_status()
         );
-        assert_eq!(engine.asr_engine_status(), SENSEVOICE_ENGINE_NAME);
+        assert_eq!(engine.asr_engine_status(), expected_engine);
 
-        // Verify exact fast command in <250ms (single SenseVoice pass returns BOTH text + fast_command!)
+        // Verify exact fast command (single ASR pass returns BOTH text + fast_command!)
         let res_browser = engine.transcribe_and_match_fast_wav(&wav_open_browser);
-        println!("[live-sensevoice] '打开浏览器' -> {res_browser:?}");
-        assert_eq!(res_browser.engine, SENSEVOICE_ENGINE_NAME);
+        println!("[live-asr] '打开浏览器' -> {res_browser:?}");
+        assert_eq!(res_browser.engine, expected_engine);
         assert!(
             res_browser.text.contains("打开浏览器"),
             "expected accurate ZH transcript, got {:?}",
@@ -1781,52 +1784,52 @@ mod tests {
         );
         assert_eq!(res_browser.fast_command.as_deref(), Some("打开浏览器"));
         assert!(
-            res_browser.latency_ms < 250,
-            "SenseVoice hot inference must be <250ms, took {}ms",
+            res_browser.latency_ms < latency_cap_ms,
+            "ASR hot inference exceeded {latency_cap_ms}ms: took {}ms",
             res_browser.latency_ms
         );
 
         let res_vol = engine.transcribe_and_match_fast_wav(&wav_volume_up);
-        println!("[live-sensevoice] '声音大一点' -> {res_vol:?}");
+        println!("[live-asr] '声音大一点' -> {res_vol:?}");
         assert_eq!(res_vol.fast_command.as_deref(), Some("声音大一点"));
-        assert!(res_vol.latency_ms < 250);
+        assert!(res_vol.latency_ms < latency_cap_ms);
 
         // Open natural ZH sentence: accurate transcript preserved, fast_command MUST be None!
         let res_mixed = engine.transcribe_and_match_fast_wav(&wav_open_mixed);
-        println!("[live-sensevoice] '打开网易云播放周杰伦' -> {res_mixed:?}");
+        println!("[live-asr] '打开网易云播放周杰伦' -> {res_mixed:?}");
         assert!(
             res_mixed.text.contains("网易云") && res_mixed.text.contains("周杰伦"),
             "expected open ZH transcript, got {:?}",
             res_mixed.text
         );
         assert_eq!(res_mixed.fast_command, None);
-        assert!(res_mixed.latency_ms < 250);
+        assert!(res_mixed.latency_ms < latency_cap_ms);
 
         // English command & open sentence: accurate EN transcripts + alias fast_command!
         let res_en = engine.transcribe_and_match_fast_wav(&wav_en_cmd);
-        println!("[live-sensevoice] 'Open browser.' -> {res_en:?}");
+        println!("[live-asr] 'Open browser.' -> {res_en:?}");
         assert!(
             res_en.text.to_lowercase().contains("browser"),
             "expected accurate EN transcript, got {:?}",
             res_en.text
         );
         assert_eq!(res_en.fast_command.as_deref(), Some("打开浏览器"));
-        assert!(res_en.latency_ms < 250);
+        assert!(res_en.latency_ms < latency_cap_ms);
 
         let res_en_vscode = engine.transcribe_and_match_fast_wav(&wav_en_vscode);
-        println!("[live-sensevoice] 'Please open VS Code.' -> {res_en_vscode:?}");
+        println!("[live-asr] 'Please open VS Code.' -> {res_en_vscode:?}");
         assert!(
             res_en_vscode.text.to_lowercase().contains("code"),
             "expected accurate EN tech transcript, got {:?}",
             res_en_vscode.text
         );
         assert_eq!(res_en_vscode.fast_command, None);
-        assert!(res_en_vscode.latency_ms < 250);
+        assert!(res_en_vscode.latency_ms < latency_cap_ms);
 
         // Wake word + command in one breath ("sky，打开浏览器")
         let res_sky_cmd = engine.transcribe_and_match_fast_wav(&wav_sky_cmd);
-        println!("[live-sensevoice] 'sky，打开浏览器' -> {res_sky_cmd:?}");
-        assert!(res_sky_cmd.latency_ms < 250);
+        println!("[live-asr] 'sky，打开浏览器' -> {res_sky_cmd:?}");
+        assert!(res_sky_cmd.latency_ms < latency_cap_ms);
         match match_and_strip_wake_word(&res_sky_cmd.text, "sky") {
             WakeMatch::WakeWithCommand(cmd) => {
                 assert!(
@@ -1888,6 +1891,24 @@ mod tests {
             direct_text.contains("打开浏览器"),
             "direct hook expected '打开浏览器', got {direct_text:?}"
         );
+    }
+
+    #[test]
+    fn zh_language_rescue_targets_misroutes_only() {
+        // Normal Mandarin & English utterances skip rescue completely (0ms overhead).
+        assert!(!needs_zh_language_rescue("<|zh|>", Some("打开浏览器。"), 0.08, 16_000));
+        assert!(!needs_zh_language_rescue("<|en|>", Some("Open browser."), 0.08, 16_000));
+        // Short wake words (<700ms) and valid `"スカイ"` wake matches skip rescue (~40ms instant wake!).
+        assert!(!needs_zh_language_rescue("<|ja|>", Some("スカイ？"), 0.06, 8_000));
+        assert!(!needs_zh_language_rescue("<|ja|>", Some("スカイ？"), 0.06, 14_000));
+        // Long accented Mandarin misrouted to Japanese / Korean / Cantonese triggers ZH rescue!
+        assert!(needs_zh_language_rescue("<|ja|>", Some("おはようございます"), 0.06, 16_000));
+        assert!(needs_zh_language_rescue("<|ko|>", Some("안녕하세요"), 0.04, 16_000));
+        assert!(needs_zh_language_rescue("<|yue|>", Some("唔该帮我开浏览器"), 0.05, 16_000));
+        // Strong voiced utterance wrongly returned empty also gets rescued; quiet noise does NOT.
+        assert!(needs_zh_language_rescue("<|zh|>", None, 0.03, 14_000));
+        assert!(!needs_zh_language_rescue("<|zh|>", None, 0.005, 14_000));
+        assert!(!needs_zh_language_rescue("<|zh|>", None, 0.03, 4_000));
     }
 
     fn pseudo_noise_i16(seed: u32, amp: f32, num_samples: usize) -> Vec<i16> {

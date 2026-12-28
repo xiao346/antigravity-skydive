@@ -23,8 +23,8 @@
 use crate::aec::{AcousticEchoCanceller, LoopbackReferenceBuffer};
 use crate::dsp::{
     compute_rms_i16, compute_voice_band_ratio_16k, compute_zcr_i16, encode_wav_pcm16,
-    prepare_utterance_for_asr, trim_silence_pcm16, AmplitudeMeter, CascadedHighPass,
-    LinearResampler, FRAME_SAMPLES_16K_20MS, TARGET_CAPTURE_SAMPLE_RATE,
+    prepare_utterance_for_asr, trim_silence_pcm16, AmplitudeMeter, BiquadHighPass,
+    CascadedHighPass, LinearResampler, FRAME_SAMPLES_16K_20MS, TARGET_CAPTURE_SAMPLE_RATE,
 };
 use crate::ducking::SystemAudioDucker;
 use crate::extension::SpeechExtensionHooks;
@@ -123,15 +123,21 @@ pub(crate) struct CaptureProcessor {
     mic_muted: Arc<AtomicBool>,
     vad_recording: bool,
     vad: AdaptiveVad,
-    high_pass: CascadedHighPass,
+    /// Transparent 80 Hz 2nd-order HPF for ASR audio (preserves male voice fundamentals 90–140 Hz!).
+    asr_high_pass: BiquadHighPass,
+    /// Steep 130 Hz 4th-order HPF dedicated to Hands-Free VAD & orb meter (crushes 60–110 Hz laptop fan!).
+    vad_high_pass: CascadedHighPass,
     loopback_high_pass: CascadedHighPass,
     aec: AcousticEchoCanceller,
     loopback_buffer: Arc<LoopbackReferenceBuffer>,
     meter: AmplitudeMeter,
     pending_16k: Vec<i16>,
     pending_loopback_16k: Vec<i16>,
+    asr_frame_scratch: Vec<i16>,
     frame_scratch: Vec<i16>,
     loopback_scratch: Vec<i16>,
+    /// Separate pre-roll buffer holding clean 80Hz-HPF audio for ASR (synced 1:1 with VAD pre-roll).
+    asr_pre_roll: VecDeque<Vec<i16>>,
     utterance_buf: Vec<i16>,
     events: broadcast::Sender<VoiceEvent>,
     telemetry: Arc<PlaybackTelemetry>,
@@ -158,6 +164,7 @@ impl CaptureProcessor {
     ) -> Self {
         let vad = AdaptiveVad::new(cfg.vad.clone());
         let ptt_pre_roll_frames = (cfg.ptt_pre_roll_ms / 20).max(1) as usize;
+        let vad_pre_roll_cap = cfg.vad.pre_roll_frames.max(1);
         Self {
             cfg,
             trigger_mode,
@@ -177,15 +184,18 @@ impl CaptureProcessor {
             mic_muted,
             vad_recording: false,
             vad,
-            high_pass: CascadedHighPass::voice_130hz(),
+            asr_high_pass: BiquadHighPass::voice_80hz(),
+            vad_high_pass: CascadedHighPass::voice_130hz(),
             loopback_high_pass: CascadedHighPass::voice_130hz(),
             aec: AcousticEchoCanceller::with_default_config(),
             loopback_buffer,
             meter: AmplitudeMeter::new(),
             pending_16k: Vec::with_capacity(FRAME_SAMPLES_16K_20MS * 2),
             pending_loopback_16k: Vec::with_capacity(FRAME_SAMPLES_16K_20MS * 2),
+            asr_frame_scratch: Vec::with_capacity(FRAME_SAMPLES_16K_20MS),
             frame_scratch: Vec::with_capacity(FRAME_SAMPLES_16K_20MS),
             loopback_scratch: Vec::with_capacity(FRAME_SAMPLES_16K_20MS),
+            asr_pre_roll: VecDeque::with_capacity(vad_pre_roll_cap),
             utterance_buf: Vec::with_capacity(TARGET_CAPTURE_SAMPLE_RATE as usize * 4),
             events,
             telemetry,
@@ -255,6 +265,7 @@ impl CaptureProcessor {
                 self.ducker.restore_async();
             }
             self.vad.reset_utterance();
+            self.asr_pre_roll.clear();
             self.pending_16k.clear();
             self.pending_loopback_16k.clear();
             self.loopback_buffer.clear();
@@ -281,6 +292,7 @@ impl CaptureProcessor {
         }
         self.ducker.restore_async();
         self.ptt_pre_roll.clear();
+        self.asr_pre_roll.clear();
         self.vad.reset_utterance();
         self.reset_aec();
         self.meter.reset();
@@ -442,25 +454,33 @@ impl CaptureProcessor {
             return;
         }
 
-        // 4th-order Butterworth 130 Hz high-pass filter:
-        // crushes 50/60/80/100 Hz laptop fan & chassis rumble by 16–33 dB while keeping
-        // 220 Hz–8 kHz human vowels & sibilants >99% flat (zero heap allocation via scratch buf).
+        // Dual-path filtering:
+        // 1) `asr_frame_scratch`: transparent 80 Hz 2nd-order HPF preserving full male/female
+        //    voice bass & Mandarin 3rd-tone contours for maximum neural ASR accuracy.
+        // 2) `frame_scratch`: steep 130 Hz 4th-order HPF crushing 60–110 Hz laptop fan resonance
+        //    by 16–33 dB for razor-clean Hands-Free VAD & calm orb metering.
+        self.asr_frame_scratch.clear();
+        self.asr_frame_scratch.extend_from_slice(raw_frame);
+        self.asr_high_pass.process_i16_in_place(&mut self.asr_frame_scratch);
+
         self.frame_scratch.clear();
         self.frame_scratch.extend_from_slice(raw_frame);
-        self.high_pass.process_i16_in_place(&mut self.frame_scratch);
+        self.vad_high_pass.process_i16_in_place(&mut self.frame_scratch);
 
         // Explicit PTT / UI-mic session takes priority regardless of background trigger mode.
         if self.ptt_recording {
             let rms = compute_rms_i16(&self.frame_scratch);
             let amp = self.meter.update_rms_above_floor(rms, self.ambient_noise_floor);
             let _ = self.events.send(VoiceEvent::Amplitude(amp));
-            let _ = self.events.send(VoiceEvent::PcmChunk16k(self.frame_scratch.clone()));
+            let _ = self
+                .events
+                .send(VoiceEvent::PcmChunk16k(self.asr_frame_scratch.clone()));
 
             let max_samples =
                 (TARGET_CAPTURE_SAMPLE_RATE as usize * self.cfg.max_ptt_utterance_ms as usize)
                     / 1000;
             if self.utterance_buf.len() < max_samples {
-                self.utterance_buf.extend_from_slice(&self.frame_scratch);
+                self.utterance_buf.extend_from_slice(&self.asr_frame_scratch);
             } else {
                 self.finish_ptt_utterance();
                 return;
@@ -498,11 +518,11 @@ impl CaptureProcessor {
                     if self.ptt_pre_roll.len() >= self.ptt_pre_roll_frames {
                         if let Some(mut recycled) = self.ptt_pre_roll.pop_front() {
                             recycled.clear();
-                            recycled.extend_from_slice(&self.frame_scratch);
+                            recycled.extend_from_slice(&self.asr_frame_scratch);
                             self.ptt_pre_roll.push_back(recycled);
                         }
                     } else {
-                        self.ptt_pre_roll.push_back(self.frame_scratch.clone());
+                        self.ptt_pre_roll.push_back(self.asr_frame_scratch.clone());
                     }
                 }
             }
@@ -532,10 +552,35 @@ impl CaptureProcessor {
                     .aec
                     .process_frame(&self.frame_scratch, &self.loopback_scratch);
                 let frame = aec_res.cleaned_pcm.as_slice();
+                // Use full-bodied 80Hz-HPF audio for ASR when speakers are quiet (preserving male
+                // voice bass & Mandarin tones!), and AEC-cleaned audio when speakers are active!
+                let use_aec_for_asr = loopback_has_audio && aec_res.loopback_rms >= 0.004;
 
                 let mut echo = echo;
                 echo.system_playback_rms = echo.system_playback_rms.max(aec_res.loopback_rms);
                 echo.echo_dominated = echo.echo_dominated || aec_res.echo_dominated;
+
+                if !self.vad_recording {
+                    if echo.echo_dominated {
+                        self.asr_pre_roll.clear();
+                    } else {
+                        let asr_slice: &[i16] = if use_aec_for_asr {
+                            frame
+                        } else {
+                            self.asr_frame_scratch.as_slice()
+                        };
+                        let cap = self.cfg.vad.pre_roll_frames.max(1);
+                        if self.asr_pre_roll.len() >= cap {
+                            if let Some(mut recycled) = self.asr_pre_roll.pop_front() {
+                                recycled.clear();
+                                recycled.extend_from_slice(asr_slice);
+                                self.asr_pre_roll.push_back(recycled);
+                            }
+                        } else {
+                            self.asr_pre_roll.push_back(asr_slice.to_vec());
+                        }
+                    }
+                }
 
                 let echo_gated = echo.echo_gate_active(self.cfg.vad.echo_tail_ms);
                 let system_gated =
@@ -599,19 +644,46 @@ impl CaptureProcessor {
                         self.utterance_buf.clear();
                         let _ = self.events.send(VoiceEvent::SpeechStarted);
 
-                        if !pre_roll.is_empty() {
-                            self.utterance_buf.extend_from_slice(&pre_roll);
-                            let _ = self.events.send(VoiceEvent::PcmChunk16k(pre_roll));
+                        let clean_pre_roll = if !self.asr_pre_roll.is_empty() {
+                            let prior = self.asr_pre_roll.len().saturating_sub(1);
+                            let mut buf = Vec::with_capacity(prior * FRAME_SAMPLES_16K_20MS);
+                            for f in self.asr_pre_roll.drain(..prior) {
+                                buf.extend_from_slice(&f);
+                            }
+                            self.asr_pre_roll.clear();
+                            buf
+                        } else {
+                            pre_roll
+                        };
+
+                        if !clean_pre_roll.is_empty() {
+                            self.utterance_buf.extend_from_slice(&clean_pre_roll);
+                            let _ = self.events.send(VoiceEvent::PcmChunk16k(clean_pre_roll));
                         }
-                        self.utterance_buf.extend_from_slice(frame);
-                        let _ = self.events.send(VoiceEvent::PcmChunk16k(frame.to_vec()));
+                        let asr_slice: &[i16] = if use_aec_for_asr {
+                            frame
+                        } else {
+                            self.asr_frame_scratch.as_slice()
+                        };
+                        self.utterance_buf.extend_from_slice(asr_slice);
+                        let _ = self.events.send(VoiceEvent::PcmChunk16k(asr_slice.to_vec()));
                     }
                     VadDecision::SpeechContinue => {
-                        self.utterance_buf.extend_from_slice(frame);
-                        let _ = self.events.send(VoiceEvent::PcmChunk16k(frame.to_vec()));
+                        let asr_slice: &[i16] = if use_aec_for_asr {
+                            frame
+                        } else {
+                            self.asr_frame_scratch.as_slice()
+                        };
+                        self.utterance_buf.extend_from_slice(asr_slice);
+                        let _ = self.events.send(VoiceEvent::PcmChunk16k(asr_slice.to_vec()));
                     }
                     VadDecision::SpeechEnded => {
-                        self.utterance_buf.extend_from_slice(frame);
+                        let asr_slice: &[i16] = if use_aec_for_asr {
+                            frame
+                        } else {
+                            self.asr_frame_scratch.as_slice()
+                        };
+                        self.utterance_buf.extend_from_slice(asr_slice);
                         self.finish_vad_utterance();
                     }
                 }
@@ -768,16 +840,15 @@ impl CaptureProcessor {
             return;
         }
         let noise_floor = self.vad.noise_floor_rms();
-        let adaptive_trim_rms = self
-            .cfg
-            .trim_threshold_rms
-            .max(self.vad.voice_band_noise_floor_rms() * 1.65)
-            .min(0.015);
+        // Gentle consonant-safe trim (never clips quiet opening s/sh/x/q/f/h/t/k syllables!):
+        let adaptive_trim_rms = (self.cfg.trim_threshold_rms * 0.65)
+            .max(self.vad.voice_band_noise_floor_rms() * 1.45)
+            .min(0.0075);
         let trimmed = trim_silence_pcm16(
             &raw,
             TARGET_CAPTURE_SAMPLE_RATE,
             adaptive_trim_rms,
-            self.cfg.trim_pad_ms,
+            self.cfg.trim_pad_ms.max(140),
         );
         // Never silently discard a soft/far-field VAD utterance (such as quiet "sky"):
         // fall back to the captured raw buffer if silence trimming was too tight!

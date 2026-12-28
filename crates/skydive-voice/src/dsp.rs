@@ -783,14 +783,14 @@ pub fn normalize_speech_pcm16(samples: &[i16]) -> Vec<i16> {
     out
 }
 
-/// Far-field SNR-aware utterance conditioner for local `SenseVoice-Small int8` & cloud ASR:
-/// 1. When room ambient fan noise is notable (`noise_floor_rms >= 0.003`) and speech sits clearly
-///    above it, runs a gentle consonant-preserving 3-band stationary noise cleanup.
-/// 2. Computes active speech RMS across 10 ms windows with far-field sensitivity (`0.0012` floor)
-///    and scales speech cleanly toward SenseVoice's optimal `-17 dBFS` (`0.14` RMS) operating point.
-/// 3. Dynamically bounds gain up to **12.0x (+21.6 dB)** in quiet rooms so far-field speech at
-///    1–2 m sounds studio-clear, while capping gain via `0.018 / noise_floor` in noisy rooms so
-///    background fan hiss is never over-boosted, followed by smooth soft-knee peak limiting (`<= 0.94`).
+/// Far-field SNR-aware utterance conditioner for local neural ASR (`SenseVoice-Small int8`)
+/// and cloud ASR:
+/// - Preserves 100% natural, unchopped speech waveforms (NO heuristic spectral-subtraction gating
+///   that clips soft consonants `s/sh/x/q/t/k/f/h` or distorts vowel formants!).
+/// - Computes active speech RMS across 10 ms windows with far-field sensitivity and scales speech
+///   cleanly toward the neural recognizer's optimal `-17 dBFS` (`0.14` RMS) operating point.
+/// - Dynamically bounds gain up to **12.0x (+21.6 dB)** in quiet rooms while capping noise boost
+///   in noisier rooms, followed by smooth soft-knee peak limiting (`<= 0.94`).
 pub fn prepare_utterance_for_asr(samples: &[i16], noise_floor_rms: f32) -> Vec<i16> {
     if samples.is_empty() {
         return Vec::new();
@@ -800,32 +800,13 @@ pub fn prepare_utterance_for_asr(samples: &[i16], noise_floor_rms: f32) -> Vec<i
     const MIN_ACTIVE_RMS: f32 = 0.0012;
     const MAX_GAIN_HARD: f32 = 12.0;
     const MIN_GAIN: f32 = 0.22;
-    const MAX_BOOSTED_NOISE_RMS: f32 = 0.018;
+    const MAX_BOOSTED_NOISE_RMS: f32 = 0.022;
     const KNEE: f32 = 0.80;
     const CEILING: f32 = 0.94;
     const HEADROOM: f32 = CEILING - KNEE;
 
     let mut working = samples.to_vec();
-    let nf = noise_floor_rms.clamp(0.0, 0.08);
-    let mut effective_nf = nf;
-
-    // Gentle stationary fan-hiss cleanup ONLY when room noise is significant (>0.003) and the
-    // utterance clearly contains speech above that floor (never harms clean studio/TTS audio).
-    if nf >= 0.003 && working.len() >= FRAME_SAMPLES_16K_20MS * 3 {
-        let win = (TARGET_CAPTURE_SAMPLE_RATE as usize / 100).max(1);
-        let peak_win_rms = working
-            .chunks(win)
-            .map(compute_rms_i16)
-            .fold(0.0f32, f32::max);
-        if peak_win_rms >= nf * 1.45 {
-            let mut cleaner = VoiceCleaner::new(TARGET_CAPTURE_SAMPLE_RATE);
-            cleaner.seed_noise_floor(nf * 0.85);
-            for chunk in working.chunks_mut(FRAME_SAMPLES_16K_20MS) {
-                cleaner.process_frame_in_place(chunk);
-            }
-            effective_nf = nf * 0.48;
-        }
-    }
+    let effective_nf = noise_floor_rms.clamp(0.0, 0.08);
 
     let win = (TARGET_CAPTURE_SAMPLE_RATE as usize / 100).max(1); // 10ms
     let mut win_rms = Vec::with_capacity(working.len().div_ceil(win));
@@ -836,7 +817,7 @@ pub fn prepare_utterance_for_asr(samples: &[i16], noise_floor_rms: f32) -> Vec<i
         win_rms.push((r, chunk.len()));
     }
 
-    if max_win_rms < MIN_ACTIVE_RMS || max_win_rms < (effective_nf * 1.45).max(0.0032) {
+    if max_win_rms < MIN_ACTIVE_RMS || max_win_rms < (effective_nf * 1.40).max(0.0032) {
         return working;
     }
 

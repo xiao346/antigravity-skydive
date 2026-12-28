@@ -517,9 +517,19 @@ mod platform {
             tokens_path: &Path,
             num_threads: i32,
         ) -> Result<Self, VoiceError> {
+            Self::new_sense_voice_with_language(api, model_path, tokens_path, num_threads, "auto")
+        }
+
+        pub fn new_sense_voice_with_language(
+            api: Arc<SherpaApi>,
+            model_path: &Path,
+            tokens_path: &Path,
+            num_threads: i32,
+            language: &str,
+        ) -> Result<Self, VoiceError> {
             let model_c = path_to_cstring(model_path)?;
             let tokens_c = path_to_cstring(tokens_path)?;
-            let lang_c = CString::new("auto").expect("static CString");
+            let lang_c = CString::new(language).unwrap_or_else(|_| CString::new("auto").unwrap());
             let provider_c = CString::new("cpu").expect("static CString");
             let decoding_c = CString::new("greedy_search").expect("static CString");
 
@@ -638,6 +648,18 @@ mod platform {
             _model_path: &Path,
             _tokens_path: &Path,
             _num_threads: i32,
+        ) -> Result<Self, VoiceError> {
+            Err(VoiceError::DeviceUnavailable(
+                "sherpa-onnx Windows runtime is only supported on Windows".into(),
+            ))
+        }
+
+        pub fn new_sense_voice_with_language(
+            _api: Arc<SherpaApi>,
+            _model_path: &Path,
+            _tokens_path: &Path,
+            _num_threads: i32,
+            _language: &str,
         ) -> Result<Self, VoiceError> {
             Err(VoiceError::DeviceUnavailable(
                 "sherpa-onnx Windows runtime is only supported on Windows".into(),

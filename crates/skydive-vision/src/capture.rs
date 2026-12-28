@@ -40,8 +40,80 @@ pub struct FrameFingerprint {
     pub luma: Vec<u8>,
 }
 
-const FINGERPRINT_W: usize = 32;
-const FINGERPRINT_H: usize = 18;
+const FINGERPRINT_W: usize = 64;
+const FINGERPRINT_H: usize = 36;
+
+/// Dense 16x16 local luminance patch sampled around an interactive click/drag target
+/// (`192x128` region) so small button presses, checkboxes, and focus carets are detected
+/// accurately without triggering false post-action retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPatchFingerprint {
+    pub luma: Vec<u8>,
+}
+
+/// Samples a dense 16x16 luminance patch centered at physical screen point `(center_x, center_y)`
+/// covering a `192x128` pixel window around the target (<0.02ms).
+pub fn compute_local_patch_fingerprint(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    center_x: i32,
+    center_y: i32,
+) -> LocalPatchFingerprint {
+    const PATCH_GRID: usize = 16;
+    const HALF_W: i32 = 96;
+    const HALF_H: i32 = 64;
+    let mut luma = Vec::with_capacity(PATCH_GRID * PATCH_GRID);
+    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+        luma.resize(PATCH_GRID * PATCH_GRID, 0);
+        return LocalPatchFingerprint { luma };
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let cx = (center_x - origin_x).clamp(0, w - 1);
+    let cy = (center_y - origin_y).clamp(0, h - 1);
+    let x0 = (cx - HALF_W).clamp(0, (w - 1).max(0));
+    let y0 = (cy - HALF_H).clamp(0, (h - 1).max(0));
+    let x1 = (cx + HALF_W).clamp(x0, w - 1);
+    let y1 = (cy + HALF_H).clamp(y0, h - 1);
+    let span_x = (x1 - x0).max(1) as usize;
+    let span_y = (y1 - y0).max(1) as usize;
+
+    for gy in 0..PATCH_GRID {
+        let py = (y0 as usize + (gy * span_y) / (PATCH_GRID - 1)).min((h - 1) as usize);
+        let row_off = py * (width as usize) * 4;
+        for gx in 0..PATCH_GRID {
+            let px = (x0 as usize + (gx * span_x) / (PATCH_GRID - 1)).min((width - 1) as usize);
+            let idx = row_off + px * 4;
+            let r = rgba[idx] as u32;
+            let g = rgba[idx + 1] as u32;
+            let b = rgba[idx + 2] as u32;
+            luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        }
+    }
+    LocalPatchFingerprint { luma }
+}
+
+/// Returns `true` if two local action-target patches show a genuine visual state change
+/// (e.g. button highlight, checkbox toggle, dropdown open, or input focus ring).
+pub fn local_patches_differ(prev: &LocalPatchFingerprint, next: &LocalPatchFingerprint) -> bool {
+    if prev.luma.len() != next.luma.len() || prev.luma.is_empty() {
+        return true;
+    }
+    let mut sum_abs: u64 = 0;
+    let mut changed_cells: usize = 0;
+    for (&a, &b) in prev.luma.iter().zip(next.luma.iter()) {
+        let diff = a.abs_diff(b);
+        sum_abs += diff as u64;
+        if diff >= 8 {
+            changed_cells += 1;
+        }
+    }
+    let mean_norm = (sum_abs as f32) / (prev.luma.len() as f32 * 255.0);
+    mean_norm >= 0.006 || changed_cells >= 3
+}
 
 /// Compute a lightweight 32x18 luminance fingerprint from a raw RGBA8 buffer.
 /// Samples evenly across the frame in O(576) pixel reads (<0.1ms at 1080p).

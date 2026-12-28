@@ -12,7 +12,7 @@ use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput, Captio
 use crate::memory::MemoryStore;
 use crate::parser::{
     build_acp_turn_text, parse_structured_response, ParsedBrainResponse, StreamingReplyFilter,
-    PLAN_CLOSE_TAG,
+    PLAN_CLOSE_TAG, SKYDIVE_SYSTEM_INSTRUCTION,
 };
 use crate::router::{route_turn, IntentRoute};
 use crate::util::bytes_to_base64;
@@ -285,6 +285,7 @@ struct AcpConnection {
     session_id: String,
     current_model: String,
     system_header_sent: bool,
+    visual_turns_in_session: u32,
     alive: Arc<AtomicBool>,
     child: Child,
 }
@@ -656,6 +657,7 @@ impl AntigravityAcpBrain {
             session_id,
             current_model,
             system_header_sent: false,
+            visual_turns_in_session: 0,
             alive,
             child,
         });
@@ -712,6 +714,68 @@ impl AntigravityAcpBrain {
             }
         }
 
+        // Silently prime the backend model + system instruction once at startup (`active_turn`
+        // is None so ZERO UI events/captions/TTS emit!), cutting 2.5–4.0s off the user's first turn!
+        // Uses `send_rpc_cancellable` + `cancel_handle` so if the user speaks early right after
+        // startup, `cancel_now()` interrupts priming immediately without blocking!
+        if !conn.system_header_sent {
+            let prime_id = self.alloc_id();
+            let prime_text = format!(
+                "{SKYDIVE_SYSTEM_INSTRUCTION}\n\n[系统预热] 仅回复 OK，不要输出任何计划块或调用工具。"
+            );
+            let prime_req =
+                build_prompt_request(prime_id, &conn.session_id, &prime_text, None, false, None);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_notify = Arc::new(Notify::new());
+            *self.cancel_handle.lock().unwrap() = Some(CancelHandle {
+                stdin_tx: conn.stdin_tx.clone(),
+                session_id: conn.session_id.clone(),
+                active_cancel: Arc::clone(&cancel_flag),
+                cancel_notify: Arc::clone(&cancel_notify),
+            });
+            let stdin_tx = conn.stdin_tx.clone();
+            let pending = Arc::clone(&conn.pending);
+            drop(guard);
+
+            let outcome = send_rpc_cancellable(
+                &stdin_tx,
+                &pending,
+                prime_id,
+                &prime_req,
+                Duration::from_secs(12),
+                CancelWatch {
+                    flag: &cancel_flag,
+                    notify: &cancel_notify,
+                    grace: Duration::from_millis(1200),
+                },
+            )
+            .await;
+            *self.cancel_handle.lock().unwrap() = None;
+
+            match outcome {
+                CancellableRpcOutcome::Response(Ok(_)) if !cancel_flag.load(Ordering::Acquire) => {
+                    if let Some(c) = self.conn.lock().await.as_mut() {
+                        c.system_header_sent = true;
+                    }
+                    info!("Pre-warmed `agy acp` backend KV/TLS & system framing silently");
+                }
+                CancellableRpcOutcome::CancelGraceTimedOut => {
+                    warn!("Prewarm priming cancelled & timed out; recycling stale connection");
+                    let stale = self.conn.lock().await.take();
+                    if let Some(mut c) = stale {
+                        c.alive.store(false, Ordering::Relaxed);
+                        let _ = c.child.start_kill();
+                    }
+                }
+                CancellableRpcOutcome::Response(Err(e)) => {
+                    warn!("Silent prewarm priming prompt failed (will inject header on turn 1): {e}");
+                }
+                CancellableRpcOutcome::Response(Ok(_)) => {
+                    debug!("Silent prewarm priming interrupted by early user turn");
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -726,6 +790,33 @@ impl AntigravityAcpBrain {
 
         if let Some(frame) = &input.screen {
             *self.latest_screen.lock().unwrap() = Some(frame.clone());
+        }
+
+        // Rotate stale visual sessions cleanly once >=4 full screenshots have accumulated in
+        // context (preventing multi-turn vision token bloat and stale-coordinate confusion;
+        // concise conversational history is preserved automatically via `self.memory`).
+        let should_rotate_visual = {
+            let guard = self.conn.lock().await;
+            guard.as_ref().is_some_and(|c| {
+                c.visual_turns_in_session >= 4
+                    && !input
+                        .text
+                        .as_deref()
+                        .unwrap_or("")
+                        .starts_with("上一步已完成")
+            })
+        };
+        if should_rotate_visual {
+            info!("Rotating `agy acp` session after 4 visual turns to keep context lean & fast");
+            let mut guard = self.conn.lock().await;
+            if let Some(mut old) = guard.take() {
+                old.alive.store(false, Ordering::Relaxed);
+                let _ = old.child.start_kill();
+                tokio::spawn(async move {
+                    let _ = old.child.wait().await;
+                });
+            }
+            *self.cancel_handle.lock().unwrap() = None;
         }
 
         self.ensure_connected(input.cwd.as_deref()).await?;
@@ -909,9 +1000,14 @@ impl AntigravityAcpBrain {
             return Err(BrainError::Cancelled);
         }
 
-        if include_header {
+        if include_header || route.attach_image {
             if let Some(conn) = self.conn.lock().await.as_mut() {
-                conn.system_header_sent = true;
+                if include_header {
+                    conn.system_header_sent = true;
+                }
+                if route.attach_image {
+                    conn.visual_turns_in_session = conn.visual_turns_in_session.saturating_add(1);
+                }
             }
         }
         self.memory.mark_synced_to_acp(sync_watermark);
