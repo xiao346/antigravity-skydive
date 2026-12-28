@@ -285,7 +285,6 @@ struct AcpConnection {
     session_id: String,
     current_model: String,
     system_header_sent: bool,
-    visual_turns_in_session: u32,
     alive: Arc<AtomicBool>,
     child: Child,
 }
@@ -380,16 +379,35 @@ impl AntigravityAcpBrain {
         let cwd = cwd_override
             .map(ToString::to_string)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.default_cwd.lock().unwrap().clone());
+            .unwrap_or_else(|| {
+                // Prefer an isolated empty desktop workspace for `agy acp` so it never scans a
+                // giant repo unless an explicit `cwd_override` is passed (faster startup & zero
+                // accidental workspace tool calls!).
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    let lean_dir = PathBuf::from(local)
+                        .join("AntigravitySkydive")
+                        .join("acp-workspace");
+                    if std::fs::create_dir_all(&lean_dir).is_ok() {
+                        if let Some(s) = lean_dir.to_str() {
+                            return s.to_string();
+                        }
+                    }
+                }
+                self.default_cwd.lock().unwrap().clone()
+            });
 
         info!(path = %bin.display(), cwd = %cwd, "Spawning persistent `agy acp` process");
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args([
+            "acp",
+            "--include-default-customizations=false",
+            "--disable-telemetry",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -657,7 +675,6 @@ impl AntigravityAcpBrain {
             session_id,
             current_model,
             system_header_sent: false,
-            visual_turns_in_session: 0,
             alive,
             child,
         });
@@ -674,7 +691,7 @@ impl AntigravityAcpBrain {
         let target_fast_model = {
             let cfg = self.config.lock().unwrap();
             if cfg.agy_fast_model.trim().is_empty() {
-                "gemini-helium-low".to_string()
+                "claude-sonnet-5-5-low".to_string()
             } else {
                 cfg.agy_fast_model.clone()
             }
@@ -742,7 +759,7 @@ impl AntigravityAcpBrain {
                 &pending,
                 prime_id,
                 &prime_req,
-                Duration::from_secs(12),
+                Duration::from_secs(25),
                 CancelWatch {
                     flag: &cancel_flag,
                     notify: &cancel_notify,
@@ -792,33 +809,8 @@ impl AntigravityAcpBrain {
             *self.latest_screen.lock().unwrap() = Some(frame.clone());
         }
 
-        // Rotate stale visual sessions cleanly once >=4 full screenshots have accumulated in
-        // context (preventing multi-turn vision token bloat and stale-coordinate confusion;
-        // concise conversational history is preserved automatically via `self.memory`).
-        let should_rotate_visual = {
-            let guard = self.conn.lock().await;
-            guard.as_ref().is_some_and(|c| {
-                c.visual_turns_in_session >= 4
-                    && !input
-                        .text
-                        .as_deref()
-                        .unwrap_or("")
-                        .starts_with("上一步已完成")
-            })
-        };
-        if should_rotate_visual {
-            info!("Rotating `agy acp` session after 4 visual turns to keep context lean & fast");
-            let mut guard = self.conn.lock().await;
-            if let Some(mut old) = guard.take() {
-                old.alive.store(false, Ordering::Relaxed);
-                let _ = old.child.start_kill();
-                tokio::spawn(async move {
-                    let _ = old.child.wait().await;
-                });
-            }
-            *self.cancel_handle.lock().unwrap() = None;
-        }
-
+        // Keep the warm `agy acp` process alive across turns (1M-token context easily holds
+        // dozens of compressed screenshots without paying a 10s mid-chat cold respawn penalty!).
         self.ensure_connected(input.cwd.as_deref()).await?;
 
         // Grab short lock on conn to hot-switch model (3ms) and set up streaming capture.
@@ -1000,14 +992,9 @@ impl AntigravityAcpBrain {
             return Err(BrainError::Cancelled);
         }
 
-        if include_header || route.attach_image {
+        if include_header {
             if let Some(conn) = self.conn.lock().await.as_mut() {
-                if include_header {
-                    conn.system_header_sent = true;
-                }
-                if route.attach_image {
-                    conn.visual_turns_in_session = conn.visual_turns_in_session.saturating_add(1);
-                }
+                conn.system_header_sent = true;
             }
         }
         self.memory.mark_synced_to_acp(sync_watermark);

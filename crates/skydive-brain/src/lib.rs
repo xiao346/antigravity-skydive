@@ -184,14 +184,14 @@ mod tests {
         assert_eq!(code_route.intent, SuggestedIntent::CodeOrDeep);
         assert!(!code_route.attach_image);
 
-        // Straightforward GUI action with rich UIA tree -> fast model (`gemini-helium-low`), text-only UI tree (2.3s)!
+        // Straightforward GUI action with rich UIA tree -> fast model (`claude-sonnet-5-5-low`), text-only UI tree!
         let rich_screen = sample_screen(8, true);
         let gui_route = route_turn(
             &BrainTurnInput::text("帮我点开设置里的显示").with_screen(Some(rich_screen)),
             &cfg,
         );
         assert_eq!(gui_route.model_tier, ModelTier::Fast);
-        assert_eq!(gui_route.target_model_id, "gemini-helium-low");
+        assert_eq!(gui_route.target_model_id, "claude-sonnet-5-5-low");
         assert_eq!(gui_route.intent, SuggestedIntent::Act);
         assert!(!gui_route.attach_image);
 
@@ -1512,7 +1512,7 @@ mod tests {
             "回到桌面",
             "复制一下",
             "撤销刚才的操作",
-            "打开终端",
+            "浏览器退回最小化",
         ] {
             assert!(
                 is_pixel_free_action_prompt(pixel_free),
@@ -1523,16 +1523,21 @@ mod tests {
                 "pixel-free prompt '{pixel_free}' should skip screenshot even when UIA is sparse"
             );
         }
-        // Visual click/inspect/draw requests MUST still attach image on sparse UIA windows!
+        // Visual click/inspect/draw, multi-step compound prompts (e.g. WeChat/Taobao), and
+        // autonomous continuation steps MUST ALWAYS attach the screenshot on sparse UIA windows!
         for needs_pixels in [
             "点击右上角关闭按钮",
             "帮我点一下中间那个按钮",
             "看看屏幕上写了什么",
             "在画图里画个太阳",
+            "打开微信给置顶联系人发一个你好",
+            "上一步已完成，请观察当前最新屏幕继续完成任务：打开微信给自顶联系人发一个你。",
+            "刚执行「点击不保存」后屏幕几乎没有变化",
+            "不保存。",
         ] {
             assert!(
                 should_attach_image(Some(needs_pixels), Some(&sparse), false),
-                "visual prompt '{needs_pixels}' MUST attach screenshot"
+                "visual/continuation prompt '{needs_pixels}' MUST attach screenshot"
             );
         }
     }
@@ -1789,15 +1794,47 @@ mod tests {
     }
 
     #[test]
-    fn default_agy_fast_model_is_gemini_helium_low() {
+    fn default_agy_fast_model_is_claude_sonnet_low() {
         let cfg = SkydiveConfig::default();
-        assert_eq!(cfg.agy_fast_model, "gemini-helium-low");
+        assert_eq!(cfg.agy_fast_model, "claude-sonnet-5-5-low");
 
         let mut empty_fast = cfg.clone();
         empty_fast.agy_fast_model = "   ".into();
         let route = route_turn(&BrainTurnInput::text("你好"), &empty_fast);
         assert_eq!(route.model_tier, ModelTier::Fast);
-        assert_eq!(route.target_model_id, "gemini-helium-low");
+        assert_eq!(route.target_model_id, "claude-sonnet-5-5-low");
+    }
+
+    #[test]
+    fn forgiving_parser_handles_window_control_unwrapped_actions_and_string_hotkeys() {
+        // 1) Bare window_control JSON without action_batch wrapper
+        let raw1 = "收起浏览器。\n<skydive_plan>{\"action\":\"window_control\",\"command\":\"minimize\"}</skydive_plan>";
+        let p1 = parse_structured_response(raw1, None);
+        let b1 = p1.action_batch.expect("expected unwrapped window_control batch");
+        assert_eq!(b1.actions.len(), 1);
+        match &b1.actions[0] {
+            DesktopAction::Hotkey { keys } => assert_eq!(keys, &vec!["WindowMinimize".to_string()]),
+            other => panic!("expected WindowMinimize hotkey, got {other:?}"),
+        }
+
+        // 2) `steps` + string `shortcut` + `enter` alias
+        let raw2 = "好了。\n<skydive_plan>{\"steps\":[{\"action\":\"shortcut\",\"shortcut\":\"Ctrl+L\"},{\"action\":\"type\",\"text\":\"hello\",\"enter\":true}]}</skydive_plan>";
+        let p2 = parse_structured_response(raw2, None);
+        let b2 = p2.action_batch.expect("expected steps batch");
+        assert_eq!(b2.actions.len(), 2);
+        match &b2.actions[0] {
+            DesktopAction::Hotkey { keys } => {
+                assert_eq!(keys, &vec!["Ctrl".to_string(), "L".to_string()])
+            }
+            other => panic!("expected Ctrl+L hotkey, got {other:?}"),
+        }
+        match &b2.actions[1] {
+            DesktopAction::TypeText { text, press_enter } => {
+                assert_eq!(text, "hello");
+                assert!(*press_enter);
+            }
+            other => panic!("expected TypeText, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1904,7 +1941,7 @@ mod tests {
     async fn live_agy_acp_smoke() {
         let bin = discover_agy_binary().expect("agy binary should be discoverable");
         let cfg = SkydiveConfig::default();
-        assert_eq!(cfg.agy_fast_model, "gemini-helium-low");
+        assert_eq!(cfg.agy_fast_model, "claude-sonnet-5-5-low");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let brain = AntigravityAcpBrain::new(cfg, ".", tx).with_binary_path(bin);
 
@@ -1915,7 +1952,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "prewarm must not emit UI events");
         assert_eq!(
             brain.current_model_id().await.as_deref(),
-            Some("gemini-helium-low")
+            Some("claude-sonnet-5-5-low")
         );
 
         let t_turn = std::time::Instant::now();
@@ -1945,7 +1982,7 @@ mod tests {
         assert!(got_final, "expected FinalReply from live agy acp");
         assert!(got_clause, "expected SpeakClause from live agy acp");
         eprintln!(
-            "[live_agy_acp_smoke] model=gemini-helium-low prewarm={}ms turn={}ms reply={:?}",
+            "[live_agy_acp_smoke] model=claude-sonnet-5-5-low prewarm={}ms turn={}ms reply={:?}",
             prewarm_ms, turn_ms, final_text
         );
 

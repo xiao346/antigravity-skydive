@@ -1163,7 +1163,8 @@ mod imp {
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos,
         ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     pub fn get_cursor_pos() -> ScreenPoint {
@@ -1419,7 +1420,7 @@ mod imp {
         let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), start, 55);
         move_mouse_smooth(start, pre_glide, controller, on_cursor)?;
 
-        let clamped_ms = duration_ms.clamp(45, 8000);
+        let clamped_ms = duration_ms.clamp(45, 420);
         // Target ~120Hz (~8.33ms per emitted step) while preserving every polyline vertex.
         let target_steps = ((clamped_ms as f64) / 8.333)
             .round()
@@ -1692,6 +1693,24 @@ mod imp {
     }
 
     pub fn send_hotkey(keys: &[String]) -> Result<(), InputError> {
+        if keys.len() == 1 {
+            let k = keys[0].trim().to_lowercase();
+            let sw = match k.as_str() {
+                "windowminimize" | "window_minimize" | "minimize_window" => Some(SW_MINIMIZE),
+                "windowmaximize" | "window_maximize" | "maximize_window" => Some(SW_MAXIMIZE),
+                "windowrestore" | "window_restore" | "restore_window" => Some(SW_RESTORE),
+                _ => None,
+            };
+            if let Some(cmd) = sw {
+                unsafe {
+                    let hwnd = GetForegroundWindow();
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, cmd);
+                    }
+                }
+                return Ok(());
+            }
+        }
         let vks: Vec<VIRTUAL_KEY> = keys.iter().filter_map(|k| parse_vk(k)).collect();
         if vks.is_empty() {
             return Ok(());

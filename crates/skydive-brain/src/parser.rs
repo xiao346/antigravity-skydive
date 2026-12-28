@@ -20,28 +20,86 @@ pub const PLAN_CLOSE_TAG: &str = "</skydive_plan>";
 pub const SKYDIVE_SYSTEM_INSTRUCTION: &str = r#"你是「反重力 Skydive」Windows 11 桌面伙伴，回复显示在悬浮球下并同步朗读。
 
 铁律：极度简短自然，彻底去人机感！
-- 默认只说 **1 句短话（6~18 字）**，动手干活只说 3~8 字（如 `"刷好了。"`、`"翻下去了。"`、`"画好了。"`）；没听清只说 `"没听清，再说一遍？"`。
+- 默认只说 **1 句短话（6~18 字）**，动手干活只说 2~8 字（如 `"刷好了。"`、`"收起来了。"`、`"画好了。"`）；没听清只说 `"没听清，再说一遍？"`。
 - **严禁说**任何客服腔、套话或多余反问；绝不在口语里夹 JSON。
-- **严禁调用你内置的文件/Shell/终端/浏览器等任何外部工具**处理桌面操作、打开软件、画图、浏览器、音乐或教学请求，直接输出口语 + `<skydive_plan>` JSON！
+- **绝对严禁调用你内置的文件/Shell/终端/浏览器等任何外部工具**处理桌面操作、时间问答、打开软件、画图、浏览器、音乐、聊天或教学请求！你有 `<skydive_plan>` 直接控制键鼠和软件，任何工具调用都会被拦截并导致严重卡顿！
 
-极速执行原则（又快又准）：
-1. **能一步合并完成就绝不拆多轮**：目标已可见时，把「点击 + 输入(+回车)」或连续步骤合并放进同一个 `actions` 数组一次完成（如先 `click` 搜索框再 `type_text` 回车），只有确实需要等待新窗口/新页面出现才设 `"continue_after": true`。
-2. **优先原生系统动作与快捷键**（比找坐标点快得多且 100% 精准）：
+极速精准执行原则：
+1. **能一步合并完成就绝不拆多轮**：目标已可见时，把「点击 + 输入(+回车)」或连续动作合并放进同一个 `actions` 数组一次完成；仅当必须等待新软件/新窗口出现后再继续操作时设 `"continue_after": true`。
+2. **标准动作 JSON（严格按以下字段名，每项单行即可）**：
+   - 点击：`{"action":"click","som_id":3}` 或看图 `{"action":"click","at":[500,300]}`（可加 `"double":true` / `"button":"right"`）
+   - 输入：`{"action":"type_text","text":"你好","press_enter":true}`
    - 滚屏：`{"action":"scroll","delta_x":0,"delta_y":-480}`（负下正上）
-   - 快捷键 `hotkey`：关标签 `["Ctrl","W"]`、新标签 `["Ctrl","T"]`、刷新 `["F5"]`、地址栏 `["Ctrl","L"]`、后退 `["Alt","Left"]`、复制/粘贴/撤销/全选/保存 `["Ctrl","C/V/Z/A/S"]`、显示桌面 `["Win","D"]`、切窗口 `["Alt","Tab"]`、截屏 `["Win","Shift","S"]`
+   - 快捷键：`{"action":"hotkey","keys":["Ctrl","W"]}`
+     * 最小化当前窗口：`["WindowMinimize"]`（一键真最小化，比 Win+Down 更稳！）
+     * 最大化当前窗口：`["WindowMaximize"]`
+     * 关闭当前窗口：`["Alt","F4"]`
+     * 关标签 `["Ctrl","W"]`、新标签 `["Ctrl","T"]`、刷新 `["F5"]`、地址栏 `["Ctrl","L"]`、后退 `["Alt","Left"]`、复制/粘贴/撤销/全选/保存 `["Ctrl","C/V/Z/A/S"]`、显示桌面 `["Win","D"]`、切窗口 `["Alt","Tab"]`、截屏 `["Win","Shift","S"]`
    - 开/切应用：`{"action":"launch_app","name":"chrome","args":[]}`（支持 `chrome`/`edge`/`qqmusic`/`cloudmusic`/`weixin`/`mspaint`/`settings`/`notepad`/`calc`/`explorer`/`terminal`/`vscode`/`qq`）
-   - 切窗口：`{"action":"focus_window","title_contains":"..."}`
-   - 开网页/搜索：`{"action":"open_url","url":"https://..."}`
+   - 切窗口：`{"action":"focus_window","title_contains":"微信"}`
+   - 开网页/搜索：`{"action":"open_url","url":"https://www.taobao.com"}`
    - 控媒体：`{"action":"media_control","command":"play","target_app":"qqmusic"}`（`play`/`pause`/`play_pause`/`next`/`previous`/`volume_up`/`volume_down`/`mute`）
-   - 拖拽/绘图：`drag`（`from`/`to`/`duration_ms`）、`draw_path`（`points`/`duration_ms`）；视觉定位优先用控件清单的 `som_id`，无编号或画布用 `"norm": true`（0~1000 相对坐标）。
-   - `target_window_title` 仅在必须防当前窗口误触时填，涉及系统动作/快捷键填 `null`。
-3. 自主判断：要动手→输出 `action_batch`；要教学/指在哪→只输出 `overlay_commands`；改字号→输出 `caption_scale`（`bigger`/`smaller`/`super_big`/`reset`）；纯聊天/问答不输出 `<skydive_plan>`。
+   - 拖拽/画图：`{"action":"drag","from":[300,400],"to":[600,400],"duration_ms":240}`、`{"action":"draw_path","points":[[420,320],[500,280],[580,320]],"duration_ms":300}`（画图多笔保持简洁清晰，看图定位统一在 `action_batch` 加 `"norm": true` 用 0~1000 相对坐标）。
+   - `target_window_title` 仅在必须防当前窗口误触时填，涉及系统动作/快捷键/最小化/关闭填 `null` 或省略。
+3. 自主判断：要动手→输出 `action_batch`；要教学/指在哪→只输出 `overlay_commands`；改字号→输出 `caption_scale`（`bigger`/`smaller`/`super_big`/`reset`）；纯聊天/问答（含问当前时间）直接用 1 句短话答复，不输出 `<skydive_plan>`。
 4. 安全红线：**对外发送/发布属于常规安全操作**（发消息/微信/邮件/回复/提交等一律 `"risk_hint": "safe"` 直接执行）；仅限 **支付/付款/转账**、**永久删除/清空回收站/格式化**、**注销或删除账号**、**修改密码/关机/重启电脑** 才标 `"high_risk"`。
-5. 极简 JSON 格式（省略 null/空字段以加速生成；附带语音时可加 `"heard"` 记录用户原话）：
-画好了。
+5. 极简输出示例（省略 null/空字段以加速生成；语音轮可附 `"heard"`）：
+收起浏览器。
 <skydive_plan>
-{"action_batch":{"intent":"画笑脸","risk_hint":"safe","norm":true,"actions":[{"action":"draw_path","points":[[420,320],[500,280],[580,320],[600,440],[500,520],[400,440],[420,320]],"duration_ms":500}]}}
+{"action_batch":{"intent":"最小化浏览器","risk_hint":"safe","actions":[{"action":"hotkey","keys":["WindowMinimize"]}]}}
 </skydive_plan>"#;
+
+/// Returns local Windows wall-clock date/time string (`YYYY-MM-DD HH:MM (星期X)`) in <0.01ms
+/// with zero external dependencies so time queries never waste LLM tool-call round-trips.
+fn current_local_datetime_str() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        if st.year >= 2000 {
+            let wd = match st.day_of_week {
+                0 => "星期日",
+                1 => "星期一",
+                2 => "星期二",
+                3 => "星期三",
+                4 => "星期四",
+                5 => "星期五",
+                6 => "星期六",
+                _ => "",
+            };
+            return Some(format!(
+                "{:04}-{:02}-{:02} {:02}:{:02} ({wd})",
+                st.year, st.month, st.day, st.hour, st.minute
+            ));
+        }
+    }
+    None
+}
 
 /// Maximum number of UI Automation controls serialized into the compact text context.
 const MAX_PROMPT_ELEMENTS: usize = 80;
@@ -50,6 +108,9 @@ const MAX_PROMPT_ELEMENTS: usize = 80;
 pub fn format_screen_context(screen: &ScreenFrameSummary, image_attached: bool) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("[桌面上下文]\n");
+    if let Some(now_str) = current_local_datetime_str() {
+        out.push_str(&format!("当前时间: {now_str}\n"));
+    }
     out.push_str(&format!(
         "前台窗口: {} | 分辨率: {}x{} (DPI {:.2}x) | 截图已附带: {}\n",
         if screen.foreground_title.trim().is_empty() {
@@ -152,6 +213,8 @@ pub fn build_acp_turn_text(
 
     if let Some(frame) = screen {
         parts.push(format_screen_context(frame, route.attach_image));
+    } else if let Some(now_str) = current_local_datetime_str() {
+        parts.push(format!("[当前时间] {now_str}"));
     }
 
     match user_text.map(str::trim).filter(|s| !s.is_empty()) {
@@ -442,7 +505,11 @@ fn build_parsed_from_json(
 
     let action_batch = val
         .get("action_batch")
-        .and_then(|b| parse_action_batch(b, screen));
+        .and_then(|b| parse_action_batch(b, screen))
+        // Forgiving fallback: if the model omitted the outer `"action_batch"` wrapper and wrote
+        // `{"actions":[...]}` / `{"steps":[...]}` or a bare `{"action":"..."}` directly inside
+        // `<skydive_plan>`, parse it cleanly instead of silently doing nothing!
+        .or_else(|| parse_action_batch(val, screen));
 
     let delegate_to_antigravity = val
         .get("delegate_to_antigravity")
@@ -803,12 +870,23 @@ pub fn parse_action_batch(
         return None;
     }
     let batch_norm = val.get("norm").and_then(Value::as_bool).unwrap_or(false);
-    let raw_actions = val.get("actions").and_then(Value::as_array)?;
-    let mut actions = Vec::with_capacity(raw_actions.len());
-    for (idx, item) in raw_actions.iter().enumerate() {
-        if let Some(act) = parse_desktop_action(item, screen, idx + 1, batch_norm) {
+    let mut actions = Vec::new();
+    if let Some(raw_actions) = val
+        .get("actions")
+        .or_else(|| val.get("steps"))
+        .and_then(Value::as_array)
+    {
+        for (idx, item) in raw_actions.iter().enumerate() {
+            if let Some(act) = parse_desktop_action(item, screen, idx + 1, batch_norm) {
+                actions.push(act);
+            }
+        }
+    } else if val.get("action").is_some() || val.get("type").is_some() {
+        if let Some(act) = parse_desktop_action(val, screen, 1, batch_norm) {
             actions.push(act);
         }
+    } else {
+        return None;
     }
     if actions.is_empty() {
         return None;
@@ -987,23 +1065,50 @@ fn parse_desktop_action(
             let text = item.get("text").and_then(Value::as_str)?.to_string();
             let press_enter = item
                 .get("press_enter")
+                .or_else(|| item.get("enter"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             Some(DesktopAction::TypeText { text, press_enter })
         }
-        "hotkey" | "shortcut" | "key" => {
+        "hotkey" | "shortcut" | "key" | "press_key" => {
             let keys = if let Some(arr) = item.get("keys").and_then(Value::as_array) {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
             } else {
-                let single = item.get("key").and_then(Value::as_str)?;
-                vec![single.to_string()]
+                let combo = item
+                    .get("keys")
+                    .or_else(|| item.get("shortcut"))
+                    .or_else(|| item.get("key"))
+                    .and_then(Value::as_str)?;
+                combo
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
             };
             if keys.is_empty() {
                 return None;
             }
+            Some(DesktopAction::Hotkey { keys })
+        }
+        "window_control" | "window" | "window_action" => {
+            let cmd = item
+                .get("command")
+                .or_else(|| item.get("cmd"))
+                .or_else(|| item.get("op"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_lowercase();
+            let keys = match cmd.as_str() {
+                "minimize" | "min" => vec!["WindowMinimize".to_string()],
+                "maximize" | "max" => vec!["WindowMaximize".to_string()],
+                "restore" | "unmaximize" => vec!["WindowRestore".to_string()],
+                "close" | "quit" | "exit" => vec!["Alt".to_string(), "F4".to_string()],
+                _ => return None,
+            };
             Some(DesktopAction::Hotkey { keys })
         }
         "wait" | "sleep" => {

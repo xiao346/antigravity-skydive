@@ -12,7 +12,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
@@ -443,6 +443,10 @@ fn playback_loop(
     events: broadcast::Sender<VoiceEvent>,
 ) {
     let mut output: Option<OutputSlot> = None;
+    // Tracks expected wall-clock end of queued PCM so a stalled Windows WASAPI/Bluetooth
+    // audio device (where `rodio::Sink::empty()` never becomes true after unplug/sleep)
+    // is automatically recovered instead of freezing `is_playing` and the 15s wake countdown!
+    let mut expected_finish_at: Option<Instant> = None;
 
     loop {
         let poll_timeout = if telemetry.is_playing.load(Ordering::Relaxed) {
@@ -565,6 +569,12 @@ fn playback_loop(
                 }
 
                 if let Some(slot) = output.as_mut() {
+                    let denom = (sample_rate.max(1) as u64) * (channels.max(1) as u64);
+                    let clip_ms = ((samples.len() as u64) * 1000).div_ceil(denom).max(20);
+                    let now = Instant::now();
+                    let base = expected_finish_at.filter(|&t| t > now).unwrap_or(now);
+                    expected_finish_at = Some(base + Duration::from_millis(clip_ms));
+
                     let buf = SamplesBuffer::new(channels, sample_rate, samples);
                     let monitored = MonitoredSource::new(buf, generation, Arc::clone(&telemetry));
                     slot.sink.set_volume(vol);
@@ -581,6 +591,7 @@ fn playback_loop(
                 }
             }
             Ok(PlaybackCmd::StopNow) => {
+                expected_finish_at = None;
                 let vol = f32::from_bits(telemetry.volume_bits.load(Ordering::Relaxed));
                 if let Some(slot) = output.as_mut() {
                     slot.reset_sink(vol);
@@ -600,7 +611,8 @@ fn playback_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        // Detect natural end of audio playback once sink empties and no TTS clauses remain in-flight.
+        // Detect natural end of audio playback once sink empties and no TTS clauses remain in-flight,
+        // OR auto-recover if the Windows WASAPI/Bluetooth output device stalled past `expected_finish_at + 1.2s`.
         if telemetry.is_playing.load(Ordering::Acquire) {
             let current_gen = telemetry.current_generation();
             let tts_still_synthesizing =
@@ -608,8 +620,18 @@ fn playback_loop(
                     || telemetry.pending_tts_jobs.load(Ordering::Acquire) > 0;
             let has_pending_cmds = telemetry.pending_play_cmds.load(Ordering::Acquire) > 0;
             let sink_empty = output.as_ref().map(|s| s.sink.empty()).unwrap_or(true);
+            let sink_stalled = !sink_empty
+                && expected_finish_at
+                    .is_some_and(|t| Instant::now() > t + Duration::from_millis(1200));
 
-            if sink_empty && !tts_still_synthesizing && !has_pending_cmds {
+            if (sink_empty || sink_stalled) && !tts_still_synthesizing && !has_pending_cmds {
+                if sink_stalled {
+                    warn!("Audio output sink stalled >1.2s past clip end; resetting Windows output stream");
+                    if let Some(old) = output.take() {
+                        old.sink.stop();
+                    }
+                }
+                expected_finish_at = None;
                 telemetry.set_rms(0.0);
                 if telemetry.is_playing.swap(false, Ordering::SeqCst) {
                     telemetry

@@ -76,8 +76,8 @@ impl Default for VadConfig {
             zcr_min: 0.012,
             zcr_max: 0.48,
             speech_start_frames: 4,             // 80ms continuous voiced vowel (rejects 15-45ms clicks/keys)
-            speech_end_silence_frames: 21,      // 420ms for multi-clause sentences
-            speech_end_silence_frames_short: 15, // 300ms snappy endpoint for crisp short commands & "sky"
+            speech_end_silence_frames: 17,      // 340ms crisp endpoint for normal multi-clause sentences
+            speech_end_silence_frames_short: 13, // 260ms ultra-snappy endpoint for short commands & "sky"
             max_onset_crest_factor: 5.0,        // keystrokes/clicks spike 5.5-13.0; vowels sit 1.7-4.3
             min_onset_periodicity: 0.38,        // human vowels score 0.48-0.95; clicks/rustles 0.08-0.30
             min_onset_voice_band_ratio: 0.28,   // focuses onset on 300-3400 Hz vocal formants

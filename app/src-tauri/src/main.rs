@@ -307,6 +307,28 @@ fn unpause_wake_without_reset(app: &AppHandle, state: &AppState) {
     }
 }
 
+/// Self-heals a stuck wake-window busy pause (e.g. if a TTS `PlaybackState(false)` event was
+/// dropped/lagged or raced with `AgentState::Idle`) so `连续对话中 · 15s` NEVER freezes!
+fn self_heal_stuck_wake_busy(
+    tracker: &mut WakeConversationTracker,
+    agent_state: AgentState,
+    voice_speaking: bool,
+) -> bool {
+    let still_working = matches!(
+        agent_state,
+        AgentState::Thinking
+            | AgentState::Acting
+            | AgentState::Listening
+            | AgentState::AwaitingConfirm
+    );
+    if !still_working && !voice_speaking && tracker.is_busy() {
+        tracker.on_assistant_reply_finished();
+        true
+    } else {
+        false
+    }
+}
+
 /// Unpauses the continuous follow-up conversation window and starts a fresh full countdown
 /// ONLY once Skydive is neither working (`Thinking`/`Acting`/`AwaitingConfirm`) nor speaking.
 fn maybe_finish_wake_turn(app: &AppHandle, state: &AppState) {
@@ -1923,7 +1945,9 @@ fn main() {
                 }
             });
 
-            // 0c) Lightweight 1s Wake-Window Countdown Ticker (ONLY emits while Active or on Active->Standby)
+            // 0c) Lightweight 1s Wake-Window Countdown Ticker with Self-Healing Busy Guard
+            //     (ONLY emits while Active or on Active->Standby; automatically unpauses any
+            //      stuck `paused_busy` once both agent & TTS are idle so `15s` NEVER freezes!)
             let wake_handle = handle.clone();
             let wake_state_ref = Arc::clone(&shared_state);
             tauri::async_runtime::spawn(async move {
@@ -1934,13 +1958,21 @@ fn main() {
                     ticker.tick().await;
                     let hands_free = wake_state_ref.config.lock().unwrap().voice_trigger
                         == VoiceTriggerMode::HandsFreeVad;
-                    let (ws, rem) = wake_state_ref
-                        .wake_tracker
-                        .lock()
-                        .unwrap()
-                        .current_state(hands_free, Instant::now());
+                    let cur_agent = *wake_state_ref.agent_state.lock().unwrap();
+                    let voice_speaking = wake_state_ref.voice.is_speaking();
+                    let (healed, ws, rem) = {
+                        let mut tracker = wake_state_ref.wake_tracker.lock().unwrap();
+                        let healed =
+                            self_heal_stuck_wake_busy(&mut tracker, cur_agent, voice_speaking);
+                        let (ws, rem) = tracker.current_state(hands_free, Instant::now());
+                        (healed, ws, rem)
+                    };
+                    if healed {
+                        // Also resync frontend speaking state so caption auto-hide never stays stuck!
+                        emit_speaking_state(&wake_handle, false);
+                    }
                     let active_tick =
-                        ws == WakeState::Active && (ws != last_ws || rem != last_rem);
+                        ws == WakeState::Active && (healed || ws != last_ws || rem != last_rem);
                     let exited_active = last_ws == WakeState::Active && ws != WakeState::Active;
                     if active_tick || exited_active {
                         emit_state(&wake_handle, &wake_state_ref);
@@ -3313,5 +3345,32 @@ mod tests {
         let executed = handle.await.expect("settle task");
         assert!(!executed, "fresh Double-Esc during settle must cancel execution");
         assert_eq!(*agent_state.lock().unwrap(), AgentState::Stopped);
+    }
+
+    #[test]
+    fn self_heal_stuck_wake_busy_unfreezes_15s_countdown_cleanly() {
+        let mut tracker = WakeConversationTracker::new(true, "sky", 15);
+        let t0 = Instant::now();
+        tracker.activate(t0);
+        tracker.set_busy_at(true, t0);
+        assert!(tracker.is_busy());
+        assert_eq!(tracker.current_state(true, t0 + Duration::from_secs(10)), (WakeState::Active, 15));
+
+        // While still Thinking/Acting/Listening or TTS speaking -> must stay paused (NOT heal early).
+        assert!(!self_heal_stuck_wake_busy(&mut tracker, AgentState::Thinking, false));
+        assert!(!self_heal_stuck_wake_busy(&mut tracker, AgentState::Idle, true));
+        assert!(tracker.is_busy());
+
+        // Once both agent & TTS are idle -> immediately heals & starts counting down 15 -> 0 -> Standby!
+        assert!(self_heal_stuck_wake_busy(&mut tracker, AgentState::Idle, false));
+        assert!(!tracker.is_busy());
+        let healed_now = Instant::now();
+        let (ws_after_5s, rem_5s) = tracker.current_state(true, healed_now + Duration::from_secs(5));
+        assert_eq!(ws_after_5s, WakeState::Active);
+        assert!((9..=10).contains(&rem_5s), "expected ~10s remaining, got {rem_5s}");
+        assert_eq!(
+            tracker.current_state(true, healed_now + Duration::from_secs(16)),
+            (WakeState::Standby, 0)
+        );
     }
 }

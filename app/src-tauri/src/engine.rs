@@ -323,23 +323,23 @@ pub fn should_run_post_action_verification(
     !already_approved && turn_gen > 0 && batch_needs_visual_verification(batch)
 }
 
-/// Returns `true` ONLY when `batch` is non-high-risk AND contains a spatial pointer action
-/// (`Click`, `Drag`, `DrawPath`) where coordinate miss detection is valuable.
-/// Pure `TypeText`, `Scroll`, `Hotkey`, `MediaControl`, `Wait`, `Annotate`, `MoveMouse`,
-/// `LaunchApp`-only, `FocusWindow`-only, and `OpenUrl`-only batches return `false` so Skydive
-/// NEVER wastes 4–5 seconds double-typing or double-pressing hotkeys on subtle screen changes!
+/// Returns `true` ONLY when `batch` is a single-step (`!continue_after`), non-high-risk batch
+/// containing a targeted pointer `Click` or `Drag` where coordinate miss detection is valuable.
+///
+/// Explicitly skips:
+/// - `continue_after == true` batches (the continuation turn ALREADY captures a full fresh screenshot!),
+/// - `DrawPath` canvas strokes (thin anti-aliased strokes routinely fall under sparse diff grids
+///   and must NEVER waste 10–18s on phantom "no visible change" retries!),
+/// - Pure `TypeText`, `Scroll`, `Hotkey`, `MediaControl`, `Wait`, `Annotate`, `MoveMouse`,
+///   `LaunchApp`, `FocusWindow`, and `OpenUrl` batches!
 pub fn batch_needs_visual_verification(batch: &ActionBatch) -> bool {
-    if batch.risk_hint == RiskLevel::HighRisk {
+    if batch.risk_hint == RiskLevel::HighRisk || batch.continue_after {
         return false;
     }
-    batch.actions.iter().any(|act| {
-        matches!(
-            act,
-            DesktopAction::Click { .. }
-                | DesktopAction::Drag { .. }
-                | DesktopAction::DrawPath { .. }
-        )
-    })
+    batch
+        .actions
+        .iter()
+        .any(|act| matches!(act, DesktopAction::Click { .. } | DesktopAction::Drag { .. }))
 }
 
 fn title_has_popup_signal(title: &str) -> bool {
@@ -897,20 +897,37 @@ mod tests {
                 button: MouseButton::Left,
                 duration_ms: 200,
             },
-            DesktopAction::DrawPath {
-                points: vec![
-                    ScreenPoint { x: 10, y: 10 },
-                    ScreenPoint { x: 50, y: 50 },
-                ],
-                button: MouseButton::Left,
-                duration_ms: 300,
-            },
         ];
 
         for act in interactive_cases {
             let batch = sample_batch(vec![act], RiskLevel::Safe);
             assert!(batch_needs_visual_verification(&batch));
         }
+
+        // DrawPath strokes and `continue_after: true` batches MUST skip blind diff retries!
+        let draw_batch = sample_batch(
+            vec![DesktopAction::DrawPath {
+                points: vec![
+                    ScreenPoint { x: 10, y: 10 },
+                    ScreenPoint { x: 50, y: 50 },
+                ],
+                button: MouseButton::Left,
+                duration_ms: 300,
+            }],
+            RiskLevel::Safe,
+        );
+        assert!(!batch_needs_visual_verification(&draw_batch));
+
+        let mut cont_click = sample_batch(
+            vec![DesktopAction::Click {
+                at: ScreenPoint { x: 100, y: 100 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+            RiskLevel::Safe,
+        );
+        cont_click.continue_after = true;
+        assert!(!batch_needs_visual_verification(&cont_click));
 
         // Pure TypeText / Scroll / Hotkey batches MUST skip visual-diff auto-retry so Skydive
         // NEVER double-types text or wastes 4s retrying hotkeys on subtle screen changes!

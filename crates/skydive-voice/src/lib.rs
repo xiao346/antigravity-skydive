@@ -117,7 +117,7 @@ impl Default for VoiceConfig {
             trigger_mode: VoiceTriggerMode::PushToTalkRightAlt,
             capture: CaptureConfig::default(),
             tts: TtsConfig::default(),
-            event_channel_capacity: 256,
+            event_channel_capacity: 1024,
             disable_hardware_audio: false,
         }
     }
@@ -851,9 +851,18 @@ impl VoiceEngine {
         self.transcribe_fast_command_wav(wav_bytes)
     }
 
-    /// Returns `true` if AI TTS or 24kHz PCM audio is currently playing.
+    /// Returns `true` if AI TTS or 24kHz PCM audio is currently playing, synthesizing,
+    /// or queued to play (prevents premature wake-window unpause races).
     pub fn is_speaking(&self) -> bool {
-        self.inner.telemetry.is_playing.load(Ordering::Acquire)
+        let t = &self.inner.telemetry;
+        if t.is_playing.load(Ordering::Acquire)
+            || t.pending_tts_jobs.load(Ordering::Acquire) > 0
+            || t.pending_play_cmds.load(Ordering::Acquire) > 0
+        {
+            return true;
+        }
+        let in_flight = t.tts_in_flight_gen.load(Ordering::Acquire);
+        in_flight != 0 && in_flight == t.current_generation()
     }
 
     /// Returns `true` if the microphone capture stream is currently active.
@@ -3904,8 +3913,8 @@ mod tests {
         }
         assert_eq!(
             ended_at_frame,
-            Some(15),
-            "short utterance should endpoint in exactly 15 silence frames (300ms) for snappy latency"
+            Some(13),
+            "short utterance should endpoint in exactly 13 silence frames (260ms) for snappy latency"
         );
     }
 

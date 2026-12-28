@@ -573,24 +573,37 @@ pub fn needs_visual_inspection(text: &str) -> bool {
         .any(|p| trimmed.contains(p) || lower.contains(p))
 }
 
-/// Returns `true` when the user's request is a clear keyboard/scroll/tab/window/app/URL/media
-/// operation that the AI brain can execute accurately via native OS actions or hotkeys WITHOUT
-/// uploading a slow +2.5s multimodal JPEG screenshot (even if the active window has sparse UIA!).
+/// Returns `true` when the user's request is a short, self-contained keyboard/scroll/tab/window/
+/// media operation that NEVER needs screen pixels (so it skips the +2s JPEG upload cleanly!).
+///
+/// Crucially returns `false` for:
+/// - Multi-step autonomous continuations (`"上一步已完成..."`) and verification retries (`"刚执行「..."`),
+/// - Compound requests (`"打开微信给置顶联系人发消息"`, `"打开淘宝搜索外套"`),
+/// - Any prompt referring to clicking/dragging/typing/selecting/reading on-screen targets!
 pub fn is_pixel_free_action_prompt(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || needs_visual_inspection(trimmed) || is_guide_request(trimmed) {
+    if trimmed.is_empty()
+        || trimmed.starts_with("上一步已完成")
+        || trimmed.starts_with("刚执行「")
+        || trimmed.chars().count() > 14
+        || needs_visual_inspection(trimmed)
+        || is_guide_request(trimmed)
+    {
         return false;
     }
     let lower = trimmed.to_lowercase();
 
-    // Any request referring to clicking/dragging/selecting an on-screen target or reading content
-    // genuinely benefits from visual pixels when UIA is sparse.
-    const NEEDS_TARGET_MARKERS: &[&str] = &[
+    // Any request referring to on-screen targets, multi-step chains, messaging, searching, or
+    // dialogs genuinely benefits from visual pixels when UIA is sparse.
+    const NEEDS_TARGET_OR_COMPOUND: &[&str] = &[
         "点击", "点一下", "点开", "点那个", "拖动", "拖拽", "拉动", "找到", "选中", "勾选",
-        "取消勾选", "发给", "回复", "填一下", "写进", "看看", "这是什么", "什么内容",
-        "click", "drag", "select ", "check ", "find ", "read ", "what is ",
+        "取消勾选", "发给", "给", "发一个", "发消息", "回复", "填一下", "写进", "看看",
+        "这是什么", "什么内容", "搜索", "搜一下", "查一下", "挑", "找", "然后", "接着",
+        "并且", "顺便", "不保存", "微信", "淘宝", "京东", "抖音", "B站", "b站",
+        "click", "drag", "select ", "check ", "find ", "read ", "what is ", "search ", "send ",
+        "then ", " and ",
     ];
-    if NEEDS_TARGET_MARKERS
+    if NEEDS_TARGET_OR_COMPOUND
         .iter()
         .any(|m| trimmed.contains(m) || lower.contains(m))
     {
@@ -600,16 +613,16 @@ pub fn is_pixel_free_action_prompt(text: &str) -> bool {
     const PIXEL_FREE_INTENTS: &[&str] = &[
         "往下滚", "向上滚", "向下滚", "往上滚", "往下滑", "往上滑", "下滑", "上滑", "翻页",
         "滚到底", "回顶部", "回到顶部", "滚到顶部", "滚到底部", "刷新", "重新加载",
-        "新建标签", "新开标签", "关闭标签", "关掉标签", "恢复标签", "切换标签", "下个标签",
+        "新建标签", "新开标签", "关闭标签", "关掉标签", "关闭当前标签", "关掉当前标签",
+        "关闭这个标签", "关掉这个标签", "恢复标签", "切换标签", "下个标签",
         "下一个标签", "上个标签", "上一个标签", "后退", "前进", "上一页", "下一页", "返回上一页",
-        "复制", "粘贴", "剪切", "撤销", "撤回", "重做", "全选", "保存", "全屏", "最小化",
-        "最大化", "回到桌面", "显示桌面", "返回桌面", "切换窗口", "切窗口", "切到", "切换到",
-        "切回", "打开", "启动", "关闭", "关掉", "退出", "截屏", "暂停", "继续", "下一首",
-        "上一首", "静音", "音量", "声音",
+        "复制", "粘贴", "剪切", "撤销", "撤回", "重做", "全选", "全屏", "最小化", "最小号",
+        "最大化", "回到桌面", "显示桌面", "返回桌面", "切换窗口", "切窗口", "截屏", "暂停",
+        "下一首", "上一首", "静音", "音量", "声音",
         "scroll ", "page down", "page up", "refresh", "reload", "new tab", "close tab",
         "next tab", "prev tab", "go back", "go forward", "copy", "paste", "cut", "undo",
-        "redo", "select all", "save", "fullscreen", "minimize", "maximize", "show desktop",
-        "switch window", "switch to", "open ", "launch ", "close ", "alt tab",
+        "redo", "select all", "fullscreen", "minimize", "maximize", "show desktop",
+        "switch window", "alt tab",
     ];
     PIXEL_FREE_INTENTS
         .iter()
@@ -617,7 +630,7 @@ pub fn is_pixel_free_action_prompt(text: &str) -> bool {
 }
 
 /// Zero-key speed optimizer:
-/// Decides whether to attach the SoM JPEG screenshot or send a lightweight text-only prompt (~2.5s).
+/// Decides whether to attach the SoM JPEG screenshot or send a lightweight text-only prompt (~2.3s).
 pub fn should_attach_image(
     text: Option<&str>,
     screen: Option<&ScreenFrameSummary>,
@@ -641,6 +654,12 @@ pub fn should_attach_image(
         return has_audio || frame.elements.len() < 8;
     };
 
+    // Autonomous continuation steps ("上一步已完成...") & visual verification retries
+    // ("刚执行「...") MUST ALWAYS see the freshly captured screen pixels!
+    if prompt.starts_with("上一步已完成") || prompt.starts_with("刚执行「") {
+        return true;
+    }
+
     // Visual queries always attach the screenshot.
     if needs_visual_inspection(prompt) {
         return true;
@@ -651,7 +670,7 @@ pub fn should_attach_image(
         return false;
     }
 
-    // Clear keyboard/scroll/tab/window/app/URL/media intents NEVER need a +2.5s screenshot!
+    // Short, self-contained keyboard/scroll/tab/window/media intents skip the +2s screenshot!
     if is_pixel_free_action_prompt(prompt) {
         return false;
     }
@@ -704,7 +723,7 @@ pub fn route_turn(input: &BrainTurnInput, cfg: &SkydiveConfig) -> IntentRoute {
     let target_model_id = match model_tier {
         ModelTier::Fast => {
             if cfg.agy_fast_model.trim().is_empty() {
-                "gemini-helium-low".to_string()
+                "claude-sonnet-5-5-low".to_string()
             } else {
                 cfg.agy_fast_model.clone()
             }
