@@ -6,7 +6,8 @@
 //! [`crate::extension::OfflineVadHook`].
 
 use crate::dsp::{
-    compute_rms_i16, compute_voice_band_stats_16k, compute_zcr_i16, FRAME_SAMPLES_16K_20MS,
+    compute_crest_factor_i16, compute_pitch_periodicity_16k, compute_rms_i16,
+    compute_voice_band_stats_16k, compute_zcr_i16, FRAME_SAMPLES_16K_20MS,
 };
 use std::collections::VecDeque;
 
@@ -27,8 +28,19 @@ pub struct VadConfig {
     pub zcr_max: f32,
     /// Consecutive voiced frames needed to confirm speech onset in quiet state.
     pub speech_start_frames: usize,
-    /// Consecutive quiet frames needed to finish an utterance without clipping pauses.
+    /// Consecutive quiet frames needed to finish a longer/multi-clause utterance without clipping.
     pub speech_end_silence_frames: usize,
+    /// Faster trailing silence frame count used for short single-phrase utterances (<=900ms speech,
+    /// e.g. `"sky"`, `"暂停"`, `"打开浏览器"`), cutting ~120ms off wake & command latency.
+    pub speech_end_silence_frames_short: usize,
+    /// Maximum waveform crest factor (`peak / rms`) allowed for onset speech frames
+    /// (rejects sharp impulsive keyboard clicks, mouse clicks, and desk taps).
+    pub max_onset_crest_factor: f32,
+    /// Minimum normalized pitch autocorrelation (`0.0..=1.0`) required on quiet-room onset frames
+    /// to distinguish periodic human vowels from aperiodic keystrokes, clicks, and rustles.
+    pub min_onset_periodicity: f32,
+    /// Minimum 300–3400 Hz voice-band energy ratio required on quiet-room onset frames.
+    pub min_onset_voice_band_ratio: f32,
     /// Pre-roll ring buffer length (frames prepended on speech onset so first syllable isn't lost).
     pub pre_roll_frames: usize,
     /// Hard utterance duration cap in milliseconds to bound memory usage.
@@ -59,13 +71,17 @@ impl Default for VadConfig {
         Self {
             sample_rate: 16_000,
             frame_ms: 20,
-            min_speech_rms: 0.006,
-            noise_multiplier: 2.1,
-            zcr_min: 0.010,
-            zcr_max: 0.68,
-            speech_start_frames: 2,        // 40ms (catches crisp far-field "sky" immediately)
-            speech_end_silence_frames: 22, // 440ms (snappy wake & response without clipping pauses)
-            pre_roll_frames: 20,           // 400ms (guarantees unvoiced "s"+"k" onset is never lost)
+            min_speech_rms: 0.0075,
+            noise_multiplier: 2.35,
+            zcr_min: 0.012,
+            zcr_max: 0.48,
+            speech_start_frames: 4,             // 80ms continuous voiced vowel (rejects 15-45ms clicks/keys)
+            speech_end_silence_frames: 21,      // 420ms for multi-clause sentences
+            speech_end_silence_frames_short: 15, // 300ms snappy endpoint for crisp short commands & "sky"
+            max_onset_crest_factor: 5.0,        // keystrokes/clicks spike 5.5-13.0; vowels sit 1.7-4.3
+            min_onset_periodicity: 0.38,        // human vowels score 0.48-0.95; clicks/rustles 0.08-0.30
+            min_onset_voice_band_ratio: 0.28,   // focuses onset on 300-3400 Hz vocal formants
+            pre_roll_frames: 20,                // 400ms (guarantees unvoiced "s"+"k" onset is never lost)
             max_utterance_ms: 30_000,
             echo_gate_multiplier: 3.2,
             echo_playback_coupling: 0.45,
@@ -122,7 +138,8 @@ pub enum VadDecision {
     SpeechEnded,
 }
 
-/// Frame-by-frame adaptive energy + voice-band + ZCR VAD with speaker echo-suppression gate.
+/// Frame-by-frame adaptive energy + voice-band + pitch-periodicity + crest-factor VAD
+/// with speaker echo-suppression gate and keyboard/click activity protection.
 #[derive(Debug, Clone)]
 pub struct AdaptiveVad {
     cfg: VadConfig,
@@ -132,6 +149,7 @@ pub struct AdaptiveVad {
     voiced_streak: usize,
     silence_streak: usize,
     utterance_frames: usize,
+    utterance_voiced_frames: usize,
     pre_roll: VecDeque<Vec<i16>>,
 }
 
@@ -146,6 +164,7 @@ impl AdaptiveVad {
             voiced_streak: 0,
             silence_streak: 0,
             utterance_frames: 0,
+            utterance_voiced_frames: 0,
             pre_roll: VecDeque::with_capacity(cap),
         }
     }
@@ -164,6 +183,11 @@ impl AdaptiveVad {
 
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    /// Number of genuinely voiced speech frames detected in the current (or just-finished) utterance.
+    pub fn utterance_voiced_frames(&self) -> usize {
+        self.utterance_voiced_frames
     }
 
     /// Computes the active RMS threshold given the current ambient noise floor and echo context.
@@ -194,11 +218,26 @@ impl AdaptiveVad {
         self.voiced_streak = 0;
         self.silence_streak = 0;
         self.utterance_frames = 0;
+        self.utterance_voiced_frames = 0;
         self.pre_roll.clear();
     }
 
     /// Processes a single 16kHz mono PCM frame (typically 320 samples / 20ms).
     pub fn process_frame(&mut self, frame: &[i16], echo: EchoContext) -> VadDecision {
+        self.process_frame_with_input_guard(frame, echo, false)
+    }
+
+    /// Processes a single 16kHz mono PCM frame with optional hardware keyboard/mouse click guard.
+    ///
+    /// When `recent_input_activity` is `true` (physical key press or mouse click within ~180ms),
+    /// onset detection tightens energy, crest-factor, and harmonic periodicity requirements so
+    /// typing/clicking never triggers false recognition while clear near-end speech still passes.
+    pub fn process_frame_with_input_guard(
+        &mut self,
+        frame: &[i16],
+        echo: EchoContext,
+        recent_input_activity: bool,
+    ) -> VadDecision {
         if frame.is_empty() {
             return VadDecision::Silence;
         }
@@ -209,11 +248,9 @@ impl AdaptiveVad {
         let echo_active = echo.echo_gate_active(self.cfg.echo_tail_ms);
         let system_active =
             !echo_active && echo.system_audio_active(self.cfg.system_playback_threshold);
-        let threshold = self.effective_threshold(echo);
-        // Far-field 300–3400 Hz voice-band threshold: stays razor-sensitive even when laptop
-        // fans produce residual 140–260 Hz airflow rumble!
-        let vb_threshold = (self.cfg.min_speech_rms * 0.68)
-            .max(self.vb_noise_floor_rms * 2.35);
+        let base_threshold = self.effective_threshold(echo);
+        let base_vb_threshold = (self.cfg.min_speech_rms * 0.68)
+            .max(self.vb_noise_floor_rms * 2.55);
 
         let zcr_speech_like = if system_active {
             zcr >= self.cfg.zcr_min.max(0.015) && zcr <= 0.35
@@ -243,28 +280,68 @@ impl AdaptiveVad {
                 self.pre_roll.push_back(frame.to_vec());
             }
 
-            let frame_voiced = if system_active || echo_active {
-                rms >= threshold && zcr_speech_like && vb_ratio >= self.cfg.system_voice_band_min_ratio
+            // Tighten acoustic proof during active typing/clicking (~180ms hardware window).
+            let onset_threshold = if recent_input_activity && !echo_active {
+                (base_threshold * 1.85).max(0.018)
             } else {
-                // In quiet rooms, accept either 300–3400 Hz voice-band energy (`vb_rms`) OR
-                // full-band energy that isn't low-frequency fan/chassis beat rumble (`vb_ratio >= 0.20`
-                // or high-frequency sibilants `zcr >= 0.25`).
-                let has_vocal_or_sibilant = vb_ratio >= 0.20 || zcr >= 0.25;
-                (vb_rms >= vb_threshold || (rms >= threshold && has_vocal_or_sibilant))
-                    && zcr_speech_like
+                base_threshold
             };
+            let onset_vb_threshold = if recent_input_activity && !echo_active {
+                (base_vb_threshold * 1.85).max(0.013)
+            } else {
+                base_vb_threshold
+            };
+            let min_vb_ratio = if system_active || echo_active {
+                self.cfg.system_voice_band_min_ratio
+            } else if recent_input_activity {
+                self.cfg.min_onset_voice_band_ratio.max(0.36)
+            } else {
+                self.cfg.min_onset_voice_band_ratio
+            };
+
+            let energy_candidate = if system_active || echo_active {
+                rms >= onset_threshold && zcr_speech_like && vb_ratio >= min_vb_ratio
+            } else {
+                zcr_speech_like
+                    && vb_ratio >= min_vb_ratio
+                    && (vb_rms >= onset_vb_threshold || rms >= onset_threshold)
+            };
+
+            // Only pay the ~10us crest-factor + pitch-periodicity computation on energy candidates!
+            let frame_voiced = if energy_candidate {
+                let crest = compute_crest_factor_i16(frame);
+                let periodicity = compute_pitch_periodicity_16k(frame);
+                let max_crest = if recent_input_activity {
+                    self.cfg.max_onset_crest_factor.min(4.3)
+                } else {
+                    self.cfg.max_onset_crest_factor
+                };
+                let min_periodicity = if recent_input_activity {
+                    self.cfg.min_onset_periodicity.max(0.52)
+                } else {
+                    self.cfg.min_onset_periodicity
+                };
+                crest <= max_crest && periodicity >= min_periodicity
+            } else {
+                false
+            };
+
             if frame_voiced {
                 self.voiced_streak += 1;
-                let required = if echo_active {
+                let mut required = if echo_active {
                     self.cfg.echo_barge_in_frames.max(1)
                 } else if system_active {
                     self.cfg.system_playback_start_frames.max(1)
                 } else {
                     self.cfg.speech_start_frames.max(1)
                 };
+                if recent_input_activity && !echo_active {
+                    required = (required + 1).max(5);
+                }
 
                 if self.voiced_streak >= required {
                     self.in_speech = true;
+                    self.utterance_voiced_frames = self.voiced_streak;
                     self.voiced_streak = 0;
                     self.silence_streak = 0;
                     self.utterance_frames = self.pre_roll.len();
@@ -288,14 +365,14 @@ impl AdaptiveVad {
                 }
             } else {
                 self.voiced_streak = 0;
-                // Only adapt ambient noise floor when speakers are quiet so TTS or loud music
-                // bleed never permanently raises the ambient noise floor.
-                if !echo_active && !system_active {
-                    if rms < threshold * 1.15 {
+                // Only adapt ambient noise floor when speakers & keyboard/mouse are quiet so
+                // keystrokes, TTS, or music bleed never distort the learned room floor.
+                if !echo_active && !system_active && !recent_input_activity {
+                    if rms < base_threshold * 1.15 {
                         self.noise_floor_rms =
                             (self.noise_floor_rms * 0.95 + rms * 0.05).clamp(0.0005, 0.05);
                     }
-                    if vb_rms < vb_threshold * 1.15 {
+                    if vb_rms < base_vb_threshold * 1.15 {
                         self.vb_noise_floor_rms =
                             (self.vb_noise_floor_rms * 0.95 + vb_rms * 0.05).clamp(0.0003, 0.025);
                     }
@@ -323,24 +400,45 @@ impl AdaptiveVad {
             let energy_still_voiced = if system_active || echo_active {
                 rms >= keep_threshold
             } else {
-                let has_vocal_or_sibilant = vb_ratio >= 0.20 || zcr >= 0.25;
-                vb_rms >= vb_threshold * 0.72 || (rms >= keep_threshold && has_vocal_or_sibilant)
+                let has_vocal_or_sibilant = vb_ratio >= 0.22 || (zcr >= 0.28 && vb_rms >= base_vb_threshold * 0.85);
+                vb_rms >= base_vb_threshold * 0.72 || (rms >= keep_threshold && has_vocal_or_sibilant)
             };
-            let still_voiced = !echo.echo_dominated
+            let mut still_voiced = !echo.echo_dominated
                 && energy_still_voiced
                 && (zcr_speech_like || rms >= keep_threshold * 1.8);
 
+            // Guard against keystrokes/mouse clicks immediately after speech stalling end-of-speech!
+            if still_voiced && recent_input_activity {
+                let crest = compute_crest_factor_i16(frame);
+                let periodicity = compute_pitch_periodicity_16k(frame);
+                if crest > 4.6 || periodicity < 0.42 {
+                    still_voiced = false;
+                }
+            }
+
             if still_voiced {
                 self.silence_streak = 0;
+                self.utterance_voiced_frames += 1;
             } else {
                 self.silence_streak += 1;
             }
 
+            // Adaptive end-of-speech pause: snappy 300ms for short single commands / wake words
+            // (<= 900ms actual voiced speech) and generous 420ms for longer natural sentences.
+            let end_silence_frames = if self.utterance_voiced_frames <= 45 {
+                self.cfg
+                    .speech_end_silence_frames_short
+                    .min(self.cfg.speech_end_silence_frames)
+                    .max(1)
+            } else {
+                self.cfg.speech_end_silence_frames.max(1)
+            };
+
             let max_frames = (self.cfg.max_utterance_ms / self.cfg.frame_ms.max(1)).max(1) as usize;
-            if self.silence_streak >= self.cfg.speech_end_silence_frames.max(1)
-                || self.utterance_frames >= max_frames
-            {
+            if self.silence_streak >= end_silence_frames || self.utterance_frames >= max_frames {
+                let voiced_snapshot = self.utterance_voiced_frames;
                 self.reset_utterance();
+                self.utterance_voiced_frames = voiced_snapshot;
                 VadDecision::SpeechEnded
             } else {
                 VadDecision::SpeechContinue

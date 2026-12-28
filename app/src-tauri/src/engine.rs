@@ -2,14 +2,15 @@
 //! `skydive-voice`, and `skydive-input` inside the single Tauri desktop engine.
 
 use serde::Serialize;
-use skydive_brain::{should_attach_image, CaptionScaleDirective};
+use skydive_brain::{needs_visual_inspection, should_attach_image, CaptionScaleDirective};
 use skydive_input::{InputError, SafetyController};
 use skydive_protocol::{
     ActionBatch, AgentState, BrainProvider, DangerConfirmationRequest, DesktopAction,
     OverlayCommand, RiskLevel, ScreenFrameSummary, ScreenPoint, ScreenRect,
 };
 use skydive_vision::{
-    compute_frame_fingerprint, frames_differ, FrameFingerprint, VisionBackend, WindowsVisionBackend,
+    compute_frame_fingerprint, frames_differ, FrameFingerprint, UiTreeSnapshot, VisionBackend,
+    WindowsVisionBackend,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -43,27 +44,67 @@ pub fn caption_scale_reply(dir: CaptionScaleDirective) -> &'static str {
     }
 }
 
-/// Capture a fresh screen summary using the zero-key speed optimization:
-/// - For `AntigravityAcp` text turns, start with <=80ms text-only UIA extraction and only
-///   capture + encode a SoM JPEG when `should_attach_image(...)` says visual layout is needed.
-/// - For voice turns (no transcript yet) or realtime WebSocket brains, capture with SoM image.
-pub fn capture_screen_smart(
+/// Capture a fresh screen summary using the zero-duplicate-UIA speed optimization:
+/// - If `prompt_hint` ALREADY obviously requires pixels (`needs_visual_inspection`, e.g. drawing,
+///   visual queries, song selection), run WGC + UIA in parallel once (0ms wasted on UIA-first!).
+/// - Otherwise extract UIA once (or reuse `prefetched_ui` captured in parallel with SenseVoice!),
+///   and if `should_attach_image` decides pixels are needed, call `attach_som_image_to_summary`
+///   so UIA is NEVER walked twice!
+pub fn capture_screen_smart_with_prefetched_ui(
     vision: &WindowsVisionBackend,
     prompt_hint: Option<&str>,
     provider: BrainProvider,
+    mut prefetched_ui: Option<UiTreeSnapshot>,
 ) -> Option<ScreenFrameSummary> {
     if provider == BrainProvider::AntigravityAcp {
         if let Some(prompt) = prompt_hint {
-            match vision.capture_snapshot(false) {
-                Ok(fast_frame) => {
-                    // Populate a lightweight sentinel so `should_attach_image` evaluates
-                    // whether visual pixels are genuinely needed before paying WGC/JPEG cost.
+            // Fast branch 1: we already have a fresh UIA snapshot extracted in parallel with ASR!
+            if let Some(ui) = prefetched_ui.take() {
+                if needs_visual_inspection(prompt) {
+                    match vision.assemble_from_precaptured_ui(ui.clone(), true) {
+                        Ok(full_frame) => return Some(full_frame),
+                        Err(e) => {
+                            warn!("SoM image attach on prefetched UIA failed ({e}); using UIA-only");
+                            return vision.assemble_from_precaptured_ui(ui, false).ok();
+                        }
+                    }
+                }
+                if let Ok(fast_frame) = vision.assemble_from_precaptured_ui(ui, false) {
                     let mut probe = fast_frame.clone();
                     probe.image_base64 = Some("1".into());
                     if !should_attach_image(Some(prompt), Some(&probe), false) {
                         return Some(fast_frame);
                     }
-                    match vision.capture_snapshot(true) {
+                    return match vision.attach_som_image_to_summary(&fast_frame) {
+                        Ok(full_frame) => Some(full_frame),
+                        Err(e) => {
+                            warn!("SoM image upgrade failed ({e}); falling back to UIA-only frame");
+                            Some(fast_frame)
+                        }
+                    };
+                }
+            }
+
+            // Fast branch 2: prompt obviously requires pixels -> parallel WGC + UIA in one shot!
+            if needs_visual_inspection(prompt) {
+                return match vision.capture_snapshot(true) {
+                    Ok(frame) => Some(frame),
+                    Err(e) => {
+                        warn!("Direct visual snapshot failed ({e}); retrying UIA-only");
+                        vision.capture_snapshot(false).ok()
+                    }
+                };
+            }
+
+            // Fast branch 3: UIA once, upgrade with pixels ONLY if sparse/required (ZERO double UIA!).
+            match vision.capture_snapshot(false) {
+                Ok(fast_frame) => {
+                    let mut probe = fast_frame.clone();
+                    probe.image_base64 = Some("1".into());
+                    if !should_attach_image(Some(prompt), Some(&probe), false) {
+                        return Some(fast_frame);
+                    }
+                    match vision.attach_som_image_to_summary(&fast_frame) {
                         Ok(full_frame) => return Some(full_frame),
                         Err(e) => {
                             warn!("SoM image capture failed ({e}); falling back to UIA-only frame");
@@ -78,6 +119,12 @@ pub fn capture_screen_smart(
         }
     }
 
+    if let Some(ui) = prefetched_ui {
+        if let Ok(frame) = vision.assemble_from_precaptured_ui(ui, true) {
+            return Some(frame);
+        }
+    }
+
     match vision.capture_snapshot(true) {
         Ok(frame) => Some(frame),
         Err(e) => {
@@ -85,6 +132,15 @@ pub fn capture_screen_smart(
             vision.capture_snapshot(false).ok()
         }
     }
+}
+
+/// Convenience wrapper without pre-fetched UIA snapshot.
+pub fn capture_screen_smart(
+    vision: &WindowsVisionBackend,
+    prompt_hint: Option<&str>,
+    provider: BrainProvider,
+) -> Option<ScreenFrameSummary> {
+    capture_screen_smart_with_prefetched_ui(vision, prompt_hint, provider, None)
 }
 
 fn bounding_rect_from_points(points: &[ScreenPoint]) -> Option<ScreenRect> {
@@ -145,14 +201,14 @@ pub const MAX_CONTINUATION_STEPS: u8 = 5;
 /// Delay (ms) after a `continue_after` batch completes so newly launched/focused windows settle
 /// before capturing the next SoM snapshot (`LaunchApp` already waits for window-ready + render).
 /// Checked in 15ms slices for 1ms-responsive abort.
-pub const CONTINUATION_RENDER_DELAY_MS: u64 = 260;
+pub const CONTINUATION_RENDER_DELAY_MS: u64 = 140;
 
 /// Maximum bounded post-action visual verification retries per user turn.
 pub const MAX_VERIFY_RETRIES: u8 = 2;
 
 /// Short settle window (ms) after an interactive GUI batch before taking the lightweight
 /// post-action frame fingerprint (~15-20ms, zero UIA, zero JPEG).
-pub const POST_ACTION_SETTLE_MS: u64 = 160;
+pub const POST_ACTION_SETTLE_MS: u64 = 95;
 
 /// Normalized frame-diff threshold used to confirm a visible screen change after GUI input.
 const VISUAL_VERIFY_DIFF_THRESHOLD: f32 = 0.004;
@@ -185,6 +241,35 @@ pub fn capture_lightweight_checkpoint(
     })
 }
 
+/// Fast pre-action checkpoint that reuses a very recent (`<= max_age_ms`) cached screen
+/// fingerprint in 0ms when the brain JUST captured the screen, avoiding a redundant ~26ms
+/// screen capture right before clicking!
+pub fn capture_lightweight_checkpoint_or_cached(
+    vision: &WindowsVisionBackend,
+    max_age_ms: u64,
+) -> Option<PostActionCheckpoint> {
+    if let Some(fingerprint) = vision.recent_fingerprint_if_fresh(max_age_ms) {
+        let foreground_title = skydive_vision::display::foreground_window_meta().title;
+        return Some(PostActionCheckpoint {
+            fingerprint,
+            foreground_title,
+        });
+    }
+    capture_lightweight_checkpoint(vision)
+}
+
+/// Returns `true` when a hotkey performs a non-visual clipboard/save/select operation whose
+/// success does NOT guarantee a >=0.4% pixel change (so visual-diff retry would be a false alarm).
+fn is_non_visual_hotkey(keys: &[String]) -> bool {
+    if keys.len() != 2 {
+        return false;
+    }
+    let k0 = keys[0].trim().to_ascii_lowercase();
+    let k1 = keys[1].trim().to_ascii_lowercase();
+    let ctrl_first = matches!(k0.as_str(), "ctrl" | "control");
+    ctrl_first && matches!(k1.as_str(), "c" | "s" | "a" | "x")
+}
+
 /// Returns `true` ONLY when a batch should undergo post-action visual verification:
 /// must belong to an active brain turn (`turn_gen > 0`), must NOT be an already-approved
 /// Tier-1 high-risk confirmation batch (authorized for single execution only!), and must pass
@@ -205,16 +290,14 @@ pub fn batch_needs_visual_verification(batch: &ActionBatch) -> bool {
     if batch.risk_hint == RiskLevel::HighRisk {
         return false;
     }
-    batch.actions.iter().any(|act| {
-        matches!(
-            act,
-            DesktopAction::Click { .. }
-                | DesktopAction::Drag { .. }
-                | DesktopAction::DrawPath { .. }
-                | DesktopAction::TypeText { .. }
-                | DesktopAction::Scroll { .. }
-                | DesktopAction::Hotkey { .. }
-        )
+    batch.actions.iter().any(|act| match act {
+        DesktopAction::Click { .. }
+        | DesktopAction::Drag { .. }
+        | DesktopAction::DrawPath { .. }
+        | DesktopAction::TypeText { .. }
+        | DesktopAction::Scroll { .. } => true,
+        DesktopAction::Hotkey { keys } => !is_non_visual_hotkey(keys),
+        _ => false,
     })
 }
 
@@ -384,11 +467,11 @@ pub fn resolve_continuation_goal(
 /// 1) WebView2 hides the confirmation card & resizes the capsule window off target pixels;
 /// 2) the user's hand finishes releasing the mouse while `safety.is_ai_acting() == false`,
 ///    preventing post-click mouse drift from triggering a false 1ms mouse-takeover stop.
-pub const APPROVAL_UI_SETTLE_MS: u64 = 110;
+pub const APPROVAL_UI_SETTLE_MS: u64 = 75;
 
 /// Brief settle window (ms) after restoring the target app to Windows foreground before
 /// `execute_approved_batch` checks focus and dispatches clicks/typing/hotkeys.
-pub const APPROVAL_FOCUS_SETTLE_MS: u64 = 50;
+pub const APPROVAL_FOCUS_SETTLE_MS: u64 = 35;
 
 /// Single atomic record holding everything needed for a staged high-risk confirmation,
 /// eliminating lock-ordering or partial-state races between confirmation UI and batch payload.
@@ -641,7 +724,7 @@ mod tests {
 
     #[test]
     fn continuation_prompt_and_render_delay_are_configured() {
-        assert_eq!(CONTINUATION_RENDER_DELAY_MS, 260);
+        assert_eq!(CONTINUATION_RENDER_DELAY_MS, 140);
         let p = build_continuation_prompt("在QQ音乐播放周杰伦的晴天");
         assert!(p.contains("上一步已完成"));
         assert!(p.contains("在QQ音乐播放周杰伦的晴天"));
@@ -784,13 +867,25 @@ mod tests {
                 delta_y: -240,
             },
             DesktopAction::Hotkey {
-                keys: vec!["Ctrl".into(), "S".into()],
+                keys: vec!["Ctrl".into(), "T".into()],
             },
         ];
 
         for act in interactive_cases {
             let batch = sample_batch(vec![act], RiskLevel::Safe);
             assert!(batch_needs_visual_verification(&batch));
+        }
+
+        // Pure non-visual clipboard/save/select hotkeys MUST skip visual diff verification
+        // so e.g. Ctrl+C / Ctrl+S never trigger a false "NoVisibleChange" LLM retry!
+        for key in ["C", "S", "A", "X"] {
+            let non_visual = sample_batch(
+                vec![DesktopAction::Hotkey {
+                    keys: vec!["Ctrl".into(), key.into()],
+                }],
+                RiskLevel::Safe,
+            );
+            assert!(!batch_needs_visual_verification(&non_visual));
         }
 
         // CRITICAL SAFETY: user-approved Tier-1 High-Risk confirmation batches (even when model
@@ -922,7 +1017,7 @@ mod tests {
     #[test]
     fn build_verification_retry_prompt_merges_continue_after_into_single_prompt() {
         assert_eq!(MAX_VERIFY_RETRIES, 2);
-        assert_eq!(POST_ACTION_SETTLE_MS, 160);
+        assert_eq!(POST_ACTION_SETTLE_MS, 95);
 
         let p_no_change = build_verification_retry_prompt(
             "搜索周杰伦",

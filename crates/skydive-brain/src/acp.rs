@@ -8,10 +8,11 @@
 //! - Supports native inline `image/jpeg` (SoM) and `audio/wav` prompt blocks
 //! - Supports lock-free instant `session/cancel` for 1ms emergency stop / barge-in
 
-use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput};
+use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput, CaptionScaleDirective};
 use crate::memory::MemoryStore;
 use crate::parser::{
     build_acp_turn_text, parse_structured_response, ParsedBrainResponse, StreamingReplyFilter,
+    PLAN_CLOSE_TAG,
 };
 use crate::router::{route_turn, IntentRoute};
 use crate::util::bytes_to_base64;
@@ -262,6 +263,9 @@ struct ActiveTurnState {
     clause_splitter: ClauseSplitter,
     accumulated: String,
     cancelled: Arc<AtomicBool>,
+    screen_snapshot: Option<ScreenFrameSummary>,
+    route_caption_scale: Option<CaptionScaleDirective>,
+    plan_dispatched: bool,
 }
 
 struct CancelHandle {
@@ -522,6 +526,62 @@ impl AntigravityAcpBrain {
                                                         events_r.send(BrainEvent::SpeakClause(clause));
                                                 }
                                             }
+                                            // Early streaming plan dispatch: execute desktop actions
+                                            // or overlays the instant `</skydive_plan>` arrives,
+                                            // cutting 50-200ms of trailing JSON-RPC turn-close wait!
+                                            if !turn.plan_dispatched
+                                                && turn.accumulated.contains(PLAN_CLOSE_TAG)
+                                            {
+                                                let parsed = parse_structured_response(
+                                                    &turn.accumulated,
+                                                    turn.screen_snapshot.as_ref(),
+                                                );
+                                                let has_overlays =
+                                                    !parsed.overlay_commands.is_empty();
+                                                if parsed.action_batch.is_some() || has_overlays {
+                                                    if let Some(tail) = turn.filter.finish() {
+                                                        let _ = events_r.send(
+                                                            BrainEvent::TextDelta(tail.clone()),
+                                                        );
+                                                        for clause in
+                                                            turn.clause_splitter.push(&tail)
+                                                        {
+                                                            let _ = events_r.send(
+                                                                BrainEvent::SpeakClause(clause),
+                                                            );
+                                                        }
+                                                    }
+                                                    if let Some(rem) = turn.clause_splitter.finish()
+                                                    {
+                                                        let _ = events_r
+                                                            .send(BrainEvent::SpeakClause(rem));
+                                                    }
+                                                    if let Some(scale) = parsed.caption_scale {
+                                                        if turn.route_caption_scale != Some(scale) {
+                                                            let _ = events_r.send(
+                                                                BrainEvent::ResizeCaption(scale),
+                                                            );
+                                                        }
+                                                    }
+                                                    for cmd in parsed.overlay_commands {
+                                                        let _ =
+                                                            events_r.send(BrainEvent::Overlay(cmd));
+                                                    }
+                                                    if let Some(batch) = parsed.action_batch {
+                                                        let _ = events_r.send(BrainEvent::Status(
+                                                            AgentState::Acting,
+                                                        ));
+                                                        let _ = events_r.send(
+                                                            BrainEvent::ExecuteBatch(batch),
+                                                        );
+                                                    } else if has_overlays {
+                                                        let _ = events_r.send(BrainEvent::Status(
+                                                            AgentState::Guiding,
+                                                        ));
+                                                    }
+                                                    turn.plan_dispatched = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -722,6 +782,9 @@ impl AntigravityAcpBrain {
                 clause_splitter: ClauseSplitter::new(),
                 accumulated: String::new(),
                 cancelled: Arc::clone(&cancel_flag),
+                screen_snapshot: input.screen.clone(),
+                route_caption_scale: route.caption_scale,
+                plan_dispatched: false,
             });
 
             *self.cancel_handle.lock().unwrap() = Some(CancelHandle {
@@ -854,7 +917,9 @@ impl AntigravityAcpBrain {
         self.memory.mark_synced_to_acp(sync_watermark);
 
         let mut raw_accumulated = String::new();
+        let mut plan_already_dispatched = false;
         if let Some(mut state) = finished {
+            plan_already_dispatched = state.plan_dispatched;
             if let Some(tail) = state.filter.finish() {
                 self.emit(BrainEvent::TextDelta(tail.clone()));
                 for clause in state.clause_splitter.push(&tail) {
@@ -880,10 +945,12 @@ impl AntigravityAcpBrain {
             screen_ref,
         );
 
-        if let Some(scale) = parsed.caption_scale {
-            // Avoid double-emitting if router already triggered the same resize locally.
-            if route.caption_scale != Some(scale) {
-                self.emit(BrainEvent::ResizeCaption(scale));
+        if !plan_already_dispatched {
+            if let Some(scale) = parsed.caption_scale {
+                // Avoid double-emitting if router already triggered the same resize locally.
+                if route.caption_scale != Some(scale) {
+                    self.emit(BrainEvent::ResizeCaption(scale));
+                }
             }
         }
 
@@ -891,18 +958,20 @@ impl AntigravityAcpBrain {
             self.emit(BrainEvent::FinalReply(parsed.reply.clone()));
         }
 
-        let has_overlays = !parsed.overlay_commands.is_empty();
-        for cmd in parsed.overlay_commands {
-            self.emit(BrainEvent::Overlay(cmd));
-        }
+        if !plan_already_dispatched {
+            let has_overlays = !parsed.overlay_commands.is_empty();
+            for cmd in parsed.overlay_commands {
+                self.emit(BrainEvent::Overlay(cmd));
+            }
 
-        if let Some(batch) = parsed.action_batch {
-            self.emit(BrainEvent::Status(AgentState::Acting));
-            self.emit(BrainEvent::ExecuteBatch(batch));
-        } else if has_overlays {
-            self.emit(BrainEvent::Status(AgentState::Guiding));
-        } else {
-            self.emit(BrainEvent::Status(AgentState::Idle));
+            if let Some(batch) = parsed.action_batch {
+                self.emit(BrainEvent::Status(AgentState::Acting));
+                self.emit(BrainEvent::ExecuteBatch(batch));
+            } else if has_overlays {
+                self.emit(BrainEvent::Status(AgentState::Guiding));
+            } else {
+                self.emit(BrainEvent::Status(AgentState::Idle));
+            }
         }
 
         Ok(())

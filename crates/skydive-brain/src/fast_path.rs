@@ -615,7 +615,7 @@ fn try_play_music(
                     name: "cloudmusic".to_string(),
                     args: vec![],
                 },
-                DesktopAction::Wait { ms: 240 },
+                DesktopAction::Wait { ms: 110 },
                 DesktopAction::MediaControl {
                     command: MediaCommand::Play,
                     target_app: Some("cloudmusic".to_string()),
@@ -642,7 +642,7 @@ fn try_play_music(
                     name: "qqmusic".to_string(),
                     args: vec![],
                 },
-                DesktopAction::Wait { ms: 240 },
+                DesktopAction::Wait { ms: 110 },
                 DesktopAction::MediaControl {
                     command: MediaCommand::Play,
                     target_app: Some("qqmusic".to_string()),
@@ -700,7 +700,7 @@ fn try_play_music(
                     name: app_name.to_string(),
                     args: vec![],
                 },
-                DesktopAction::Wait { ms: 240 },
+                DesktopAction::Wait { ms: 110 },
                 DesktopAction::MediaControl {
                     command: MediaCommand::Play,
                     target_app: Some(app_name.to_string()),
@@ -1288,6 +1288,49 @@ fn try_launch_or_focus_app(
             "任务管理器",
             "任务管理器开了。",
         ),
+        (
+            &[
+                "打开终端",
+                "开个终端",
+                "启动终端",
+                "打开命令行",
+                "打开powershell",
+                "open terminal",
+                "launch terminal",
+            ],
+            "terminal",
+            "终端",
+            "终端开了。",
+        ),
+        (
+            &[
+                "打开vscode",
+                "打开vs code",
+                "切到vscode",
+                "切换到vscode",
+                "切回vscode",
+                "open vscode",
+                "open vs code",
+                "launch vscode",
+            ],
+            "vscode",
+            "VS Code",
+            "VS Code 开了。",
+        ),
+        (
+            &[
+                "打开qq",
+                "启动qq",
+                "切到qq",
+                "切换到qq",
+                "切回qq",
+                "open qq",
+                "launch qq",
+            ],
+            "qq",
+            "QQ",
+            "QQ 开了。",
+        ),
     ];
 
     for &(triggers, app_name, display_name, exact_reply) in APPS {
@@ -1360,6 +1403,203 @@ fn try_launch_or_focus_app(
     None
 }
 
+/// Instant (<15ms) local execution for everyday deterministic desktop, browser, editing,
+/// and scrolling shortcuts so they NEVER wait 2–4s on a cloud LLM round-trip.
+fn try_desktop_shortcuts(
+    cmd: &str,
+    lower: &str,
+    raw: &str,
+    caption_scale: Option<CaptionScaleDirective>,
+) -> Option<FastActionPlan> {
+    if raw.contains("不要") || raw.contains("别") {
+        return None;
+    }
+
+    let hk = |keys: &[&str]| {
+        vec![DesktopAction::Hotkey {
+            keys: keys.iter().map(|s| (*s).to_string()).collect(),
+        }]
+    };
+
+    const HOTKEY_RULES: &[(&[&str], &[&str], &str, &str)] = &[
+        // Editing shortcuts
+        (&["复制", "copy"], &["Ctrl", "C"], "复制了。", "复制选中内容"),
+        (&["粘贴", "paste"], &["Ctrl", "V"], "粘贴了。", "粘贴剪贴板内容"),
+        (&["剪切", "cut"], &["Ctrl", "X"], "剪切了。", "剪切选中内容"),
+        (&["撤销", "撤回", "undo"], &["Ctrl", "Z"], "撤销了。", "撤销上一步"),
+        (&["重做", "恢复撤销", "redo"], &["Ctrl", "Y"], "重做了。", "重做"),
+        (&["全选", "select all"], &["Ctrl", "A"], "全选了。", "全选内容"),
+        (&["保存", "保存文件", "save"], &["Ctrl", "S"], "保存了。", "保存当前文件"),
+        // Browser & navigation shortcuts
+        (
+            &["刷新", "刷新页面", "重新加载", "refresh", "reload"],
+            &["F5"],
+            "刷新了。",
+            "刷新当前页面",
+        ),
+        (
+            &["新建标签页", "新开标签页", "开个新标签", "new tab"],
+            &["Ctrl", "T"],
+            "新标签开了。",
+            "新建浏览器标签页",
+        ),
+        (
+            &[
+                "关闭标签页",
+                "关掉标签页",
+                "关闭当前标签页",
+                "关掉这个标签",
+                "关掉当前标签",
+                "close tab",
+            ],
+            &["Ctrl", "W"],
+            "标签关了。",
+            "关闭当前标签页",
+        ),
+        (
+            &["恢复标签页", "重新打开标签页", "reopen tab"],
+            &["Ctrl", "Shift", "T"],
+            "恢复标签页了。",
+            "重新打开已关闭的标签页",
+        ),
+        (
+            &["下一个标签页", "切换标签页", "下个标签页", "next tab"],
+            &["Ctrl", "Tab"],
+            "切到下个标签了。",
+            "切换到下一个标签页",
+        ),
+        (
+            &["上一个标签页", "上个标签页", "previous tab", "prev tab"],
+            &["Ctrl", "Shift", "Tab"],
+            "切到上个标签了。",
+            "切换到上一个标签页",
+        ),
+        (
+            &["返回上一页", "后退", "go back"],
+            &["Alt", "Left"],
+            "退回上一页了。",
+            "返回上一页",
+        ),
+        (
+            &["前进", "下一页", "go forward"],
+            &["Alt", "Right"],
+            "前进了。",
+            "前进一页",
+        ),
+        (
+            &["全屏", "进入全屏", "退出全屏", "fullscreen"],
+            &["F11"],
+            "切换全屏了。",
+            "切换全屏模式",
+        ),
+        (
+            &["网页放大", "放大页面", "页面放大", "zoom in"],
+            &["Ctrl", "Plus"],
+            "页面放大了。",
+            "放大页面",
+        ),
+        (
+            &["网页缩小", "缩小页面", "页面缩小", "zoom out"],
+            &["Ctrl", "Minus"],
+            "页面缩小了。",
+            "缩小页面",
+        ),
+        // Desktop & window shortcuts
+        (
+            &["回到桌面", "显示桌面", "返回桌面", "切到桌面", "show desktop"],
+            &["Win", "D"],
+            "回到桌面了。",
+            "显示桌面",
+        ),
+        (
+            &["切换窗口", "切窗口", "上一个窗口", "切回上一个窗口", "switch window", "alt tab"],
+            &["Alt", "Tab"],
+            "切换窗口了。",
+            "切换窗口",
+        ),
+        (
+            &["截屏", "截个屏", "屏幕截图", "截个图", "take a screenshot", "screenshot"],
+            &["Win", "Shift", "S"],
+            "截屏工具开了。",
+            "打开系统截屏工具",
+        ),
+        (
+            &["回到顶部", "滚到顶部", "跳到顶部", "scroll to top"],
+            &["Home"],
+            "回到顶部了。",
+            "滚动到顶部",
+        ),
+        (
+            &["滚到底部", "到底部", "跳到底部", "scroll to bottom"],
+            &["End"],
+            "滚到底部了。",
+            "滚动到底部",
+        ),
+    ];
+
+    for &(triggers, keys, reply, intent) in HOTKEY_RULES {
+        if triggers.contains(&lower) || triggers.contains(&cmd) {
+            return Some(build_plan(reply, intent, hk(keys), false, caption_scale));
+        }
+    }
+
+    // Smooth vertical page scrolling
+    const SCROLL_DOWN_EXACT: &[&str] = &[
+        "往下滚",
+        "向下滚",
+        "往下滚动",
+        "向下滚动",
+        "往下翻",
+        "向下翻",
+        "向下翻页",
+        "往下翻页",
+        "翻页",
+        "scroll down",
+        "page down",
+    ];
+    if SCROLL_DOWN_EXACT.contains(&lower) || SCROLL_DOWN_EXACT.contains(&cmd) {
+        return Some(build_plan(
+            "往下翻了。",
+            "向下滚动页面",
+            vec![DesktopAction::Scroll {
+                at: None,
+                delta_x: 0,
+                delta_y: -480,
+            }],
+            false,
+            caption_scale,
+        ));
+    }
+
+    const SCROLL_UP_EXACT: &[&str] = &[
+        "往上滚",
+        "向上滚",
+        "往上滚动",
+        "向上滚动",
+        "往上翻",
+        "向上翻",
+        "向上翻页",
+        "往上翻页",
+        "scroll up",
+        "page up",
+    ];
+    if SCROLL_UP_EXACT.contains(&lower) || SCROLL_UP_EXACT.contains(&cmd) {
+        return Some(build_plan(
+            "往上翻了。",
+            "向上滚动页面",
+            vec![DesktopAction::Scroll {
+                at: None,
+                delta_x: 0,
+                delta_y: 480,
+            }],
+            false,
+            caption_scale,
+        ));
+    }
+
+    None
+}
+
 /// Attempts to resolve everyday Chinese & English desktop/media/browser/paint commands locally
 /// in <1ms so the app can speak & act simultaneously without waiting for cloud LLM latency.
 ///
@@ -1398,6 +1638,12 @@ pub fn try_fast_local_command_with_prefs(
         return Some(plan);
     }
 
+    // Deterministic desktop/browser/editing/scrolling shortcuts (checked before general "关闭"
+    // guard so safe "关闭标签页" executes locally while "关闭微信" still stays guarded!).
+    if let Some(plan) = try_desktop_shortcuts(&cmd, &lower, effective_raw, caption_scale) {
+        return Some(plan);
+    }
+
     // Guard against negative/close/delete commands ("不要打开浏览器", "关闭微信", "卸载...").
     if has_negative_or_close_intent(effective_raw) {
         return None;
@@ -1409,8 +1655,14 @@ pub fn try_fast_local_command_with_prefs(
         return Some(plan);
     }
 
-    // Guard against coding/debugging prompts ("修一下打开浏览器的报错").
+    // Guard against coding/debugging prompts ("修一下打开浏览器的报错"), while still allowing
+    // pure bare terminal/editor launches ("打开终端", "打开VSCode") to execute locally in <15ms!
     if is_deep_coding_task(effective_raw) {
+        if let Some(plan) = try_launch_or_focus_app(&cmd, &lower, caption_scale) {
+            if !plan.batch.continue_after {
+                return Some(plan);
+            }
+        }
         return None;
     }
 

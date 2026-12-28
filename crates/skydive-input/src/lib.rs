@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
-pub use hook::{GlobalHookHandle, HookGuard};
+pub use hook::{last_physical_input_ms, GlobalHookHandle, HookGuard};
 pub use protection::{
     classify_foreground_signals, inspect_foreground_protection, ForegroundSignals,
     NotificationState, RectBounds,
@@ -248,7 +248,8 @@ where
         return Err(InputError::ElevationRequired(elev.foreground_title));
     }
     if let Some(pt) = at {
-        win32_input::move_mouse_smooth(pt, 70, controller, &mut on_cursor)?;
+        let glide = win32_input::adaptive_glide_duration_ms(win32_input::get_cursor_pos(), pt, 48);
+        win32_input::move_mouse_smooth(pt, glide, controller, &mut on_cursor)?;
     }
     win32_input::scroll_mouse_smooth(delta_x, delta_y, steps, controller)
 }
@@ -454,7 +455,12 @@ where
                     win32_input::move_mouse_smooth(*to, *duration_ms, controller, &mut on_cursor)?;
                 }
                 DesktopAction::Click { at, button, double } => {
-                    win32_input::move_mouse_smooth(*at, 90, controller, &mut on_cursor)?;
+                    let glide = win32_input::adaptive_glide_duration_ms(
+                        win32_input::get_cursor_pos(),
+                        *at,
+                        62,
+                    );
+                    win32_input::move_mouse_smooth(*at, glide, controller, &mut on_cursor)?;
                     on_cursor(at.x as f64, at.y as f64, true);
                     win32_input::click_mouse(*button, *double)?;
                     on_cursor(at.x as f64, at.y as f64, false);
@@ -493,7 +499,12 @@ where
                     delta_y,
                 } => {
                     if let Some(pt) = at {
-                        win32_input::move_mouse_smooth(*pt, 70, controller, &mut on_cursor)?;
+                        let glide = win32_input::adaptive_glide_duration_ms(
+                            win32_input::get_cursor_pos(),
+                            *pt,
+                            48,
+                        );
+                        win32_input::move_mouse_smooth(*pt, glide, controller, &mut on_cursor)?;
                     }
                     let magnitude = delta_x.abs().max(delta_y.abs());
                     if magnitude >= 240 {
@@ -1098,6 +1109,29 @@ mod tests {
 
         // Full delivery succeeds.
         assert!(win32_input::evaluate_send_input_result(4, 4, || None).is_ok());
+
+        // Distance-adaptive glide durations stay snappy across short, medium, and long hops.
+        let origin = ScreenPoint { x: 100, y: 100 };
+        assert_eq!(
+            win32_input::adaptive_glide_duration_ms(origin, ScreenPoint { x: 105, y: 102 }, 62),
+            0
+        );
+        assert_eq!(
+            win32_input::adaptive_glide_duration_ms(origin, ScreenPoint { x: 180, y: 120 }, 62),
+            26
+        );
+        assert_eq!(
+            win32_input::adaptive_glide_duration_ms(origin, ScreenPoint { x: 400, y: 200 }, 62),
+            42
+        );
+        assert_eq!(
+            win32_input::adaptive_glide_duration_ms(origin, ScreenPoint { x: 1600, y: 900 }, 62),
+            60
+        );
+        assert_eq!(
+            win32_input::adaptive_glide_duration_ms(origin, ScreenPoint { x: 1600, y: 900 }, 48),
+            48
+        );
     }
 
     #[cfg(windows)]

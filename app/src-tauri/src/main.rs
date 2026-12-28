@@ -7,7 +7,8 @@ mod win_overlay;
 
 use engine::{
     build_continuation_prompt, build_verification_retry_prompt, caption_scale_reply,
-    caption_scale_str, capture_lightweight_checkpoint, capture_screen_smart,
+    caption_scale_str, capture_lightweight_checkpoint, capture_lightweight_checkpoint_or_cached,
+    capture_screen_smart, capture_screen_smart_with_prefetched_ui,
     evaluate_post_action_verification, execute_approved_batch, extract_target_rect,
     prepare_safety_for_approval, reconcile_approved_target_window, resolve_continuation_goal,
     should_preserve_agent_state_on_brain_status, should_run_post_action_verification,
@@ -31,7 +32,7 @@ use skydive_protocol::{
     RuntimeSnapshot, ScreenPoint, ScreenRect, SkydiveConfig, StopReason, VoiceTriggerMode,
     WakeState,
 };
-use skydive_vision::{VisionBackend, WindowsVisionBackend};
+use skydive_vision::{UiTreeSnapshot, VisionBackend, WindowsVisionBackend};
 use skydive_voice::{
     match_fast_command_phrase, AudioCue, VoiceConfig, VoiceEngine, VoiceEvent,
     WakeConversationTracker, WakeDecision,
@@ -62,6 +63,7 @@ const INITIAL_H: f64 = 100.0;
 struct BatchRunOpts {
     already_approved: bool,
     preserve_subtitle: bool,
+    skip_verify: bool,
     turn_gen: u64,
     step_count: u8,
 }
@@ -467,6 +469,7 @@ fn schedule_continuation_turn(
     fallback_intent: String,
     turn_gen: u64,
     next_step: u8,
+    already_settled: bool,
 ) {
     state.continuation_step.store(next_step, Ordering::Release);
     state.wake_tracker.lock().unwrap().set_busy(true);
@@ -474,15 +477,18 @@ fn schedule_continuation_turn(
     emit_state(&app, &state);
 
     tauri::async_runtime::spawn(async move {
-        // Wait 260ms in 15ms abort-checked slices so new windows render while keeping 1ms-grade stop.
-        let slices = (CONTINUATION_RENDER_DELAY_MS / 15).max(1);
-        for _ in 0..slices {
-            if state.safety.is_aborted()
-                || state.turn_generation.load(Ordering::Acquire) != turn_gen
-            {
-                return;
+        // When post-action settle + verification already elapsed and confirmed visual change on
+        // an interactive step, skip the duplicate continuation render delay for snappy multi-step!
+        if !already_settled {
+            let slices = (CONTINUATION_RENDER_DELAY_MS / 15).max(1);
+            for _ in 0..slices {
+                if state.safety.is_aborted()
+                    || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
         if state.safety.is_aborted() || state.turn_generation.load(Ordering::Acquire) != turn_gen {
@@ -652,10 +658,10 @@ fn execute_batch_sync(
     // interactive GUI batches. User-approved high-risk batches (`already_approved == true`) MUST
     // NEVER auto-retry; pure MediaControl / Wait / Annotate / MoveMouse / LaunchApp-only /
     // OpenUrl-only pay 0ms!
-    let needs_verify =
-        should_run_post_action_verification(&batch, opts.already_approved, opts.turn_gen);
+    let needs_verify = !opts.skip_verify
+        && should_run_post_action_verification(&batch, opts.already_approved, opts.turn_gen);
     let pre_checkpoint = if needs_verify {
-        capture_lightweight_checkpoint(&state.vision)
+        capture_lightweight_checkpoint_or_cached(&state.vision, 1200)
     } else {
         None
     };
@@ -713,6 +719,7 @@ fn execute_batch_sync(
 
     match res {
         Ok(()) => {
+            let mut post_verified_settled = false;
             // Item #2: Lightweight post-action visual verification (~15-20ms, zero UIA, zero JPEG).
             if needs_verify
                 && !state.safety.is_aborted()
@@ -740,7 +747,8 @@ fn execute_batch_sync(
                                 evaluate_post_action_verification(&pre, &post, &batch);
                             match outcome {
                                 VerificationOutcome::Succeeded => {
-                                    // ZERO extra LLM call, ZERO performance penalty!
+                                    // ZERO extra LLM call, ZERO duplicate continuation delay!
+                                    post_verified_settled = true;
                                 }
                                 VerificationOutcome::NoVisibleChange
                                 | VerificationOutcome::ObstructedByPopup { .. } => {
@@ -779,12 +787,19 @@ fn execute_batch_sync(
                 && state.turn_generation.load(Ordering::Acquire) == opts.turn_gen;
 
             if can_continue {
+                let launched_new_app = batch.actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        DesktopAction::LaunchApp { .. } | DesktopAction::OpenUrl { .. }
+                    )
+                });
                 schedule_continuation_turn(
                     app.clone(),
                     Arc::clone(state),
                     batch.intent.clone(),
                     opts.turn_gen,
                     opts.step_count + 1,
+                    post_verified_settled && !launched_new_app,
                 );
             } else {
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
@@ -892,6 +907,7 @@ fn spawn_action_batch(app: &AppHandle, state: &Arc<AppState>, batch: ActionBatch
         BatchRunOpts {
             already_approved: approved,
             preserve_subtitle: false,
+            skip_verify: false,
             turn_gen: 0,
             step_count: 0,
         },
@@ -1038,6 +1054,7 @@ fn approve_pending_confirmation(
                 BatchRunOpts {
                     already_approved: true,
                     preserve_subtitle: false,
+                    skip_verify: true,
                     turn_gen: plan.turn_gen,
                     step_count: plan.step_count,
                 },
@@ -1347,6 +1364,16 @@ fn dispatch_user_text_command(
     raw_text: &str,
     turn_gen: u64,
 ) {
+    dispatch_user_text_command_with_prefetched_ui(app, state, raw_text, turn_gen, None);
+}
+
+fn dispatch_user_text_command_with_prefetched_ui(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    raw_text: &str,
+    turn_gen: u64,
+    prefetched_ui_rx: Option<tokio::sync::oneshot::Receiver<Option<UiTreeSnapshot>>>,
+) {
     let trimmed = raw_text.trim().to_string();
     if trimmed.is_empty() {
         return;
@@ -1441,6 +1468,7 @@ fn dispatch_user_text_command(
             BatchRunOpts {
                 already_approved: false,
                 preserve_subtitle: true,
+                skip_verify: true,
                 turn_gen,
                 step_count: 0,
             },
@@ -1474,10 +1502,19 @@ fn dispatch_user_text_command(
     let app_cloned = app.clone();
     let st = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
+        let prefetched_ui = match prefetched_ui_rx {
+            Some(rx) => rx.await.ok().flatten(),
+            None => None,
+        };
         let vision = Arc::clone(&st.vision);
         let prompt_for_vision = trimmed.clone();
         let screen_opt = tokio::task::spawn_blocking(move || {
-            capture_screen_smart(&vision, Some(&prompt_for_vision), provider)
+            capture_screen_smart_with_prefetched_ui(
+                &vision,
+                Some(&prompt_for_vision),
+                provider,
+                prefetched_ui,
+            )
         })
         .await
         .ok()
@@ -1770,6 +1807,9 @@ fn main() {
                 trigger_mode: initial_voice_trigger,
                 ..VoiceConfig::default()
             });
+            // Wire lock-free physical keystroke/mouse-click timestamp into Hands-Free VAD
+            // so keyboard typing and mouse clicks never trigger false speech recognition!
+            voice.set_input_activity_probe(Arc::new(skydive_input::last_physical_input_ms));
             let initial_asr_engine = voice.asr_engine_status();
 
             let wake_tracker = Arc::new(Mutex::new(WakeConversationTracker::new(
@@ -2299,6 +2339,23 @@ fn main() {
                             let h_turn = voice_handle.clone();
                             let s_turn = Arc::clone(&voice_state);
                             tauri::async_runtime::spawn(async move {
+                                // 0) Speculative parallel UIA pre-extraction during active voice turns
+                                //    (NOT standby): overlaps the 20-80ms UIA walk with SenseVoice's
+                                //    ~60-90ms decode so complex LLM turns get ~0ms UIA wait, while
+                                //    fast local commands ignore the receiver with 0ms penalty!
+                                let prefetched_ui_rx = if !is_standby_gate
+                                    && provider == BrainProvider::AntigravityAcp
+                                {
+                                    let (ui_tx, ui_rx) = tokio::sync::oneshot::channel();
+                                    let vis_pre = Arc::clone(&s_turn.vision);
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = ui_tx.send(vis_pre.extract_ui_elements().ok());
+                                    });
+                                    Some(ui_rx)
+                                } else {
+                                    None
+                                };
+
                                 // 1) Run SenseVoice offline ASR ONCE (~50-90ms) to get BOTH clean open
                                 //    bilingual transcript AND any fast local command match.
                                 let voice_for_stt = s_turn.voice.clone();
@@ -2535,7 +2592,7 @@ fn main() {
 
                                 // 4) Speed Optimization with Modern Offline ASR:
                                 //    When we have a clean non-empty transcript, send the clean text turn
-                                //    directly (saving 1.5-2.5s vs raw WAV upload + keeping memory & active_goal exact!).
+                                //    directly (reusing the speculatively pre-extracted UIA tree!).
                                 if !effective_transcript.is_empty() {
                                     info!(
                                         transcript = %effective_transcript,
@@ -2543,11 +2600,12 @@ fn main() {
                                         latency_ms = tr.latency_ms,
                                         "Dispatching clean SenseVoice transcript turn"
                                     );
-                                    dispatch_user_text_command(
+                                    dispatch_user_text_command_with_prefetched_ui(
                                         &h_turn,
                                         &s_turn,
                                         &effective_transcript,
                                         turn_gen,
+                                        prefetched_ui_rx,
                                     );
                                     return;
                                 }
@@ -2778,6 +2836,7 @@ fn main() {
                                 BatchRunOpts {
                                     already_approved: false,
                                     preserve_subtitle: true,
+                                    skip_verify: false,
                                     turn_gen: turn_gen_snap,
                                     step_count,
                                 },
@@ -2985,6 +3044,7 @@ fn main() {
                                         BatchRunOpts {
                                             already_approved: false,
                                             preserve_subtitle: false,
+                                            skip_verify: false,
                                             turn_gen: 0,
                                             step_count: 0,
                                         },

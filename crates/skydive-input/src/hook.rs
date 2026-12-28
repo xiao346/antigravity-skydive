@@ -15,7 +15,7 @@
 
 use crate::{make_stop_event, HookSignal, SafetyController, SKYDIVE_MAGIC_TAG};
 use skydive_protocol::{HotkeyModifier, PttHotkeySpec, StopReason};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -374,6 +374,23 @@ impl PttStateMachine {
     }
 }
 
+/// Lock-free timestamp (`now_ms()`) of the most recent physical keyboard key press (excluding
+/// the bound PTT trigger key) or mouse button click. Consumed by `skydive-voice` Hands-Free VAD
+/// to arm a ~180ms acoustic anti-keystroke guard with zero locks and zero CPU overhead.
+static LAST_PHYSICAL_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the timestamp (`skydive_protocol::now_ms()`) of the most recent physical non-PTT
+/// keystroke or mouse click observed by the global 1ms hook (`0` if none yet).
+pub fn last_physical_input_ms() -> u64 {
+    LAST_PHYSICAL_INPUT_MS.load(Ordering::Relaxed)
+}
+
+#[inline]
+#[cfg(windows)]
+fn record_physical_input_activity() {
+    LAST_PHYSICAL_INPUT_MS.store(skydive_protocol::now_ms(), Ordering::Relaxed);
+}
+
 /// Alias requested by v2.3 callers while remaining 100% compatible with [`HookGuard`].
 pub type GlobalHookHandle = HookGuard;
 
@@ -480,8 +497,8 @@ mod imp {
         CallNextHookEx, GetMessageW, KillTimer, PostThreadMessageW, SetTimer, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
         MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-        WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const LLKHF_EXTENDED_FLAG: u32 = 0x0000_0001;
@@ -687,6 +704,9 @@ mod imp {
 
             if !is_synthetic {
                 let msg = wparam.0 as u32;
+                if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+                    record_physical_input_activity();
+                }
 
                 // 1) Mouse side-button Push-to-Talk (`VK_XBUTTON1 = 0x05`, `VK_XBUTTON2 = 0x06`).
                 //    Fast atomic short-circuit avoids touching KEYBOARD_HOOK_STATE on unrelated events!
@@ -786,6 +806,10 @@ mod imp {
                 let vk = normalize_key_vk(info.vkCode as u16, is_extended);
                 let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+                if is_down && vk as u32 != LIVE_ACTIVE_PTT_VK.load(Ordering::Relaxed) {
+                    record_physical_input_activity();
+                }
 
                 if let Some(lock) = KEYBOARD_HOOK_STATE.get() {
                     let mut mods = read_physical_modifiers();

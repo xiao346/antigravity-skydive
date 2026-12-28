@@ -9,8 +9,7 @@ use crate::VisionError;
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::imageops::FilterType;
-use image::{ImageBuffer, ImageEncoder, Rgb, RgbImage, RgbaImage};
+use image::{ImageEncoder, Rgb, RgbImage};
 use skydive_protocol::{ScreenPoint, UiElementNode};
 use std::io::Cursor;
 
@@ -61,22 +60,99 @@ pub fn format_elements_compact(elements: &[UiElementNode]) -> String {
     out
 }
 
+/// Fast zero-clone RGBA8 -> downscaled RGB8 bilinear resampler (skips unused alpha channel
+/// and eliminates the full-frame 8.3 MB RGBA clone previously done before `imageops::resize`).
+fn downscale_rgba_to_rgb(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<RgbImage, VisionError> {
+    let expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if src_w == 0 || src_h == 0 || rgba.len() < expected {
+        return Err(VisionError::EncodeFailed(format!(
+            "frame buffer size mismatch: len={} for {}x{}",
+            rgba.len(),
+            src_w,
+            src_h
+        )));
+    }
+
+    let mut rgb = RgbImage::new(dst_w, dst_h);
+    let dst_raw = rgb.as_mut();
+
+    if dst_w == src_w && dst_h == src_h {
+        for (dst, src) in dst_raw
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(rgba[..expected].as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        return Ok(rgb);
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let max_x = sw - 1;
+    let max_y = sh - 1;
+
+    // Precompute horizontal source indices and 8-bit fractional weights once per frame.
+    let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx_f = ((dx as f64 + 0.5) * (sw as f64) / (dw as f64) - 0.5).clamp(0.0, max_x as f64);
+        let x0 = sx_f.floor() as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let wx = ((sx_f - x0 as f64) * 256.0).round() as u32;
+        x_map.push((x0 * 4, x1 * 4, wx));
+    }
+
+    for dy in 0..dh {
+        let sy_f = ((dy as f64 + 0.5) * (sh as f64) / (dh as f64) - 0.5).clamp(0.0, max_y as f64);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = ((sy_f - y0 as f64) * 256.0).round() as u32;
+        let inv_wy = 256 - wy;
+
+        let row0 = &rgba[y0 * sw * 4..(y0 + 1) * sw * 4];
+        let row1 = &rgba[y1 * sw * 4..(y1 + 1) * sw * 4];
+        let dst_row = &mut dst_raw[dy * dw * 3..(dy + 1) * dw * 3];
+
+        for (dx, &(x0, x1, wx)) in x_map.iter().enumerate() {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            let out_idx = dx * 3;
+            for c in 0..3 {
+                let p00 = row0[x0 + c] as u32;
+                let p10 = row0[x1 + c] as u32;
+                let p01 = row1[x0 + c] as u32;
+                let p11 = row1[x1 + c] as u32;
+                let val = (p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11 + 32768) >> 16;
+                dst_row[out_idx + c] = val as u8;
+            }
+        }
+    }
+
+    Ok(rgb)
+}
+
 /// Render downscaled in-memory RGB buffer with crisp `[1] [2] [3]` SoM overlays.
 pub fn render_som_rgb_buffer(
     frame: &CapturedFrame,
     elements: &[UiElementNode],
     max_width: u32,
 ) -> Result<(RgbImage, f64, f64), VisionError> {
-    let rgba_img: RgbaImage = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.clone())
-        .ok_or_else(|| {
-            VisionError::EncodeFailed(format!(
-                "frame buffer size mismatch: len={} for {}x{}",
-                frame.rgba.len(),
-                frame.width,
-                frame.height
-            ))
-        })?;
-
     let target_w = if max_width > 0 && frame.width > max_width {
         max_width
     } else {
@@ -90,25 +166,7 @@ pub fn render_som_rgb_buffer(
         frame.height.max(1)
     };
 
-    let resized = if target_w != frame.width || target_h != frame.height {
-        image::imageops::resize(&rgba_img, target_w, target_h, FilterType::Triangle)
-    } else {
-        rgba_img
-    };
-
-    // Convert RGBA -> RGB once before drawing SoM badges and encoding JPEG.
-    let mut rgb = RgbImage::new(target_w, target_h);
-    for (dst, src) in rgb
-        .as_mut()
-        .as_chunks_mut::<3>()
-        .0
-        .iter_mut()
-        .zip(resized.as_raw().as_chunks::<4>().0.iter())
-    {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    }
+    let mut rgb = downscale_rgba_to_rgb(&frame.rgba, frame.width, frame.height, target_w, target_h)?;
 
     let scale_x = (target_w as f64) / (frame.width.max(1) as f64);
     let scale_y = (target_h as f64) / (frame.height.max(1) as f64);

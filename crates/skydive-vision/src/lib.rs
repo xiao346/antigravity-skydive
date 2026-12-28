@@ -62,8 +62,8 @@ pub struct VisionConfig {
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
-            max_image_width: 1280,
-            jpeg_quality: 78,
+            max_image_width: 1152,
+            jpeg_quality: 72,
             uia: UiaExtractionConfig::default(),
             frame_diff_threshold: 0.012,
             prefer_wgc: true,
@@ -80,7 +80,7 @@ pub struct WindowsVisionBackend {
     config: VisionConfig,
     capture: NativeCaptureSession,
     uia: NativeUiaWorker,
-    last_fingerprint: Mutex<Option<FrameFingerprint>>,
+    last_fingerprint: Mutex<Option<(u64, FrameFingerprint)>>,
     last_elements: Mutex<Vec<UiElementNode>>,
 }
 
@@ -164,12 +164,27 @@ impl WindowsVisionBackend {
         let mut guard = self.last_fingerprint.lock().unwrap();
         let changed = match guard.as_ref() {
             None => true,
-            Some(prev) => frames_differ(prev, &next, self.config.frame_diff_threshold),
+            Some((_, prev)) => frames_differ(prev, &next, self.config.frame_diff_threshold),
         };
         if changed {
-            *guard = Some(next);
+            *guard = Some((frame.captured_at_ms, next));
+        } else if let Some((ts, _)) = guard.as_mut() {
+            *ts = frame.captured_at_ms;
         }
         changed
+    }
+
+    /// Returns a cloned copy of the most recently captured `FrameFingerprint` when captured
+    /// within `max_age_ms` milliseconds, letting pre-action verification checkpoints skip a
+    /// redundant 25–30ms screen capture right after the brain already observed the screen!
+    pub fn recent_fingerprint_if_fresh(&self, max_age_ms: u64) -> Option<FrameFingerprint> {
+        let guard = self.last_fingerprint.lock().ok()?;
+        let (ts, fp) = guard.as_ref()?;
+        if now_ms().saturating_sub(*ts) <= max_age_ms {
+            Some(fp.clone())
+        } else {
+            None
+        }
     }
 
     /// Non-mutating frame-diff check against the last accepted frame.
@@ -178,7 +193,48 @@ impl WindowsVisionBackend {
         let guard = self.last_fingerprint.lock().unwrap();
         match guard.as_ref() {
             None => true,
-            Some(prev) => frames_differ(prev, &next, self.config.frame_diff_threshold),
+            Some((_, prev)) => frames_differ(prev, &next, self.config.frame_diff_threshold),
+        }
+    }
+
+    /// Upgrades an already-extracted UIA-only `ScreenFrameSummary` by capturing ONLY live
+    /// screen pixels and drawing SoM badges onto the existing `base.elements` — completely
+    /// eliminating duplicate 80ms UIA extraction when visual pixels are needed!
+    pub fn attach_som_image_to_summary(
+        &self,
+        base: &ScreenFrameSummary,
+    ) -> Result<ScreenFrameSummary, VisionError> {
+        let frame = self.capture_screen_frame()?;
+        let _ = self.has_frame_changed(&frame);
+        let encoded = self.render_som_image(&frame, &base.elements)?;
+        Ok(ScreenFrameSummary {
+            width: frame.width,
+            height: frame.height,
+            scale_factor: frame.scale_factor,
+            foreground_title: base.foreground_title.clone(),
+            foreground_elevated: base.foreground_elevated,
+            elements: base.elements.clone(),
+            image_base64: Some(encoded.base64),
+            image_mime: Some(encoded.mime),
+            image_width: Some(encoded.width),
+            image_height: Some(encoded.height),
+            captured_at_ms: frame.captured_at_ms,
+        })
+    }
+
+    /// Assembles a `ScreenFrameSummary` from a pre-extracted `UiTreeSnapshot` (e.g. extracted
+    /// speculatively in parallel with SenseVoice ASR), optionally capturing screen pixels.
+    pub fn assemble_from_precaptured_ui(
+        &self,
+        ui: UiTreeSnapshot,
+        include_som_image: bool,
+    ) -> Result<ScreenFrameSummary, VisionError> {
+        if include_som_image {
+            let frame = self.capture_screen_frame()?;
+            let _ = self.has_frame_changed(&frame);
+            self.assemble_summary(Some(&frame), ui, true)
+        } else {
+            self.assemble_summary(None, ui, false)
         }
     }
 
@@ -730,8 +786,8 @@ mod tests {
             .unwrap();
         assert_eq!(with_img.width, 1920);
         assert_eq!(with_img.height, 1080);
-        assert_eq!(with_img.image_width, Some(1280));
-        assert_eq!(with_img.image_height, Some(720));
+        assert_eq!(with_img.image_width, Some(1152));
+        assert_eq!(with_img.image_height, Some(648));
         assert!(with_img.image_base64.is_some());
 
         let without_img = backend.assemble_summary(Some(&frame), ui, false).unwrap();

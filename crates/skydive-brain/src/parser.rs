@@ -172,7 +172,7 @@ pub fn build_acp_turn_text(
         parts.push(SKYDIVE_SYSTEM_INSTRUCTION.to_string());
     } else {
         parts.push(
-            "[Skydive 提示] 铁律：极度简短自然、彻底去人机感，默认 1 句短话（6~18 字），动手 3~10 字，没听清只说“没听清，再说一遍？”；严禁说任何客服腔、套话和多余反问。桌面/画图/浏览器/音乐/指引任务严禁调用内置工具，另起一行用 <skydive_plan>JSON</skydive_plan> 输出（语音轮次可附带 \"heard\" 记录用户原话；支持 launch_app/focus_window/open_url/media_control(play/pause/target_app)/drag/draw_path、norm:true 0~1000坐标及 continue_after）。".to_string(),
+            "[Skydive] 极简口语 1 句（6~18 字，动手 3~10 字，没听清只说“没听清，再说一遍？”）；桌面任务禁调内置工具，另起一行输出 <skydive_plan>JSON</skydive_plan>（语音可附 \"heard\"）。".to_string(),
         );
     }
 

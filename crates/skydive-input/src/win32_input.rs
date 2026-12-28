@@ -3,9 +3,33 @@
 //! lossless clipboard Chinese typing, UIPI elevation check, and UAC `runas` relaunch.
 
 use crate::{InputError, SafetyController, SKYDIVE_MAGIC_TAG};
-use skydive_protocol::{ElevationStatus, MediaCommand, MouseButton, ScreenPoint};
+use skydive_protocol::{now_ms, ElevationStatus, MediaCommand, MouseButton, ScreenPoint};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Compute a snappy, natural distance-adaptive Bezier glide duration (ms) for pointer hops
+/// before clicks, drags, drawing strokes, and targeted scrolls.
+pub(crate) fn adaptive_glide_duration_ms(
+    from: ScreenPoint,
+    to: ScreenPoint,
+    max_ms: u32,
+) -> u32 {
+    let dx = (to.x - from.x) as f64;
+    let dy = (to.y - from.y) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 10.0 {
+        return 0;
+    }
+    let scaled = if dist < 140.0 {
+        26
+    } else if dist < 450.0 {
+        42
+    } else {
+        60
+    };
+    scaled.min(max_ms.max(20))
+}
 
 /// Fallback plain-Chinese message when `SendInput` returns `0` without a more specific foreground notice.
 pub(crate) const FALLBACK_PROTECTED_INPUT_MESSAGE: &str =
@@ -861,17 +885,21 @@ pub(crate) fn validate_http_url(url: &str) -> Result<&str, InputError> {
     Ok(trimmed)
 }
 
-/// Scan Windows Start Menu and Desktop shortcuts (`.lnk`) for a matching application launcher.
-/// Strictly ignores uninstaller shortcuts ("卸载" / "uninstall") and bounds traversal depth/count.
 #[cfg(windows)]
-fn find_start_menu_shortcut(keywords: &[String]) -> Option<PathBuf> {
-    let normalized: Vec<String> = keywords
-        .iter()
-        .map(|k| k.trim().to_lowercase())
-        .filter(|k| !k.is_empty())
-        .collect();
-    if normalized.is_empty() {
-        return None;
+fn cached_start_menu_shortcuts() -> Vec<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    type ShortcutCache = Mutex<Option<(Instant, Vec<PathBuf>)>>;
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    static CACHE: OnceLock<ShortcutCache> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some((captured_at, paths)) = guard.as_ref() {
+            if captured_at.elapsed() < CACHE_TTL {
+                return paths.clone();
+            }
+        }
     }
 
     let mut roots = Vec::new();
@@ -888,7 +916,7 @@ fn find_start_menu_shortcut(keywords: &[String]) -> Option<PathBuf> {
         roots.push(PathBuf::from(public).join("Desktop"));
     }
 
-    let mut best: Option<(i32, PathBuf)> = None;
+    let mut shortcuts = Vec::new();
     let mut visited = 0usize;
     let mut stack: Vec<(PathBuf, u8)> = roots.into_iter().map(|p| (p, 0)).collect();
 
@@ -922,36 +950,60 @@ fn find_start_menu_shortcut(keywords: &[String]) -> Option<PathBuf> {
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("lnk"))
                 .unwrap_or(false);
-            if !is_lnk {
-                continue;
+            if is_lnk {
+                shortcuts.push(path);
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let stem_lower = stem.to_lowercase();
-            if stem_lower.contains("卸载") || stem_lower.contains("uninstall") {
-                continue;
-            }
+        }
+    }
 
-            let mut score = 0i32;
-            for (idx, kw) in normalized.iter().enumerate() {
-                if stem_lower == *kw {
-                    score = score.max(100 - (idx as i32 * 5));
-                } else if stem_lower.contains(kw) {
-                    // Guard "qq" from matching "QQ音乐".
-                    if !(kw == "qq"
-                        && (stem_lower.contains("qq音乐") || stem_lower.contains("qqmusic")))
-                    {
-                        score = score.max(75 - (idx as i32 * 5));
-                    }
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((Instant::now(), shortcuts.clone()));
+    }
+    shortcuts
+}
+
+/// Scan Windows Start Menu and Desktop shortcuts (`.lnk`) for a matching application launcher
+/// using a 60s in-memory index so repeated app launches avoid disk traversal overhead.
+/// Strictly ignores uninstaller shortcuts ("卸载" / "uninstall").
+#[cfg(windows)]
+fn find_start_menu_shortcut(keywords: &[String]) -> Option<PathBuf> {
+    let normalized: Vec<String> = keywords
+        .iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(i32, PathBuf)> = None;
+    for path in cached_start_menu_shortcuts() {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem_lower = stem.to_lowercase();
+        if stem_lower.contains("卸载") || stem_lower.contains("uninstall") {
+            continue;
+        }
+
+        let mut score = 0i32;
+        for (idx, kw) in normalized.iter().enumerate() {
+            if stem_lower == *kw {
+                score = score.max(100 - (idx as i32 * 5));
+            } else if stem_lower.contains(kw) {
+                // Guard "qq" from matching "QQ音乐".
+                if !(kw == "qq"
+                    && (stem_lower.contains("qq音乐") || stem_lower.contains("qqmusic")))
+                {
+                    score = score.max(75 - (idx as i32 * 5));
                 }
             }
-            if score > 0 {
-                // Prefer shorter shortcut names (e.g. "QQ音乐.lnk" over "QQ音乐 助手.lnk").
-                score -= (stem_lower.chars().count() as i32).min(25);
-                if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                    best = Some((score, path));
-                }
+        }
+        if score > 0 {
+            // Prefer shorter shortcut names (e.g. "QQ音乐.lnk" over "QQ音乐 助手.lnk").
+            score -= (stem_lower.chars().count() as i32).min(25);
+            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                best = Some((score, path));
             }
         }
     }
@@ -1217,8 +1269,8 @@ mod imp {
         let ctrl_x = (start.x as f64 + to.x as f64) * 0.5 + perp_x * arc_offset;
         let ctrl_y = (start.y as f64 + to.y as f64) * 0.5 + perp_y * arc_offset;
 
-        let clamped_ms = duration_ms.clamp(35, 1600);
-        let steps = ((clamped_ms as f64) / 8.0).round().clamp(8.0, 180.0) as u32;
+        let clamped_ms = duration_ms.clamp(20, 900);
+        let steps = ((clamped_ms as f64) / 7.5).round().clamp(5.0, 120.0) as u32;
         let sleep_dur = Duration::from_micros(((clamped_ms as u64) * 1000) / (steps as u64));
 
         for i in 1..=steps {
@@ -1298,7 +1350,8 @@ mod imp {
         if controller.is_aborted() {
             return Err(InputError::Aborted("拖拽开始前收到 1ms 急停信号".into()));
         }
-        move_mouse_smooth(from, 90, controller, on_cursor)?;
+        let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), from, 62);
+        move_mouse_smooth(from, pre_glide, controller, on_cursor)?;
         let (down_flag, up_flag) = mouse_button_flags(button);
         send_inputs(&[mouse_flag_input(down_flag)])?;
         let mut hold = MouseHoldGuard {
@@ -1306,10 +1359,10 @@ mod imp {
             released: false,
         };
         on_cursor(from.x as f64, from.y as f64, true);
-        std::thread::sleep(Duration::from_millis(24));
+        std::thread::sleep(Duration::from_millis(12));
 
-        move_mouse_bezier(to, duration_ms.max(80), true, controller, on_cursor)?;
-        std::thread::sleep(Duration::from_millis(20));
+        move_mouse_bezier(to, duration_ms.max(50), true, controller, on_cursor)?;
+        std::thread::sleep(Duration::from_millis(10));
         hold.release()?;
         on_cursor(to.x as f64, to.y as f64, false);
         Ok(())
@@ -1354,7 +1407,8 @@ mod imp {
         }
         if points.len() == 1 {
             let pt = points[0];
-            move_mouse_smooth(pt, 90, controller, on_cursor)?;
+            let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), pt, 55);
+            move_mouse_smooth(pt, pre_glide, controller, on_cursor)?;
             on_cursor(pt.x as f64, pt.y as f64, true);
             click_mouse(button, false)?;
             on_cursor(pt.x as f64, pt.y as f64, false);
@@ -1362,9 +1416,10 @@ mod imp {
         }
 
         let start = points[0];
-        move_mouse_smooth(start, 90, controller, on_cursor)?;
+        let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), start, 55);
+        move_mouse_smooth(start, pre_glide, controller, on_cursor)?;
 
-        let clamped_ms = duration_ms.clamp(60, 8000);
+        let clamped_ms = duration_ms.clamp(45, 8000);
         // Target ~120Hz (~8.33ms per emitted step) while preserving every polyline vertex.
         let target_steps = ((clamped_ms as f64) / 8.333)
             .round()
@@ -1380,7 +1435,7 @@ mod imp {
         };
         on_cursor(start.x as f64, start.y as f64, true);
         sleep_abortable_1ms(
-            Duration::from_millis(20),
+            Duration::from_millis(10),
             controller,
             "落笔阶段收到 1ms 物理急停信号",
         )?;
@@ -1405,7 +1460,7 @@ mod imp {
         }
 
         sleep_abortable_1ms(
-            Duration::from_millis(18),
+            Duration::from_millis(10),
             controller,
             "收笔阶段收到 1ms 物理急停信号",
         )?;
@@ -1420,13 +1475,13 @@ mod imp {
         let (down_flag, up_flag) = mouse_button_flags(button);
         let click_once = || -> Result<(), InputError> {
             send_inputs(&[mouse_flag_input(down_flag)])?;
-            std::thread::sleep(Duration::from_millis(18));
+            std::thread::sleep(Duration::from_millis(10));
             send_inputs(&[mouse_flag_input(up_flag)])
         };
 
         click_once()?;
         if double {
-            std::thread::sleep(Duration::from_millis(45));
+            std::thread::sleep(Duration::from_millis(28));
             click_once()?;
         }
         Ok(())
@@ -1493,7 +1548,7 @@ mod imp {
                 scroll_mouse(sx, sy)?;
             }
             if step + 1 < steps {
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         Ok(())
@@ -1518,6 +1573,9 @@ mod imp {
         }
     }
 
+    static CLIPBOARD_PASTE_GEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_PASTE_MS: AtomicU64 = AtomicU64::new(0);
+
     pub fn type_text_lossless(
         text: &str,
         press_enter: bool,
@@ -1527,6 +1585,21 @@ mod imp {
             return Err(InputError::Aborted("输入前收到急停信号".into()));
         }
 
+        // If a previous lossless paste happened <125ms ago in the same batch, wait only the
+        // remaining window so Chromium/Electron finishes reading the first paste cleanly.
+        let last_paste = LAST_PASTE_MS.load(Ordering::Acquire);
+        if last_paste > 0 {
+            let elapsed = now_ms().saturating_sub(last_paste);
+            if elapsed < 125 {
+                sleep_abortable_1ms(
+                    Duration::from_millis(125 - elapsed),
+                    controller,
+                    "等待上一段文本粘贴时收到急停信号",
+                )?;
+            }
+        }
+
+        let gen = CLIPBOARD_PASTE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let mut clipboard =
             arboard::Clipboard::new().map_err(|e| InputError::Clipboard(e.to_string()))?;
         let previous = clipboard.get_text().ok();
@@ -1534,8 +1607,8 @@ mod imp {
             .set_text(text.to_string())
             .map_err(|e| InputError::Clipboard(e.to_string()))?;
 
-        // Give Windows clipboard listener a brief tick before Ctrl+V.
-        std::thread::sleep(Duration::from_millis(20));
+        // Win32 SetClipboardData is synchronous; a brief 8ms tick is plenty before Ctrl+V.
+        std::thread::sleep(Duration::from_millis(8));
 
         let paste_res = send_inputs(&[
             key_input(VK_CONTROL, false),
@@ -1543,24 +1616,29 @@ mod imp {
             key_input(VK_V, true),
             key_input(VK_CONTROL, true),
         ]);
+        LAST_PASTE_MS.store(now_ms(), Ordering::Release);
 
-        // Wait 140ms after Ctrl+V so Chromium/Electron/QQMusic never paste stale clipboard content.
-        let mut waited_ms = 0u64;
-        while waited_ms < 140 {
-            if controller.is_aborted() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            waited_ms += 10;
-        }
+        // Restore the user's original clipboard asynchronously after 130ms so Chromium/Electron/
+        // QQMusic still receive the full 130ms lossless paste window WITHOUT blocking this step!
         if let Some(prev) = previous {
-            let _ = clipboard.set_text(prev);
+            let pasted = text.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(130));
+                if CLIPBOARD_PASTE_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.get_text().ok().as_deref() == Some(pasted.as_str()) {
+                        let _ = cb.set_text(prev);
+                    }
+                }
+            });
         }
 
         paste_res?;
 
         if press_enter && !controller.is_aborted() {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(24));
             send_inputs(&[key_input(VK_RETURN, false), key_input(VK_RETURN, true)])?;
         }
         Ok(())
@@ -1599,6 +1677,8 @@ mod imp {
             "f10" => Some(VIRTUAL_KEY(0x79)),
             "f11" => Some(VIRTUAL_KEY(0x7A)),
             "f12" => Some(VIRTUAL_KEY(0x7B)),
+            "plus" | "+" | "equal" | "equals" | "=" => Some(VIRTUAL_KEY(0xBB)),
+            "minus" | "-" => Some(VIRTUAL_KEY(0xBD)),
             s if s.len() == 1 => {
                 let b = s.as_bytes()[0].to_ascii_uppercase();
                 if b.is_ascii_alphanumeric() {
@@ -2047,24 +2127,24 @@ mod imp {
                 ));
             }
             if let Ok(focused) = focus_window_by_title(poll_query) {
-                // Allow initial frame/canvas render so Step 2 sees a ready app window.
+                // Allow brief initial frame/canvas render so Step 2 sees a ready app window.
                 let mut rendered_ms = 0u64;
-                while rendered_ms < 180 {
+                while rendered_ms < 85 {
                     if controller.is_some_and(SafetyController::is_aborted) {
                         return Err(InputError::Aborted(
                             "等待应用首帧渲染时收到急停信号".into(),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(15));
-                    rendered_ms += 15;
+                    std::thread::sleep(Duration::from_millis(12));
+                    rendered_ms += 12;
                 }
                 return Ok(focused);
             }
             if std::time::Instant::now() >= deadline {
                 return Ok(fallback_label);
             }
-            // Poll in 50ms slices while checking abort every 10ms.
-            for _ in 0..5 {
+            // Poll in 20ms slices while checking abort every 10ms for rapid launch detection.
+            for _ in 0..2 {
                 if controller.is_some_and(SafetyController::is_aborted) {
                     return Err(InputError::Aborted(
                         "等待应用窗口启动就绪时收到急停信号".into(),
@@ -2120,12 +2200,13 @@ mod imp {
         };
 
         if let Some(rule) = lookup_app_alias(trimmed) {
-            // Known absolute install paths first (instant, zero dialog).
-            for path in known_install_paths(rule.canonical) {
-                push_unique(path.into_os_string());
+            // Known absolute install paths first (instant, zero Start Menu disk scan!).
+            let known = known_install_paths(rule.canonical);
+            for path in &known {
+                push_unique(path.clone().into_os_string());
             }
-            // Start Menu / Desktop `.lnk` shortcuts (handles custom drives like D:\ or E:\).
-            if !rule.shortcut_keywords.is_empty() {
+            // Only query cached Start Menu / Desktop `.lnk` shortcuts if no known path exists.
+            if known.is_empty() && !rule.shortcut_keywords.is_empty() {
                 let kws: Vec<String> = rule.shortcut_keywords.iter().map(|s| (*s).into()).collect();
                 if let Some(lnk) = find_start_menu_shortcut(&kws) {
                     push_unique(lnk.into_os_string());
@@ -2200,37 +2281,137 @@ mod imp {
         send_inputs(&[key_input(vk, false), key_input(vk, true)])
     }
 
-    fn run_on_mta_thread<T, F>(f: F) -> Result<T, InputError>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> Result<T, InputError> + Send + 'static,
-    {
-        std::thread::Builder::new()
-            .name("skydive-smtc".into())
-            .spawn(move || {
-                let com_inited = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-                let res = f();
-                if com_inited {
-                    unsafe { CoUninitialize() };
-                }
-                res
-            })
-            .map_err(|e| InputError::Win32(format!("SMTC worker spawn failed: {e}")))?
-            .join()
-            .map_err(|_| InputError::Win32("SMTC worker thread panicked".into()))?
+    type SmtcControlOutcome = Result<(Option<String>, Option<MediaCommand>), InputError>;
+
+    enum SmtcWorkerJob {
+        List(std::sync::mpsc::SyncSender<Result<Vec<SmtcSessionSnapshot>, InputError>>),
+        Control {
+            cmd: MediaCommand,
+            target_app: Option<String>,
+            reply: std::sync::mpsc::SyncSender<SmtcControlOutcome>,
+        },
     }
 
-    fn inspect_smtc_sessions_live() -> Result<
+    fn smtc_worker_tx() -> Result<&'static std::sync::mpsc::Sender<SmtcWorkerJob>, InputError> {
+        use std::sync::OnceLock;
+        static SMTC_TX: OnceLock<std::sync::mpsc::Sender<SmtcWorkerJob>> = OnceLock::new();
+        Ok(SMTC_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<SmtcWorkerJob>();
+            let _ = std::thread::Builder::new()
+                .name("skydive-smtc".into())
+                .spawn(move || {
+                    let com_inited =
+                        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                    let mut cached_manager: Option<GlobalSystemMediaTransportControlsSessionManager> =
+                        None;
+
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            SmtcWorkerJob::List(reply) => {
+                                let res = inspect_smtc_sessions_with_cache(&mut cached_manager)
+                                    .map(|(_, snaps)| snaps);
+                                let _ = reply.send(res);
+                            }
+                            SmtcWorkerJob::Control {
+                                cmd,
+                                target_app,
+                                reply,
+                            } => {
+                                let res = (|| {
+                                    let (sessions, snapshots) =
+                                        inspect_smtc_sessions_with_cache(&mut cached_manager)?;
+                                    let plan =
+                                        plan_smtc_action(cmd, target_app.as_deref(), &snapshots);
+
+                                    for &idx in &plan.pause_first_indices {
+                                        if let (Some(sess), Some(snap)) =
+                                            (sessions.get(idx), snapshots.get(idx))
+                                        {
+                                            let _ = execute_smtc_op(sess, snap, SmtcOp::Pause);
+                                        }
+                                    }
+
+                                    let mut any_target_failed_skip = false;
+                                    for &(idx, op) in &plan.target_ops {
+                                        if let (Some(sess), Some(snap)) =
+                                            (sessions.get(idx), snapshots.get(idx))
+                                        {
+                                            let ok = execute_smtc_op(sess, snap, op);
+                                            if !ok
+                                                && matches!(
+                                                    op,
+                                                    SmtcOp::SkipNext | SmtcOp::SkipPrevious
+                                                )
+                                            {
+                                                any_target_failed_skip = true;
+                                            }
+                                        }
+                                    }
+
+                                    let has_competing_current = snapshots.iter().any(|s| {
+                                        s.is_current
+                                            && target_app
+                                                .as_deref()
+                                                .is_some_and(|t| !smtc_app_matches(&s.app_id, t))
+                                    });
+
+                                    let hw_fallback = plan.fallback_hw_key.or(
+                                        if any_target_failed_skip && !has_competing_current {
+                                            Some(cmd)
+                                        } else {
+                                            None
+                                        },
+                                    );
+
+                                    Ok((plan.fallback_focus_app, hw_fallback))
+                                })();
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+
+                    drop(cached_manager);
+                    if com_inited {
+                        unsafe { CoUninitialize() };
+                    }
+                });
+            tx
+        }))
+    }
+
+    fn inspect_smtc_sessions_with_cache(
+        cached_manager: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    ) -> Result<
         (
             Vec<GlobalSystemMediaTransportControlsSession>,
             Vec<SmtcSessionSnapshot>,
         ),
         InputError,
     > {
+        if let Some(mgr) = cached_manager.as_ref() {
+            if let Ok(res) = inspect_smtc_sessions_from_manager(mgr) {
+                return Ok(res);
+            }
+            *cached_manager = None;
+        }
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .map_err(|e| InputError::Win32(format!("SMTC RequestAsync failed: {e}")))?
             .get()
             .map_err(|e| InputError::Win32(format!("SMTC manager get failed: {e}")))?;
+        let res = inspect_smtc_sessions_from_manager(&manager)?;
+        *cached_manager = Some(manager);
+        Ok(res)
+    }
+
+    fn inspect_smtc_sessions_from_manager(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Result<
+        (
+            Vec<GlobalSystemMediaTransportControlsSession>,
+            Vec<SmtcSessionSnapshot>,
+        ),
+        InputError,
+    > {
 
         let current_session = manager.GetCurrentSession().ok();
         let current_app_id = current_session
@@ -2315,12 +2496,14 @@ mod imp {
         Ok((sessions, snapshots))
     }
 
-    /// Read-only inspection of all active Windows WinRT SMTC media sessions.
+    /// Read-only inspection of all active Windows WinRT SMTC media sessions (via warm MTA worker).
     pub fn list_smtc_sessions() -> Result<Vec<SmtcSessionSnapshot>, InputError> {
-        run_on_mta_thread(|| {
-            let (_, snapshots) = inspect_smtc_sessions_live()?;
-            Ok(snapshots)
-        })
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        smtc_worker_tx()?
+            .send(SmtcWorkerJob::List(tx))
+            .map_err(|_| InputError::Win32("SMTC worker channel closed".into()))?;
+        rx.recv_timeout(Duration::from_millis(800))
+            .map_err(|_| InputError::Win32("SMTC session listing timed out".into()))?
     }
 
     fn execute_smtc_op(
@@ -2378,50 +2561,27 @@ mod imp {
             return send_hardware_media_key(cmd);
         }
 
-        let target_owned = target_app.map(str::to_string);
-        let outcome = run_on_mta_thread(move || {
-            let (sessions, snapshots) = inspect_smtc_sessions_live()?;
-            let plan = plan_smtc_action(cmd, target_owned.as_deref(), &snapshots);
-
-            for &idx in &plan.pause_first_indices {
-                if let (Some(sess), Some(snap)) = (sessions.get(idx), snapshots.get(idx)) {
-                    let _ = execute_smtc_op(sess, snap, SmtcOp::Pause);
-                }
-            }
-
-            let mut any_target_failed_skip = false;
-            for &(idx, op) in &plan.target_ops {
-                if let (Some(sess), Some(snap)) = (sessions.get(idx), snapshots.get(idx)) {
-                    let ok = execute_smtc_op(sess, snap, op);
-                    if !ok && matches!(op, SmtcOp::SkipNext | SmtcOp::SkipPrevious) {
-                        any_target_failed_skip = true;
-                    }
-                }
-            }
-
-            let has_competing_current = snapshots.iter().any(|s| {
-                s.is_current
-                    && target_owned
-                        .as_deref()
-                        .is_some_and(|t| !smtc_app_matches(&s.app_id, t))
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let outcome = smtc_worker_tx()
+            .and_then(|worker| {
+                worker
+                    .send(SmtcWorkerJob::Control {
+                        cmd,
+                        target_app: target_app.map(str::to_string),
+                        reply: tx,
+                    })
+                    .map_err(|_| InputError::Win32("SMTC worker channel closed".into()))
+            })
+            .and_then(|()| {
+                rx.recv_timeout(Duration::from_millis(800))
+                    .map_err(|_| InputError::Win32("SMTC control timed out".into()))?
             });
-
-            let hw_fallback = plan.fallback_hw_key.or(
-                if any_target_failed_skip && !has_competing_current {
-                    Some(cmd)
-                } else {
-                    None
-                },
-            );
-
-            Ok((plan.fallback_focus_app, hw_fallback))
-        });
 
         match outcome {
             Ok((focus_app, hw_fallback)) => {
                 if let Some(app_name) = focus_app {
                     if focus_window_by_title(&app_name).is_ok() && hw_fallback.is_some() {
-                        std::thread::sleep(Duration::from_millis(80));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
                 if let Some(hw_cmd) = hw_fallback {

@@ -1103,6 +1103,46 @@ mod tests {
             [DesktopAction::LaunchApp { name, .. }] if name == "weixin"
         ));
 
+        assert!(
+            try_fast_local_command("帮我打开终端").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::LaunchApp { name, .. }] if name == "terminal"
+            ))
+        );
+        assert!(
+            try_fast_local_command("打开VSCode").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::LaunchApp { name, .. }] if name == "vscode"
+            ))
+        );
+        assert!(
+            try_fast_local_command("复制").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::Hotkey { keys }] if keys == &["Ctrl", "C"]
+            ))
+        );
+        assert!(
+            try_fast_local_command("关闭标签页").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::Hotkey { keys }] if keys == &["Ctrl", "W"]
+            ))
+        );
+        assert!(
+            try_fast_local_command("回到桌面").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::Hotkey { keys }] if keys == &["Win", "D"]
+            ))
+        );
+        assert!(
+            try_fast_local_command("往下滚").is_some_and(|p| matches!(
+                p.batch.actions.as_slice(),
+                [DesktopAction::Scroll { delta_y: -480, .. }]
+            ))
+        );
+        // Must still guard negated shortcut commands!
+        assert!(try_fast_local_command("不要关闭标签页").is_none());
+        assert!(try_fast_local_command("别刷新").is_none());
+
         // Guards: must NOT fire fast-path for guides, negations, coding bugs, or pure caption resize
         for ignored in [
             "教我怎么打开浏览器",

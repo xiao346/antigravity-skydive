@@ -562,6 +562,22 @@ impl VoiceEngine {
         self.inner.stt_worker.is_loaded()
     }
 
+    /// Attaches a lock-free hardware keyboard/mouse activity timestamp probe (`now_ms()`)
+    /// so Hands-Free VAD suppresses accidental keyboard typing and mouse-click false triggers.
+    pub fn set_input_activity_probe(&self, probe: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        if let Ok(mut proc) = self.inner.processor.lock() {
+            proc.set_input_activity_probe(probe);
+        }
+    }
+
+    /// Records a physical keyboard/mouse click timestamp (`now_ms()`) directly into the capture
+    /// processor (primarily for deterministic anti-keystroke tests).
+    pub fn notify_physical_input_activity_ms(&self, ts_ms: u64) {
+        if let Ok(proc) = self.inner.processor.lock() {
+            proc.notify_physical_input_activity_ms(ts_ms);
+        }
+    }
+
     /// Sets Push-to-Talk hold state (wire directly to `HookSignal::PushToTalkChanged`).
     ///
     /// If `active == true` and microphone capture has not been started yet, lazily attempts to
@@ -2168,12 +2184,12 @@ mod tests {
         let t_music = vad.effective_threshold(music_ctx);
         let t_max = vad.effective_threshold(max_music_ctx);
         assert!(
-            (t_quiet - 0.006).abs() < 1e-4,
-            "quiet threshold should be 0.006, got {t_quiet}"
+            (t_quiet - 0.0075).abs() < 1e-4,
+            "quiet threshold should be 0.0075, got {t_quiet}"
         );
         assert!(
-            t_music > 0.035 && t_music < 0.052,
-            "realistic laptop music threshold at 0.65 peak should be ~0.043, got {t_music}"
+            t_music > 0.036 && t_music < 0.055,
+            "realistic laptop music threshold at 0.65 peak should be ~0.044, got {t_music}"
         );
         assert!(
             t_max <= 0.0751,
@@ -2186,7 +2202,7 @@ mod tests {
         let q_rms = compute_rms_i16(&quiet_speech);
         assert!((q_rms - 0.025).abs() < 0.002);
         let mut quiet_started = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             if matches!(
                 vad.process_frame(&quiet_speech, quiet_ctx),
                 VadDecision::SpeechStarted { barge_in: false, .. }
@@ -2365,6 +2381,14 @@ mod tests {
             postprocess_sensevoice_output("哈哈", "<|Laughter|>", 0.08),
             None
         );
+        // Single-char noise hallucinations (e.g. from keystrokes/desk taps even after AGC boost) MUST be rejected!
+        for single_noise in ["嗯", "啊", "哒", "咔", "一", "그."] {
+            assert_eq!(
+                postprocess_sensevoice_output(single_noise, "<|Speech|>", 0.14),
+                None,
+                "expected single-char noise hallucination {single_noise:?} to be filtered"
+            );
+        }
         assert_eq!(
             postprocess_sensevoice_output("bgm", "<|BGM|>", 0.08),
             None
@@ -3723,6 +3747,14 @@ mod tests {
             postprocess_sensevoice_output("哈哈", "<|Laughter|>", 0.08),
             None
         );
+        // Single-char noise hallucinations (e.g. from keystrokes/desk taps even after AGC boost) MUST be rejected!
+        for single_noise in ["嗯", "啊", "哒", "咔", "一", "그."] {
+            assert_eq!(
+                postprocess_sensevoice_output(single_noise, "<|Speech|>", 0.14),
+                None,
+                "expected single-char noise hallucination {single_noise:?} to be filtered"
+            );
+        }
 
         // Expanded multilingual SenseVoice "sky" outputs match cleanly without mid-word false triggers.
         for bare in ["스카이", "スカーイ。", "丝凯", "小sky", "死开。", "四开！", "s guy."] {
@@ -3748,6 +3780,112 @@ mod tests {
                 "expected {non_wake:?} NOT to wake"
             );
         }
+    }
+
+    #[test]
+    fn hands_free_vad_rejects_keyboard_typing_mouse_clicks_and_desk_taps_and_endpoints_fast() {
+        use crate::dsp::{compute_crest_factor_i16, compute_pitch_periodicity_16k};
+
+        // Helper generating a realistic sharp impulsive keystroke / mouse click / desk tap:
+        // rapid attack + exponential decay (~25ms) filled with broadband aperiodic click energy.
+        let make_keystroke_burst = |seed: u32, peak_amp: f32, total_len: usize| -> Vec<i16> {
+            let raw_noise = pseudo_noise_i16(seed, 1.0, total_len);
+            let mut out = vec![0i16; total_len];
+            for (i, &n) in raw_noise.iter().enumerate() {
+                // Sharp 1ms strike + fast exponential decay (~7ms tau) -> high crest factor & aperiodic.
+                let env = if i < 16 {
+                    i as f32 / 16.0
+                } else {
+                    (-((i - 16) as f32) / 110.0).exp()
+                };
+                let v = (n as f32 / 32768.0) * peak_amp * env;
+                out[i] = (v.clamp(-0.98, 0.98) * 32767.0).round() as i16;
+            }
+            out
+        };
+
+        // Verify acoustic discriminators cleanly separate impulsive keystrokes from human vowels.
+        let single_key = make_keystroke_burst(0xABCD_0001, 0.35, FRAME_SAMPLES_16K_20MS);
+        let key_crest = compute_crest_factor_i16(&single_key);
+        let key_periodicity = compute_pitch_periodicity_16k(&single_key);
+        assert!(
+            key_crest > 4.5 || key_periodicity < 0.38,
+            "keystroke must look impulsive or aperiodic: crest={key_crest:.2}, periodicity={key_periodicity:.2}"
+        );
+
+        let vowel_frame = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 210.0, 0.03, FRAME_SAMPLES_16K_20MS);
+        let vowel_crest = compute_crest_factor_i16(&vowel_frame);
+        let vowel_periodicity = compute_pitch_periodicity_16k(&vowel_frame);
+        assert!(
+            vowel_crest < 2.0 && vowel_periodicity > 0.90,
+            "human vowel must have low crest & high periodicity: crest={vowel_crest:.2}, periodicity={vowel_periodicity:.2}"
+        );
+
+        let engine = VoiceEngine::new(VoiceConfig {
+            disable_hardware_audio: true,
+            trigger_mode: VoiceTriggerMode::HandsFreeVad,
+            ..Default::default()
+        });
+        let mut rx = engine.subscribe();
+
+        // 1) Simulate rapid keyboard typing (10 keys over 1.2s, some loud!) WITHOUT hardware hook:
+        //    Pure acoustic anti-impulse + periodicity + 4-frame onset MUST produce ZERO triggers!
+        let silence_gap = vec![0i16; FRAME_SAMPLES_16K_20MS * 4]; // 80ms between keys
+        engine.feed_pcm_16k(&vec![0i16; FRAME_SAMPLES_16K_20MS * 10]);
+        for k in 0..10u32 {
+            let burst = make_keystroke_burst(0x1000 + k, 0.28 + (k % 3) as f32 * 0.12, FRAME_SAMPLES_16K_20MS * 2);
+            engine.feed_pcm_16k(&burst);
+            engine.feed_pcm_16k(&silence_gap);
+        }
+        // 2) Simulate louder typing WITH hardware physical input activity timestamp active!
+        for k in 0..6u32 {
+            engine.notify_physical_input_activity_ms(skydive_protocol::now_ms());
+            let burst = make_keystroke_burst(0x2000 + k, 0.55, FRAME_SAMPLES_16K_20MS * 2);
+            engine.feed_pcm_16k(&burst);
+            engine.feed_pcm_16k(&vec![0i16; FRAME_SAMPLES_16K_20MS * 2]);
+        }
+        // 3) Simulate sustained broadband rustle / fan hiss (0.04 RMS white noise for 400ms):
+        let rustle = pseudo_noise_i16(0x9999_1111, 0.04, FRAME_SAMPLES_16K_20MS * 20);
+        engine.feed_pcm_16k(&rustle);
+        engine.feed_pcm_16k(&vec![0i16; FRAME_SAMPLES_16K_20MS * 25]);
+
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, VoiceEvent::SpeechStarted | VoiceEvent::UtteranceWav(_)),
+                "keyboard typing, clicks, and broadband rustle MUST NOT trigger HandsFreeVad: {ev:?}"
+            );
+        }
+
+        // 4) Clear hardware guard and test snappy adaptive short-utterance endpointing:
+        //    A crisp 320ms voice command MUST finish in <= 15 silence frames (300ms), NOT 440ms!
+        let mut vad = AdaptiveVad::new(VadConfig::default());
+        let quiet = EchoContext::default();
+        let speech_frame = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 260.0, 0.04, FRAME_SAMPLES_16K_20MS);
+        let zero_frame = vec![0i16; FRAME_SAMPLES_16K_20MS];
+
+        let mut started = false;
+        for _ in 0..16 {
+            if matches!(
+                vad.process_frame(&speech_frame, quiet),
+                VadDecision::SpeechStarted { .. }
+            ) {
+                started = true;
+            }
+        }
+        assert!(started, "short 320ms command must trigger SpeechStarted");
+
+        let mut ended_at_frame = None;
+        for i in 1..=20 {
+            if vad.process_frame(&zero_frame, quiet) == VadDecision::SpeechEnded {
+                ended_at_frame = Some(i);
+                break;
+            }
+        }
+        assert_eq!(
+            ended_at_frame,
+            Some(15),
+            "short utterance should endpoint in exactly 15 silence frames (300ms) for snappy latency"
+        );
     }
 
     #[cfg(windows)]

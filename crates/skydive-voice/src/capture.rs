@@ -60,6 +60,10 @@ const CLICK_VOICE_BAND_MIN_RATIO: f32 = 0.28;
 /// Maximum silence/callback stall duration before `cpal` capture triggers a self-healing reconnect.
 const CPAL_STREAM_STALL_TIMEOUT_MS: u64 = 4_000;
 
+/// Duration (ms) after a physical keystroke or mouse click during which Hands-Free VAD arms
+/// stricter anti-keystroke acoustic verification.
+const PHYSICAL_INPUT_GUARD_WINDOW_MS: u64 = 180;
+
 /// Configuration knobs for the capture & framing pipeline.
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -92,8 +96,8 @@ impl Default for CaptureConfig {
             max_ptt_utterance_ms: 30_000,
             ptt_pre_roll_ms: DEFAULT_PTT_PRE_ROLL_MS,
             ptt_click_silence_stop_ms: DEFAULT_PTT_CLICK_SILENCE_STOP_MS,
-            trim_threshold_rms: 0.0035,
-            trim_pad_ms: 220,
+            trim_threshold_rms: 0.0038,
+            trim_pad_ms: 100,
             preferred_input_device: None,
         }
     }
@@ -133,6 +137,8 @@ pub(crate) struct CaptureProcessor {
     telemetry: Arc<PlaybackTelemetry>,
     extensions: Arc<Mutex<SpeechExtensionHooks>>,
     ducker: Arc<SystemAudioDucker>,
+    input_activity_probe: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    synthetic_input_activity_ms: Arc<AtomicU64>,
     on_barge_in: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -185,8 +191,33 @@ impl CaptureProcessor {
             telemetry,
             extensions,
             ducker,
+            input_activity_probe: None,
+            synthetic_input_activity_ms: Arc::new(AtomicU64::new(0)),
             on_barge_in,
         }
+    }
+
+    pub fn set_input_activity_probe(&mut self, probe: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.input_activity_probe = Some(probe);
+    }
+
+    pub fn notify_physical_input_activity_ms(&self, ts_ms: u64) {
+        self.synthetic_input_activity_ms
+            .store(ts_ms, Ordering::Relaxed);
+    }
+
+    fn is_recent_physical_input(&self) -> bool {
+        let probe_ts = self
+            .input_activity_probe
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or(0);
+        let synth_ts = self.synthetic_input_activity_ms.load(Ordering::Relaxed);
+        let latest = probe_ts.max(synth_ts);
+        if latest == 0 {
+            return false;
+        }
+        now_ms().saturating_sub(latest) <= PHYSICAL_INPUT_GUARD_WINDOW_MS
     }
 
     pub fn reset_aec(&mut self) {
@@ -655,6 +686,7 @@ impl CaptureProcessor {
     }
 
     fn evaluate_vad_frame(&mut self, frame: &[i16], echo: EchoContext) -> VadDecision {
+        let recent_input = self.is_recent_physical_input();
         // If an optional offline neural VAD hook (e.g. sherpa-onnx Silero) is mounted,
         // consult it while still respecting our hardware speaker-echo energy gate.
         let ext_vad = self.extensions.lock().ok().and_then(|g| g.vad.clone());
@@ -668,10 +700,13 @@ impl CaptureProcessor {
             if prob < 0.5 || !echo_ok {
                 // Feed silent synthetic frame to let AdaptiveVad drive hang-over timer cleanly.
                 let silent = vec![0i16; frame.len()];
-                return self.vad.process_frame(&silent, echo);
+                return self
+                    .vad
+                    .process_frame_with_input_guard(&silent, echo, recent_input);
             }
         }
-        self.vad.process_frame(frame, echo)
+        self.vad
+            .process_frame_with_input_guard(frame, echo, recent_input)
     }
 
     fn finish_ptt_utterance(&mut self) {
@@ -728,7 +763,8 @@ impl CaptureProcessor {
 
         let raw = std::mem::take(&mut self.utterance_buf);
         let min_vad_samples = (TARGET_CAPTURE_SAMPLE_RATE as usize * 120) / 1000;
-        if raw.len() < min_vad_samples {
+        let min_voiced_frames = self.cfg.vad.speech_start_frames.max(2);
+        if raw.len() < min_vad_samples || self.vad.utterance_voiced_frames() < min_voiced_frames {
             return;
         }
         let noise_floor = self.vad.noise_floor_rms();

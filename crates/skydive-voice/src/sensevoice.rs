@@ -245,12 +245,17 @@ pub fn postprocess_sensevoice_output(text: &str, event: &str, audio_rms: f32) ->
 
     if meaningful_chars.len() == 1 {
         let only = meaningful_chars[0];
-        // SenseVoice empirically produces single Hangul syllables like `"그."` on quiet white noise.
-        if is_hangul(only) && audio_rms < 0.08 {
+        // SenseVoice empirically produces single Hangul syllables like `"그."` or single-char
+        // Chinese/English noise glitches (`嗯`, `啊`, `哒`, `咔`, `一`, `a`) on desk/keyboard taps.
+        if is_hangul(only) && audio_rms < 0.18 {
             return None;
         }
-        // Reject any single-character noise hallucination when audio energy is low.
-        if audio_rms < 0.018 {
+        const SINGLE_CHAR_NOISE_HALLUCINATIONS: &[char] = &[
+            '嗯', '啊', '呃', '哦', '噢', '唉', '哎', '的', '了', '一', '哒', '嗒', '咯', '咔',
+            '咚', '砰', '啪', '呵', '哈', '嘿', '唔', '喂', 'a', 'A', 'e', 'E', 'i', 'I', 'o',
+            'O', 'u', 'U',
+        ];
+        if SINGLE_CHAR_NOISE_HALLUCINATIONS.contains(&only) || audio_rms < 0.018 {
             return None;
         }
     }
@@ -1024,10 +1029,10 @@ fn sensevoice_worker_loop(
                     continue;
                 };
 
-                // Always wrap utterances with 160ms leading & 160ms trailing silence (2560 samples each)
-                // so SenseVoice's LFR (m=7, n=6) frame-stacking boundaries NEVER clip opening sibilants
-                // (like "s" in "sky") or final consonants (<5ms extra decode time).
-                const PAD_SAMPLES: usize = 2_560; // 160ms @ 16kHz
+                // Wrap utterances with 100ms leading & 100ms trailing silence (1600 samples each);
+                // combined with capture.rs's 100ms trim pad this gives 200ms margin on both ends
+                // so opening sibilants ("s" in "sky") are never clipped while keeping decode fast.
+                const PAD_SAMPLES: usize = 1_600; // 100ms @ 16kHz
                 let mut samples_f32 = Vec::with_capacity(PAD_SAMPLES + pcm_16k.len() + PAD_SAMPLES);
                 samples_f32.resize(PAD_SAMPLES, 0.0);
                 samples_f32.extend(pcm_16k.iter().map(|&s| s as f32 / 32768.0));
