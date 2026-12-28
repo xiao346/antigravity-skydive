@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "antigravity-skydive": {
+      "command": "${PLUGIN_ROOT}/bin/skydive-mcp.exe",
+      "args": [],
+      "env": {
+        "SKYDIVE_APP_EXE": "${PLUGIN_ROOT}/bin/antigravity-skydive-app.exe"
+      }
+    }
+  }
+}

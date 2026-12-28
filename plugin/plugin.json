@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-skydive",
+  "displayName": "Antigravity Skydive",
+  "version": "0.1.0",
+  "description": "Real-time desktop assistant bridge for Antigravity on Windows 11: inspect live UI trees and SoM screenshots, draw capture-protected 144Hz visual guides, and safely automate desktop apps with 1ms physical emergency stop.",
+  "author": {
+    "name": "Antigravity Skydive"
+  },
+  "suggestedPrompts": [
+    "看看我桌面上现在开着什么软件，用透明高亮框标出重点位置",
+    "教我怎么在这个软件里完成当前设置，用一步步画圈引导我",
+    "帮我把刚才整理好的内容无损输入到当前打开的桌面窗口里"
+  ]
+}

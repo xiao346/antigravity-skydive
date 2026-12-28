@@ -1,0 +1,1139 @@
+:root {
+  --glass-bg: linear-gradient(
+    145deg,
+    rgba(22, 26, 42, 0.62) 0%,
+    rgba(11, 14, 24, 0.74) 54%,
+    rgba(20, 22, 38, 0.66) 100%
+  );
+  --glass-sheen: linear-gradient(
+    122deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(120, 210, 255, 0.09) 24%,
+    rgba(255, 255, 255, 0.0) 52%,
+    rgba(244, 114, 182, 0.10) 82%,
+    rgba(139, 92, 246, 0.14) 100%
+  );
+  --glass-rim-top: rgba(255, 255, 255, 0.64);
+  --glass-rim: rgba(210, 226, 255, 0.24);
+  --glass-rim-bottom: rgba(224, 165, 255, 0.30);
+  --glass-outer-stroke: rgba(8, 10, 22, 0.30);
+  --glass-shadow:
+    0 18px 44px rgba(10, 12, 30, 0.30),
+    0 6px 18px rgba(56, 130, 246, 0.12),
+    0 0 0 0.75px var(--glass-outer-stroke);
+  --text-bright: rgba(250, 252, 255, 0.98);
+  --text-soft: rgba(224, 232, 248, 0.82);
+  --text-dim: rgba(190, 204, 228, 0.62);
+  --danger: #fb7185;
+  --danger-solid: #e11d48;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  color: var(--text-bright);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* 144Hz Fullscreen Click-Through Overlay */
+.overlay-root,
+.overlay-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  background: transparent;
+}
+
+/* Top-Center Anchored Floating Stage: Orb ALWAYS stays anchored cleanly at top-center */
+.skydive-stage {
+  width: 100%;
+  height: 100%;
+  padding: 8px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+/* --- 1. Optical Crystal Glass Orb (Top-Center Gravity Anchor, 74px) --- */
+.orb-anchor-wrap {
+  position: relative;
+  width: 74px;
+  height: 74px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  isolation: isolate;
+}
+
+.glass-orb-trigger {
+  position: relative;
+  width: 74px;
+  height: 74px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: grab;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  will-change: transform;
+  transition: transform 220ms var(--ease);
+}
+
+.glass-orb-trigger:hover {
+  transform: scale(1.045);
+}
+
+.glass-orb-trigger:active {
+  cursor: grabbing;
+  transform: scale(0.955);
+}
+
+.glass-orb-trigger > canvas {
+  image-rendering: auto;
+}
+
+/* Hands-Free One-Click Temporary Mute Satellite (tucked cleanly at lower-right shoulder of orb) */
+.orb-mute-btn {
+  position: absolute;
+  right: -13px;
+  bottom: 1px;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  color: rgba(236, 242, 255, 0.88);
+  opacity: 0.62;
+  cursor: pointer;
+  z-index: 3;
+  transition:
+    opacity 170ms var(--ease),
+    transform 160ms var(--ease),
+    background-color 180ms var(--ease),
+    border-color 180ms var(--ease),
+    color 180ms var(--ease);
+}
+
+.orb-mute-btn > svg {
+  position: relative;
+  z-index: 1;
+}
+
+.orb-mute-btn:hover,
+.orb-mute-btn:focus-visible {
+  opacity: 1;
+  transform: scale(1.07);
+  color: #ffffff;
+}
+
+.orb-mute-btn:active {
+  transform: scale(0.93);
+}
+
+.orb-mute-btn[data-muted='true'] {
+  opacity: 0.96;
+  background: linear-gradient(
+    145deg,
+    rgba(120, 44, 34, 0.72) 0%,
+    rgba(68, 24, 30, 0.84) 100%
+  );
+  border-color: rgba(251, 146, 60, 0.54);
+  color: #fed7aa;
+  box-shadow:
+    0 6px 16px rgba(120, 35, 20, 0.34),
+    inset 0 1px 0 rgba(254, 215, 170, 0.45);
+}
+
+.orb-mute-btn[data-muted='true']:hover {
+  border-color: rgba(253, 186, 116, 0.82);
+  color: #ffffff;
+}
+
+/* Contextual Micro-Pill beneath the orb (Muted badge / Continuous Follow-Up indicator) */
+.orb-status-pill {
+  height: 21px;
+  padding: 0 9px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 180ms var(--ease), transform 200ms var(--ease);
+}
+
+@starting-style {
+  .orb-status-pill {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.95);
+  }
+}
+
+.orb-status-pill > span {
+  position: relative;
+  z-index: 1;
+}
+
+.orb-status-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.orb-status-muted {
+  border-color: rgba(251, 146, 60, 0.42);
+  color: #fed7aa;
+}
+
+.orb-status-muted .orb-status-dot {
+  background: #fb923c;
+  box-shadow: 0 0 6px rgba(251, 146, 60, 0.7);
+}
+
+.orb-status-wake {
+  border-color: rgba(56, 189, 248, 0.46);
+  color: #e0f2fe;
+}
+
+.orb-status-wake .orb-status-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+  animation: wake-dot-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes wake-dot-pulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+/* --- 2. Liquid Glass Surface Primitive (Light + Shadow + Specular Rim) --- */
+.liquid-glass {
+  position: relative;
+  background: var(--glass-bg);
+  backdrop-filter: blur(28px) saturate(165%);
+  border: 1px solid var(--glass-rim);
+  box-shadow:
+    var(--glass-shadow),
+    inset 0 1px 0 var(--glass-rim-top),
+    inset 0 -1px 0 var(--glass-rim-bottom);
+  overflow: hidden;
+}
+
+.liquid-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--glass-sheen);
+  pointer-events: none;
+  border-radius: inherit;
+}
+
+/* --- 3. Skydive Live Reply Caption Bar Underneath the Orb (Resizable & 5s Auto-Hide!) --- */
+.caption-glass {
+  position: relative;
+  max-width: 100%;
+  border-radius: 22px;
+  padding: 10px 18px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  transform-origin: top center;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 180ms var(--ease),
+    transform 230ms linear(0, 0.56 24%, 1.02 60%, 1),
+    padding 180ms var(--ease),
+    border-radius 180ms var(--ease);
+}
+
+@starting-style {
+  .caption-glass {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+}
+
+.caption-glass[data-closing='true'] {
+  opacity: 0;
+  transform: translateY(-5px) scale(0.96);
+  transition:
+    opacity 180ms var(--ease),
+    transform 180ms var(--ease);
+}
+
+.caption-text {
+  position: relative;
+  z-index: 1;
+  color: var(--text-bright);
+  font-weight: 450;
+  line-height: 1.42;
+  letter-spacing: -0.01em;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.36);
+  transition: font-size 180ms var(--ease);
+  max-width: 680px;
+  word-break: break-word;
+}
+
+.caption-text[data-warn='true'] {
+  color: #fde68a;
+}
+
+.caption-caret {
+  display: inline-block;
+  width: 2px;
+  height: 0.95em;
+  margin-left: 3px;
+  vertical-align: -0.12em;
+  border-radius: 999px;
+  background: rgba(165, 243, 252, 0.92);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
+  animation: caret-pulse 880ms ease-in-out infinite;
+}
+
+@keyframes caret-pulse {
+  0%, 100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.elevate-btn {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(253, 230, 138, 0.48);
+  background: rgba(245, 158, 11, 0.22);
+  color: #fef3c7;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease);
+}
+
+.elevate-btn:hover {
+  background: rgba(245, 158, 11, 0.38);
+  border-color: rgba(253, 230, 138, 0.8);
+  color: #ffffff;
+}
+
+.elevate-btn:active {
+  transform: scale(0.95);
+}
+
+/* Quiet hover-revealed naked hairline size controls — collapses to 0 width at rest so text stays dead-center! */
+.caption-controls {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 0;
+  padding-left: 0;
+  margin-left: 0;
+  border-left: 0 solid rgba(255, 255, 255, 0.16);
+  opacity: 0;
+  overflow: hidden;
+  flex-shrink: 0;
+  transition:
+    max-width 200ms var(--ease),
+    opacity 180ms var(--ease),
+    padding-left 200ms var(--ease),
+    margin-left 200ms var(--ease);
+}
+
+.caption-glass:hover .caption-controls,
+.caption-glass:focus-within .caption-controls {
+  max-width: 120px;
+  padding-left: 8px;
+  margin-left: 4px;
+  border-left-width: 1px;
+  opacity: 1;
+}
+
+.cap-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 120ms var(--ease);
+}
+
+.cap-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.cap-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.cap-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.cap-btn-mic-live {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.34), rgba(244, 114, 182, 0.38));
+  color: #ffffff;
+  padding: 0 8px;
+}
+
+.cap-btn-mic-live:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.52), rgba(244, 114, 182, 0.56));
+  color: #ffffff;
+}
+
+/* Subtle bottom-right resize corner handle on the live caption */
+.caption-resize-grip {
+  position: absolute;
+  right: 5px;
+  bottom: 4px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  z-index: 2;
+  opacity: 0;
+  display: grid;
+  place-items: center;
+  color: rgba(255, 255, 255, 0.48);
+  transition: opacity 150ms var(--ease);
+}
+
+.caption-glass:hover .caption-resize-grip {
+  opacity: 1;
+}
+
+/* --- 3b. Calm Foreground Protection Notice Card (Fullscreen Game / Bank Security / Elevated) --- */
+.protection-glass {
+  width: 392px;
+  max-width: 100%;
+  border-radius: 16px;
+  padding: 9px 10px 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border-color: rgba(251, 191, 36, 0.34);
+  transform-origin: top center;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 180ms var(--ease), transform 220ms var(--ease);
+}
+
+@starting-style {
+  .protection-glass {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.97);
+  }
+}
+
+.protection-glass[data-kind='fullscreen_exclusive_game'] {
+  border-color: rgba(148, 163, 184, 0.36);
+}
+
+.protection-icon {
+  position: relative;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+}
+
+.protection-glass[data-kind='fullscreen_exclusive_game'] .protection-icon {
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+.protection-msg {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: rgba(244, 247, 255, 0.94);
+  word-break: break-word;
+}
+
+.protection-elevate-btn {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(253, 230, 138, 0.44);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fef3c7;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 120ms var(--ease);
+}
+
+.protection-elevate-btn:hover {
+  background: rgba(245, 158, 11, 0.32);
+  border-color: rgba(253, 230, 138, 0.78);
+  color: #ffffff;
+}
+
+.protection-elevate-btn:active {
+  transform: scale(0.95);
+}
+
+.protection-close-btn {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 120ms var(--ease);
+}
+
+.protection-close-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.protection-close-btn:active {
+  transform: scale(0.92);
+}
+
+/* --- 4. Minimalist Liquid-Glass Prompt Input Pill (Below Orb) --- */
+.prompt-glass {
+  width: 396px;
+  max-width: 100%;
+  height: 48px;
+  padding: 0 7px 0 16px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transform-origin: top center;
+  animation: glass-bloom 210ms linear(0, 0.54 22%, 1.02 60%, 1) both;
+}
+
+.prompt-form {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.prompt-input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-bright);
+  font-size: 13.5px;
+  font-family: inherit;
+  outline: none;
+  caret-color: #ffffff;
+}
+
+.prompt-input::placeholder {
+  color: var(--text-dim);
+}
+
+.pill-icons {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.glass-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease), transform 130ms var(--ease);
+}
+
+.glass-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.glass-icon-btn:active {
+  transform: scale(0.92);
+}
+
+.glass-icon-btn[data-active='true'] {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.glass-icon-send {
+  background: rgba(255, 255, 255, 0.92);
+  color: #0e131d;
+}
+
+.glass-icon-send:hover {
+  background: #ffffff;
+  color: #0e131d;
+}
+
+.glass-icon-stop {
+  background: rgba(225, 29, 72, 0.24);
+  color: #fda4af;
+}
+
+.glass-icon-stop:hover {
+  background: rgba(225, 29, 72, 0.42);
+  color: #ffffff;
+}
+
+.glass-icon-mic-live {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.36), rgba(244, 114, 182, 0.42));
+  color: #ffffff;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.28), 0 0 16px rgba(244, 114, 182, 0.38);
+  animation: mic-pulse 1.5s ease-in-out infinite;
+}
+
+.glass-icon-mic-live:hover {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.54), rgba(244, 114, 182, 0.58));
+  color: #ffffff;
+}
+
+@keyframes mic-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.26), 0 0 12px rgba(56, 189, 248, 0.32);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.44), 0 0 20px rgba(244, 114, 182, 0.52);
+  }
+}
+
+/* --- 5. Liquid-Glass Settings & Danger Confirmation Cards --- */
+.panel-glass {
+  width: 376px;
+  max-width: 100%;
+  border-radius: 20px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transform-origin: top center;
+  animation: glass-bloom 220ms linear(0, 0.56 24%, 1.02 62%, 1) both;
+}
+
+.panel-glass[data-danger='true'] {
+  border-color: rgba(251, 113, 133, 0.48);
+}
+
+.panel-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.seg-track {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 3px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.seg-item {
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 4px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 150ms var(--ease), background-color 150ms var(--ease);
+}
+
+.seg-item:hover {
+  color: #ffffff;
+}
+
+.seg-item[aria-checked='true'] {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.row-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.setting-row {
+  min-height: 38px;
+  padding: 5px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.setting-row:last-child {
+  border-bottom: none;
+}
+
+.setting-subblock {
+  padding: 7px 10px 9px;
+  margin: 2px 0 6px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.setting-subrow {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.setting-subrow-compact {
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.row-sublabel {
+  font-size: 12px;
+  color: var(--text-soft);
+  flex-shrink: 0;
+}
+
+.setting-helper {
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-dim);
+  user-select: text;
+}
+
+.duration-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.duration-pill {
+  min-height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.duration-pill:hover {
+  color: #ffffff;
+}
+
+.duration-pill[aria-checked='true'] {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.hotkey-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.hotkey-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-bright);
+  font-size: 12px;
+  font-weight: 550;
+  font-family: inherit;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.hotkey-badge[data-recording='true'] {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(14, 165, 233, 0.22);
+  color: #e0f2fe;
+}
+
+.hotkey-action-btn {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-bright);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 120ms var(--ease);
+}
+
+.hotkey-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.hotkey-action-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.hotkey-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hotkey-reset-link {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.hotkey-recording-banner {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(14, 165, 233, 0.15);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #e0f2fe;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.hotkey-error {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #fda4af;
+}
+
+.engine-status-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 0;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.engine-status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(74, 222, 128, 0.85);
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.55);
+  flex-shrink: 0;
+}
+
+.row-label {
+  font-size: 13px;
+  color: var(--text-bright);
+  flex-shrink: 0;
+}
+
+.row-cycle-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 4px 8px;
+  margin-right: -8px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.row-cycle-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.row-input {
+  flex: 1;
+  min-width: 0;
+  max-width: 210px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(8, 12, 20, 0.45);
+  color: var(--text-bright);
+  font-size: 12.5px;
+  font-family: inherit;
+  text-align: right;
+  outline: none;
+  transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+}
+
+.row-input:focus {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(8, 12, 20, 0.68);
+}
+
+.row-input::placeholder {
+  color: var(--text-dim);
+}
+
+.switch-btn {
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.12);
+  padding: 2px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 170ms var(--ease), border-color 170ms var(--ease);
+}
+
+.switch-btn[aria-checked='true'] {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(255, 255, 255, 0.95);
+}
+
+.switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  transition: transform 170ms var(--ease), background-color 170ms var(--ease);
+}
+
+.switch-btn[aria-checked='true'] .switch-thumb {
+  transform: translateX(16px);
+  background: #101520;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.panel-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.panel-desc {
+  font-size: 13px;
+  color: var(--text-soft);
+  line-height: 1.45;
+}
+
+.panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.glass-btn {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-bright);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), transform 120ms var(--ease);
+}
+
+.glass-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.glass-btn:active {
+  transform: scale(0.96);
+}
+
+.glass-btn-danger {
+  background: var(--danger-solid);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.glass-btn-danger:hover {
+  background: #be123c;
+}
+
+.quiet-link {
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  transition: color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.quiet-link:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+:where(button, input):focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+}
+
+@keyframes glass-bloom {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prompt-glass,
+  .panel-glass,
+  .glass-icon-mic-live,
+  .orb-status-wake .orb-status-dot {
+    animation: none !important;
+  }
+
+  .caption-glass,
+  .orb-status-pill,
+  .protection-glass {
+    transform: none;
+    transition: opacity 100ms ease-out;
+  }
+
+  @starting-style {
+    .caption-glass,
+    .orb-status-pill,
+    .protection-glass {
+      transform: none;
+    }
+  }
+
+  .caption-glass[data-closing='true'] {
+    transform: none;
+    transition: opacity 100ms ease-out;
+  }
+
+  .glass-orb-trigger,
+  .orb-mute-btn,
+  .caption-controls,
+  .switch-thumb {
+    transition-duration: 0.01ms !important;
+  }
+}

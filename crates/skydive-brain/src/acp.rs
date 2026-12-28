@@ -1,0 +1,1203 @@
+//! Zero-key local `agy acp` brain backend (`AntigravityAcpBrain`).
+//!
+//! Speaks JSON-RPC 2.0 over stdio to a persistent hidden `agy acp` child process:
+//! - Auto-discovers `agy.exe` (`SKYDIVE_AGY_PATH` -> `PATH` -> `D:\AntigravityCLI\agy.exe` -> standard dirs)
+//! - Spawns with `CREATE_NO_WINDOW` on Windows (never flashes a black terminal)
+//! - Keeps session warm across turns with 3ms `session/set_model` hot-switching
+//! - Streams `session/update` (`agent_message_chunk`) notifications into live `TextDelta` captions
+//! - Supports native inline `image/jpeg` (SoM) and `audio/wav` prompt blocks
+//! - Supports lock-free instant `session/cancel` for 1ms emergency stop / barge-in
+
+use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput};
+use crate::memory::MemoryStore;
+use crate::parser::{
+    build_acp_turn_text, parse_structured_response, ParsedBrainResponse, StreamingReplyFilter,
+};
+use crate::router::{route_turn, IntentRoute};
+use crate::util::bytes_to_base64;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use skydive_protocol::{AgentState, BrainProvider, ScreenFrameSummary, SkydiveConfig};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tracing::{debug, info, warn};
+
+/// Default verified installation path for `agy.exe` on Windows.
+pub const DEFAULT_AGY_FALLBACK_PATH: &str = r"D:\AntigravityCLI\agy.exe";
+
+/// Bounded post-cancel grace window before dropping/recycling a stale `agy acp` connection
+/// so a slow-unwinding cancelled `session/prompt` never blocks the user's next turn.
+pub(crate) const POST_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Discovers the local `agy` executable path.
+pub fn discover_agy_binary() -> Option<PathBuf> {
+    // 1. Explicit environment override
+    if let Ok(custom) = std::env::var("SKYDIVE_AGY_PATH") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // 2. Search system PATH
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["agy.exe", "agy.cmd", "agy"]
+        } else {
+            &["agy"]
+        };
+        for dir in std::env::split_paths(&path_var) {
+            for bin in candidates {
+                let candidate = dir.join(bin);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 3. Verified Windows fallback & common user install locations
+    let mut fallbacks = vec![PathBuf::from(DEFAULT_AGY_FALLBACK_PATH)];
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        fallbacks.push(Path::new(&local_app_data).join("Programs").join("Antigravity").join("agy.exe"));
+        fallbacks.push(Path::new(&local_app_data).join("AntigravityCLI").join("agy.exe"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        fallbacks.push(Path::new(&profile).join(".antigravity").join("bin").join("agy.exe"));
+    }
+
+    fallbacks.into_iter().find(|p| p.is_file())
+}
+
+/// Builds JSON-RPC 2.0 `initialize` request for `agy acp`.
+pub fn build_initialize_request(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {}
+        }
+    })
+}
+
+/// Builds JSON-RPC 2.0 `session/new` request for `agy acp`.
+pub fn build_session_new_request(id: u64, cwd: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/new",
+        "params": {
+            "cwd": cwd,
+            "mcpServers": []
+        }
+    })
+}
+
+/// Builds JSON-RPC 2.0 `session/set_model` request (3ms hot model switch!).
+pub fn build_set_model_request(id: u64, session_id: &str, model_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_model",
+        "params": {
+            "sessionId": session_id,
+            "modelId": model_id
+        }
+    })
+}
+
+/// Builds the multimodal `prompt` content array for `session/prompt`
+/// (text block + optional inline SoM JPEG + optional inline 16kHz WAV audio).
+pub fn build_acp_prompt_blocks(
+    prompt_text: &str,
+    screen: Option<&ScreenFrameSummary>,
+    attach_image: bool,
+    audio_wav: Option<&[u8]>,
+) -> Vec<Value> {
+    let mut blocks = vec![json!({
+        "type": "text",
+        "text": prompt_text
+    })];
+
+    if attach_image {
+        if let Some(frame) = screen {
+            if let Some(b64) = frame.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let mime = frame
+                    .image_mime
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("image/jpeg");
+                blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime,
+                    "data": b64
+                }));
+            }
+        }
+    }
+
+    if let Some(wav) = audio_wav.filter(|b| !b.is_empty()) {
+        blocks.push(json!({
+            "type": "audio",
+            "mimeType": "audio/wav",
+            "data": bytes_to_base64(wav)
+        }));
+    }
+
+    blocks
+}
+
+/// Builds JSON-RPC 2.0 `session/prompt` request for `agy acp`.
+pub fn build_prompt_request(
+    id: u64,
+    session_id: &str,
+    prompt_text: &str,
+    screen: Option<&ScreenFrameSummary>,
+    attach_image: bool,
+    audio_wav: Option<&[u8]>,
+) -> Value {
+    let blocks = build_acp_prompt_blocks(prompt_text, screen, attach_image, audio_wav);
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": blocks
+        }
+    })
+}
+
+/// Builds JSON-RPC 2.0 `session/cancel` notification for instant 1ms emergency stop.
+pub fn build_cancel_notification(session_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+            "sessionId": session_id
+        }
+    })
+}
+
+/// Extracts streaming text delta from an `agy acp` `session/update` JSON-RPC message.
+pub fn extract_acp_message_chunk(msg: &Value) -> Option<&str> {
+    if msg.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let update = msg.get("params")?.get("update")?;
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    let content = update.get("content")?;
+    if content.get("type").and_then(Value::as_str) == Some("text") {
+        content.get("text").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// Incremental sentence/clause splitter for streaming clause-by-clause TTS.
+///
+/// Emits complete natural clauses as soon as a sentence boundary (`。`, `！`, `？`, `\n`, `!`, `?`,
+/// `；`, `;`) arrives, or a comma (`，`, `,`) arrives after at least 12 characters, so voice output
+/// begins speaking sentence 1 while the rest of the reply and `<skydive_plan>` are still streaming.
+#[derive(Debug, Default)]
+pub struct ClauseSplitter {
+    buf: String,
+}
+
+impl ClauseSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn has_speakable_content(s: &str) -> bool {
+        s.chars()
+            .any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    /// Pushes a clean streaming text delta and returns zero or more newly completed clauses.
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for ch in delta.chars() {
+            self.buf.push(ch);
+            let is_hard_boundary = matches!(ch, '。' | '！' | '？' | '\n' | '!' | '?' | '；' | ';');
+            let is_comma_boundary =
+                matches!(ch, '，' | ',') && self.buf.trim().chars().count() >= 12;
+
+            if is_hard_boundary || is_comma_boundary {
+                let candidate = self.buf.trim();
+                if Self::has_speakable_content(candidate) {
+                    out.push(candidate.to_string());
+                }
+                self.buf.clear();
+            }
+        }
+        out
+    }
+
+    /// Flushes any remaining trailing text at the end of a stream.
+    pub fn finish(&mut self) -> Option<String> {
+        let candidate = self.buf.trim().to_string();
+        self.buf.clear();
+        if Self::has_speakable_content(&candidate) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+}
+
+struct ActiveTurnState {
+    filter: StreamingReplyFilter,
+    clause_splitter: ClauseSplitter,
+    accumulated: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct CancelHandle {
+    stdin_tx: mpsc::UnboundedSender<String>,
+    session_id: String,
+    active_cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+pub(crate) type PendingRpcMap =
+    Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, BrainError>>>>>;
+
+struct AcpConnection {
+    stdin_tx: mpsc::UnboundedSender<String>,
+    pending: PendingRpcMap,
+    active_turn: Arc<StdMutex<Option<ActiveTurnState>>>,
+    session_id: String,
+    current_model: String,
+    system_header_sent: bool,
+    alive: Arc<AtomicBool>,
+    child: Child,
+}
+
+/// Persistent zero-key brain backed by local `agy acp`.
+pub struct AntigravityAcpBrain {
+    config: Arc<StdMutex<SkydiveConfig>>,
+    default_cwd: Arc<StdMutex<String>>,
+    agy_path_override: Option<PathBuf>,
+    events_tx: mpsc::UnboundedSender<BrainEvent>,
+    memory: MemoryStore,
+    next_id: AtomicU64,
+    turn_lock: Mutex<()>,
+    conn: Mutex<Option<AcpConnection>>,
+    /// Lock-free / non-async handle so 1ms emergency stop never waits for an in-flight turn.
+    cancel_handle: Arc<StdMutex<Option<CancelHandle>>>,
+    latest_screen: Arc<StdMutex<Option<ScreenFrameSummary>>>,
+}
+
+impl AntigravityAcpBrain {
+    pub fn new(
+        config: SkydiveConfig,
+        default_cwd: impl Into<String>,
+        events_tx: mpsc::UnboundedSender<BrainEvent>,
+    ) -> Self {
+        Self {
+            config: Arc::new(StdMutex::new(config)),
+            default_cwd: Arc::new(StdMutex::new(default_cwd.into())),
+            agy_path_override: None,
+            events_tx,
+            memory: MemoryStore::in_memory(),
+            next_id: AtomicU64::new(1),
+            turn_lock: Mutex::new(()),
+            conn: Mutex::new(None),
+            cancel_handle: Arc::new(StdMutex::new(None)),
+            latest_screen: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Attaches a shared persistent `MemoryStore` for multi-turn continuity & preference injection.
+    pub fn with_memory(mut self, memory: MemoryStore) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// Cleanly resets the active `agy acp` session so old conversation history is truly discarded.
+    pub async fn reset_session(&self) -> Result<(), BrainError> {
+        self.cancel_now();
+        let _turn_guard = self.turn_lock.lock().await;
+        self.shutdown().await
+    }
+
+    /// Optional custom binary path override (useful for testing or portable installs).
+    pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agy_path_override = Some(path.into());
+        self
+    }
+
+    fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn emit(&self, ev: BrainEvent) {
+        let _ = self.events_tx.send(ev);
+    }
+
+    fn resolve_binary(&self) -> Result<PathBuf, BrainError> {
+        if let Some(p) = &self.agy_path_override {
+            if p.is_file() {
+                return Ok(p.clone());
+            }
+        }
+        discover_agy_binary().ok_or(BrainError::AgyNotFound)
+    }
+
+    /// Ensures the persistent `agy acp` child process and session are alive and initialized.
+    pub async fn ensure_connected(&self, cwd_override: Option<&str>) -> Result<(), BrainError> {
+        let mut guard = self.conn.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.alive.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+
+        // Clean up any stale handle before respawning.
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill().await;
+        }
+        *self.cancel_handle.lock().unwrap() = None;
+
+        let bin = self.resolve_binary()?;
+        let cwd = cwd_override
+            .map(ToString::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.default_cwd.lock().unwrap().clone());
+
+        info!(path = %bin.display(), cwd = %cwd, "Spawning persistent `agy acp` process");
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("acp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW: never flash a console window on Windows 11.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| BrainError::ProcessIo(format!("failed to spawn agy acp: {e}")))?;
+
+        let mut child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| BrainError::ProcessIo("missing agy acp stdin pipe".into()))?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| BrainError::ProcessIo("missing agy acp stdout pipe".into()))?;
+        let child_stderr = child.stderr.take();
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let pending: PendingRpcMap = Arc::new(StdMutex::new(HashMap::new()));
+        let active_turn: Arc<StdMutex<Option<ActiveTurnState>>> = Arc::new(StdMutex::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        // Stdin writer task
+        let alive_w = Arc::clone(&alive);
+        tokio::spawn(async move {
+            while let Some(line) = stdin_rx.recv().await {
+                if let Err(e) = child_stdin.write_all(line.as_bytes()).await {
+                    warn!("agy acp stdin write failed: {e}");
+                    break;
+                }
+                if let Err(e) = child_stdin.write_all(b"\n").await {
+                    warn!("agy acp stdin newline write failed: {e}");
+                    break;
+                }
+                if let Err(e) = child_stdin.flush().await {
+                    warn!("agy acp stdin flush failed: {e}");
+                    break;
+                }
+            }
+            alive_w.store(false, Ordering::Relaxed);
+        });
+
+        // Stderr drain task (prevents OS pipe buffer from stalling child)
+        if let Some(stderr) = child_stderr {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    debug!(target: "agy_acp_stderr", "{}", line.trim_end());
+                    line.clear();
+                }
+            });
+        }
+
+        // Stdout JSON-RPC demultiplexer task
+        let pending_r = Arc::clone(&pending);
+        let active_r = Arc::clone(&active_turn);
+        let alive_r = Arc::clone(&alive);
+        let events_r = self.events_tx.clone();
+        let stdin_reply_tx = stdin_tx.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        debug!("agy acp stdout closed (EOF)");
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg: Value = match serde_json::from_str(trimmed) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                debug!("ignoring non-JSON line from agy acp: {e}");
+                                continue;
+                            }
+                        };
+
+                        let has_id = msg.get("id").and_then(Value::as_u64);
+                        let has_method = msg.get("method").and_then(Value::as_str);
+
+                        match (has_id, has_method) {
+                            // Server-initiated RPC request (e.g., permission prompt)
+                            (Some(req_id), Some(method)) => {
+                                debug!(id = req_id, method, "Handling server-initiated ACP request");
+                                let reply = build_server_request_reply(req_id, method, &msg);
+                                if let Ok(s) = serde_json::to_string(&reply) {
+                                    let _ = stdin_reply_tx.send(s);
+                                }
+                            }
+                            // JSON-RPC response to our request
+                            (Some(resp_id), None) => {
+                                let waiter = pending_r.lock().unwrap().remove(&resp_id);
+                                if let Some(tx) = waiter {
+                                    if let Some(err) = msg.get("error") {
+                                        let err_msg = err
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("unknown JSON-RPC error")
+                                            .to_string();
+                                        let _ = tx.send(Err(BrainError::Protocol(err_msg)));
+                                    } else {
+                                        let result =
+                                            msg.get("result").cloned().unwrap_or(Value::Null);
+                                        let _ = tx.send(Ok(result));
+                                    }
+                                }
+                            }
+                            // JSON-RPC notification (e.g., session/update streaming chunks)
+                            (None, Some(_)) => {
+                                if let Some(chunk) = extract_acp_message_chunk(&msg) {
+                                    let mut guard = active_r.lock().unwrap();
+                                    if let Some(turn) = guard.as_mut() {
+                                        if !turn.cancelled.load(Ordering::Relaxed) {
+                                            turn.accumulated.push_str(chunk);
+                                            if let Some(clean_delta) = turn.filter.push(chunk) {
+                                                let _ = events_r
+                                                    .send(BrainEvent::TextDelta(clean_delta.clone()));
+                                                for clause in turn.clause_splitter.push(&clean_delta) {
+                                                    let _ =
+                                                        events_r.send(BrainEvent::SpeakClause(clause));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    Err(e) => {
+                        warn!("agy acp stdout read error: {e}");
+                        break;
+                    }
+                }
+            }
+
+            alive_r.store(false, Ordering::Relaxed);
+            // Fail any in-flight waiters cleanly so callers never hang.
+            let drained: Vec<_> = pending_r.lock().unwrap().drain().collect();
+            for (_, tx) in drained {
+                let _ = tx.send(Err(BrainError::ProcessIo(
+                    "agy acp process terminated unexpectedly".into(),
+                )));
+            }
+        });
+
+        // 1. Handshake: initialize (typically ~0.13s)
+        let init_id = self.alloc_id();
+        let init_req = build_initialize_request(init_id);
+        send_rpc_raw(
+            &stdin_tx,
+            &pending,
+            init_id,
+            &init_req,
+            Duration::from_secs(15),
+        )
+        .await?;
+
+        // 2. Handshake: session/new
+        let new_id = self.alloc_id();
+        let new_req = build_session_new_request(new_id, &cwd);
+        let new_res = send_rpc_raw(
+            &stdin_tx,
+            &pending,
+            new_id,
+            &new_req,
+            Duration::from_secs(20),
+        )
+        .await?;
+
+        let session_id = new_res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrainError::Protocol("session/new missing sessionId".into()))?
+            .to_string();
+
+        let current_model = new_res
+            .get("models")
+            .and_then(|m| m.get("currentModelId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        info!(
+            session_id = %session_id,
+            model = %current_model,
+            "`agy acp` session ready"
+        );
+
+        *guard = Some(AcpConnection {
+            stdin_tx,
+            pending,
+            active_turn,
+            session_id,
+            current_model,
+            system_header_sent: false,
+            alive,
+            child,
+        });
+
+        Ok(())
+    }
+
+    /// Pre-warms `agy acp` in the background: spawns the hidden process, completes
+    /// `initialize` + `session/new`, and switches to `agy_fast_model` without emitting any UI events.
+    pub async fn prewarm(&self) -> Result<(), BrainError> {
+        let _turn_guard = self.turn_lock.lock().await;
+        self.ensure_connected(None).await?;
+
+        let target_fast_model = {
+            let cfg = self.config.lock().unwrap();
+            if cfg.agy_fast_model.trim().is_empty() {
+                "gemini-helium-low".to_string()
+            } else {
+                cfg.agy_fast_model.clone()
+            }
+        };
+
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or(BrainError::NotConnected(BrainProvider::AntigravityAcp))?;
+
+        if !target_fast_model.is_empty() && conn.current_model != target_fast_model {
+            let set_id = self.alloc_id();
+            let set_req = build_set_model_request(set_id, &conn.session_id, &target_fast_model);
+            match send_rpc_raw(
+                &conn.stdin_tx,
+                &conn.pending,
+                set_id,
+                &set_req,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(_) => {
+                    info!(
+                        from = %conn.current_model,
+                        to = %target_fast_model,
+                        "Pre-warmed `agy acp` fast model"
+                    );
+                    conn.current_model = target_fast_model;
+                }
+                Err(e) => {
+                    warn!(
+                        target_model = %target_fast_model,
+                        "prewarm session/set_model failed (continuing on current model): {e}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Executes a turn with explicit routing decision (used both for normal turns and
+    /// delegated deep-model turns from realtime brains).
+    pub async fn send_turn_with_route(
+        &self,
+        input: BrainTurnInput,
+        route: IntentRoute,
+    ) -> Result<(), BrainError> {
+        let _turn_guard = self.turn_lock.lock().await;
+
+        if let Some(frame) = &input.screen {
+            *self.latest_screen.lock().unwrap() = Some(frame.clone());
+        }
+
+        self.ensure_connected(input.cwd.as_deref()).await?;
+
+        // Grab short lock on conn to hot-switch model (3ms) and set up streaming capture.
+        let (
+            stdin_tx,
+            pending,
+            active_turn,
+            session_id,
+            include_header,
+            cancel_flag,
+            cancel_notify,
+        ) = {
+            let mut guard = self.conn.lock().await;
+            let conn = guard
+                .as_mut()
+                .ok_or(BrainError::NotConnected(BrainProvider::AntigravityAcp))?;
+
+            // 3ms hot model switch when Fast <-> Deep changes!
+            if !route.target_model_id.is_empty() && conn.current_model != route.target_model_id {
+                let set_id = self.alloc_id();
+                let set_req =
+                    build_set_model_request(set_id, &conn.session_id, &route.target_model_id);
+                if let Err(e) = send_rpc_raw(
+                    &conn.stdin_tx,
+                    &conn.pending,
+                    set_id,
+                    &set_req,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    warn!(
+                        target_model = %route.target_model_id,
+                        "session/set_model failed (continuing on current model): {e}"
+                    );
+                } else {
+                    debug!(
+                        from = %conn.current_model,
+                        to = %route.target_model_id,
+                        "Hot-switched `agy acp` model"
+                    );
+                    conn.current_model = route.target_model_id.clone();
+                }
+            }
+
+            let include_header = !conn.system_header_sent;
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_notify = Arc::new(Notify::new());
+            *conn.active_turn.lock().unwrap() = Some(ActiveTurnState {
+                filter: StreamingReplyFilter::new(),
+                clause_splitter: ClauseSplitter::new(),
+                accumulated: String::new(),
+                cancelled: Arc::clone(&cancel_flag),
+            });
+
+            *self.cancel_handle.lock().unwrap() = Some(CancelHandle {
+                stdin_tx: conn.stdin_tx.clone(),
+                session_id: conn.session_id.clone(),
+                active_cancel: Arc::clone(&cancel_flag),
+                cancel_notify: Arc::clone(&cancel_notify),
+            });
+
+            (
+                conn.stdin_tx.clone(),
+                Arc::clone(&conn.pending),
+                Arc::clone(&conn.active_turn),
+                conn.session_id.clone(),
+                include_header,
+                cancel_flag,
+                cancel_notify,
+            )
+        };
+
+        self.emit(BrainEvent::Status(AgentState::Thinking));
+
+        // On fresh/reconnected ACP session inject full rolling memory + preferences;
+        // on an already-warm ACP session inject ONLY unsynced local/cross-brain turns & new prefs.
+        let (memory_ctx, sync_watermark) = if include_header {
+            self.memory.format_full_context()
+        } else {
+            self.memory.format_unsynced_for_acp()
+        };
+
+        let screen_ref = input.screen.as_ref();
+        let has_audio = input.audio_wav.as_ref().is_some_and(|b| !b.is_empty());
+        let prompt_text = build_acp_turn_text(
+            input.text.as_deref(),
+            screen_ref,
+            &route,
+            include_header,
+            has_audio,
+            memory_ctx.as_deref(),
+        );
+
+        // Bail out immediately if cancelled right before dispatching `session/prompt`.
+        if cancel_flag.load(Ordering::Acquire) {
+            *self.cancel_handle.lock().unwrap() = None;
+            let _ = active_turn.lock().unwrap().take();
+            self.emit(BrainEvent::Status(AgentState::Stopped));
+            return Err(BrainError::Cancelled);
+        }
+
+        let prompt_id = self.alloc_id();
+        let prompt_req = build_prompt_request(
+            prompt_id,
+            &session_id,
+            &prompt_text,
+            screen_ref,
+            route.attach_image,
+            input.audio_wav.as_deref(),
+        );
+
+        let rpc_outcome = send_rpc_cancellable(
+            &stdin_tx,
+            &pending,
+            prompt_id,
+            &prompt_req,
+            Duration::from_secs(120),
+            CancelWatch {
+                flag: &cancel_flag,
+                notify: &cancel_notify,
+                grace: POST_CANCEL_GRACE_TIMEOUT,
+            },
+        )
+        .await;
+
+        // Clear cancel handle and extract finished turn buffer.
+        *self.cancel_handle.lock().unwrap() = None;
+        let finished = active_turn.lock().unwrap().take();
+
+        let result = match rpc_outcome {
+            CancellableRpcOutcome::CancelGraceTimedOut => {
+                warn!(
+                    prompt_id,
+                    grace_ms = POST_CANCEL_GRACE_TIMEOUT.as_millis() as u64,
+                    "Cancelled `agy acp` session/prompt did not unwind within grace window; recycling stale connection"
+                );
+                let stale_conn = self.conn.lock().await.take();
+                if let Some(conn) = stale_conn {
+                    let AcpConnection {
+                        alive,
+                        mut child,
+                        stdin_tx: stale_stdin_tx,
+                        ..
+                    } = conn;
+                    alive.store(false, Ordering::Relaxed);
+                    drop(stale_stdin_tx);
+                    let _ = child.start_kill();
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+                self.emit(BrainEvent::Status(AgentState::Stopped));
+                return Err(BrainError::Cancelled);
+            }
+            CancellableRpcOutcome::Response(Ok(val)) => val,
+            CancellableRpcOutcome::Response(Err(e)) => {
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.emit(BrainEvent::Status(AgentState::Stopped));
+                    return Err(BrainError::Cancelled);
+                }
+                self.emit(BrainEvent::Error(format!("反重力引擎调用失败：{e}")));
+                self.emit(BrainEvent::Status(AgentState::Idle));
+                return Err(e);
+            }
+        };
+
+        let stop_reason = result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn");
+
+        if cancel_flag.load(Ordering::Acquire) || stop_reason == "cancelled" {
+            self.emit(BrainEvent::Status(AgentState::Stopped));
+            return Err(BrainError::Cancelled);
+        }
+
+        if include_header {
+            if let Some(conn) = self.conn.lock().await.as_mut() {
+                conn.system_header_sent = true;
+            }
+        }
+        self.memory.mark_synced_to_acp(sync_watermark);
+
+        let mut raw_accumulated = String::new();
+        if let Some(mut state) = finished {
+            if let Some(tail) = state.filter.finish() {
+                self.emit(BrainEvent::TextDelta(tail.clone()));
+                for clause in state.clause_splitter.push(&tail) {
+                    self.emit(BrainEvent::SpeakClause(clause));
+                }
+            }
+            if let Some(rem) = state.clause_splitter.finish() {
+                self.emit(BrainEvent::SpeakClause(rem));
+            }
+            raw_accumulated = state.accumulated;
+        }
+
+        let parsed = parse_structured_response(&raw_accumulated, screen_ref);
+
+        // Record completed LLM turn into persistent memory (already synced to this ACP session).
+        // On audio-only turns, prefer `parsed.heard` so multi-turn memory remembers the real
+        // voice request instead of generic `"(语音指令)"`.
+        record_completed_acp_turn(
+            &self.memory,
+            input.text.as_deref(),
+            has_audio,
+            &parsed,
+            screen_ref,
+        );
+
+        if let Some(scale) = parsed.caption_scale {
+            // Avoid double-emitting if router already triggered the same resize locally.
+            if route.caption_scale != Some(scale) {
+                self.emit(BrainEvent::ResizeCaption(scale));
+            }
+        }
+
+        if !parsed.reply.is_empty() {
+            self.emit(BrainEvent::FinalReply(parsed.reply.clone()));
+        }
+
+        let has_overlays = !parsed.overlay_commands.is_empty();
+        for cmd in parsed.overlay_commands {
+            self.emit(BrainEvent::Overlay(cmd));
+        }
+
+        if let Some(batch) = parsed.action_batch {
+            self.emit(BrainEvent::Status(AgentState::Acting));
+            self.emit(BrainEvent::ExecuteBatch(batch));
+        } else if has_overlays {
+            self.emit(BrainEvent::Status(AgentState::Guiding));
+        } else {
+            self.emit(BrainEvent::Status(AgentState::Idle));
+        }
+
+        Ok(())
+    }
+
+    /// Returns the currently active `agy acp` model ID if connected (useful for diagnostics/tests).
+    pub async fn current_model_id(&self) -> Option<String> {
+        self.conn
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.current_model.clone())
+    }
+
+    /// Synchronous lock-free cancellation for 1ms Win32 emergency stop hooks.
+    pub fn cancel_now(&self) {
+        let handle = self.cancel_handle.lock().unwrap().as_ref().map(|h| {
+            h.active_cancel.store(true, Ordering::Release);
+            h.cancel_notify.notify_one();
+            (h.stdin_tx.clone(), h.session_id.clone())
+        });
+        if let Some((tx, sid)) = handle {
+            let notif = build_cancel_notification(&sid);
+            if let Ok(line) = serde_json::to_string(&notif) {
+                let _ = tx.send(line);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl BrainSession for AntigravityAcpBrain {
+    fn provider(&self) -> BrainProvider {
+        BrainProvider::AntigravityAcp
+    }
+
+    async fn is_connected(&self) -> bool {
+        self.conn
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.alive.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    async fn send_turn(&self, input: BrainTurnInput) -> Result<(), BrainError> {
+        let cfg = self.config.lock().unwrap().clone();
+        let route = route_turn(&input, &cfg);
+        if let Some(scale) = route.caption_scale {
+            self.emit(BrainEvent::ResizeCaption(scale));
+            if route.pure_caption_scale {
+                self.emit(BrainEvent::FinalReply(scale.default_reply().to_string()));
+                self.emit(BrainEvent::Status(AgentState::Idle));
+                return Ok(());
+            }
+        }
+        self.send_turn_with_route(input, route).await
+    }
+
+    async fn push_audio_pcm16k(&self, _samples: &[i16]) -> Result<(), BrainError> {
+        // `agy acp` consumes complete utterances via `BrainTurnInput::audio_wav`
+        // (emitted when Right Alt PTT is released or VAD finishes speech).
+        Ok(())
+    }
+
+    async fn push_screen_frame(&self, frame: ScreenFrameSummary) -> Result<(), BrainError> {
+        *self.latest_screen.lock().unwrap() = Some(frame);
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), BrainError> {
+        self.cancel_now();
+        Ok(())
+    }
+
+    async fn update_config(&self, cfg: SkydiveConfig) -> Result<(), BrainError> {
+        *self.config.lock().unwrap() = cfg;
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), BrainError> {
+        let _ = self.cancel().await;
+        let mut guard = self.conn.lock().await;
+        if let Some(mut conn) = guard.take() {
+            conn.alive.store(false, Ordering::Relaxed);
+            let _ = conn.child.kill().await;
+        }
+        *self.cancel_handle.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+pub(crate) struct CancelWatch<'a> {
+    pub flag: &'a AtomicBool,
+    pub notify: &'a Notify,
+    pub grace: Duration,
+}
+
+#[derive(Debug)]
+pub(crate) enum CancellableRpcOutcome {
+    Response(Result<Value, BrainError>),
+    CancelGraceTimedOut,
+}
+
+pub(crate) async fn send_rpc_cancellable(
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    pending: &PendingRpcMap,
+    id: u64,
+    payload: &Value,
+    timeout: Duration,
+    cancel: CancelWatch<'_>,
+) -> CancellableRpcOutcome {
+    let serialized = match serde_json::to_string(payload) {
+        Ok(s) => s,
+        Err(e) => {
+            return CancellableRpcOutcome::Response(Err(BrainError::Protocol(format!(
+                "JSON serialize failed: {e}"
+            ))));
+        }
+    };
+    let (tx, mut rx) = oneshot::channel();
+    pending.lock().unwrap().insert(id, tx);
+
+    if stdin_tx.send(serialized).is_err() {
+        pending.lock().unwrap().remove(&id);
+        return CancellableRpcOutcome::Response(Err(BrainError::ProcessIo(
+            "agy acp stdin channel closed".into(),
+        )));
+    }
+
+    if !cancel.flag.load(Ordering::Acquire) {
+        let total_sleep = tokio::time::sleep(timeout);
+        tokio::pin!(total_sleep);
+
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                return match res {
+                    Ok(r) => CancellableRpcOutcome::Response(r),
+                    Err(_) => CancellableRpcOutcome::Response(Err(BrainError::ProcessIo(
+                        "agy acp response channel dropped".into(),
+                    ))),
+                };
+            }
+            _ = &mut total_sleep => {
+                pending.lock().unwrap().remove(&id);
+                return CancellableRpcOutcome::Response(Err(BrainError::Timeout(format!(
+                    "agy acp RPC id={id} timed out after {}s",
+                    timeout.as_secs()
+                ))));
+            }
+            _ = cancel.notify.notified() => {}
+        }
+    }
+
+    // Cancel was triggered: race the unwinding `session/prompt` RPC against the bounded
+    // post-cancel grace window (2.5s) so a slow/stalled cancel NEVER holds `turn_lock`.
+    let grace = cancel.grace.min(timeout);
+    match tokio::time::timeout(grace, rx).await {
+        Ok(Ok(res)) => CancellableRpcOutcome::Response(res),
+        Ok(Err(_)) => CancellableRpcOutcome::Response(Err(BrainError::ProcessIo(
+            "agy acp response channel dropped".into(),
+        ))),
+        Err(_) => {
+            pending.lock().unwrap().remove(&id);
+            CancellableRpcOutcome::CancelGraceTimedOut
+        }
+    }
+}
+
+async fn send_rpc_raw(
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    pending: &PendingRpcMap,
+    id: u64,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, BrainError> {
+    let serialized = serde_json::to_string(payload)
+        .map_err(|e| BrainError::Protocol(format!("JSON serialize failed: {e}")))?;
+    let (tx, rx) = oneshot::channel();
+    pending.lock().unwrap().insert(id, tx);
+
+    if stdin_tx.send(serialized).is_err() {
+        pending.lock().unwrap().remove(&id);
+        return Err(BrainError::ProcessIo("agy acp stdin channel closed".into()));
+    }
+
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(BrainError::ProcessIo("agy acp response channel dropped".into())),
+        Err(_) => {
+            pending.lock().unwrap().remove(&id);
+            Err(BrainError::Timeout(format!(
+                "agy acp RPC id={id} timed out after {}s",
+                timeout.as_secs()
+            )))
+        }
+    }
+}
+
+pub(crate) fn build_server_request_reply(id: u64, method: &str, msg: &Value) -> Value {
+    if method == "session/request_permission" {
+        // Safety-first policy: never silently auto-approve unconfirmed side-effecting ACP
+        // permission prompts (file edits / shell commands) behind the user's back. Prefer
+        // explicit `reject_once` if offered, otherwise cancel cleanly so the server never stalls.
+        let reject_option_id = msg
+            .get("params")
+            .and_then(|p| p.get("options"))
+            .and_then(Value::as_array)
+            .and_then(|opts| {
+                opts.iter()
+                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
+            })
+            .and_then(|o| o.get("optionId"))
+            .and_then(Value::as_str);
+
+        if let Some(oid) = reject_option_id {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": oid
+                    }
+                }
+            });
+        }
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "outcome": { "outcome": "cancelled" }
+            }
+        });
+    }
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32601,
+            "message": format!("unsupported client method: {method}")
+        }
+    })
+}
+
+/// Resolves the `user_text` persisted to `MemoryStore` for a completed ACP turn,
+/// preferring explicit typed text, then `parsed.heard` on audio-only turns, before
+/// falling back to `"(语音指令)"` or `"(观察屏幕)"`.
+pub(crate) fn resolve_acp_user_summary(
+    input_text: Option<&str>,
+    has_audio: bool,
+    parsed_heard: Option<&str>,
+) -> String {
+    if let Some(t) = input_text.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    if has_audio {
+        if let Some(h) = parsed_heard.map(str::trim).filter(|s| !s.is_empty()) {
+            return h.to_string();
+        }
+        return "(语音指令)".to_string();
+    }
+    "(观察屏幕)".to_string()
+}
+
+/// Persists a completed ACP turn into `MemoryStore` (`synced_to_acp = true`).
+pub(crate) fn record_completed_acp_turn(
+    memory: &MemoryStore,
+    input_text: Option<&str>,
+    has_audio: bool,
+    parsed: &ParsedBrainResponse,
+    screen_ref: Option<&ScreenFrameSummary>,
+) {
+    let user_summary = resolve_acp_user_summary(input_text, has_audio, parsed.heard.as_deref());
+    let actions_summary = parsed
+        .action_batch
+        .as_ref()
+        .map(|b| b.intent.clone())
+        .or_else(|| {
+            if !parsed.overlay_commands.is_empty() {
+                Some("画板标注".to_string())
+            } else {
+                None
+            }
+        });
+    let active_window = screen_ref
+        .map(|s| s.foreground_title.trim().to_string())
+        .filter(|s| !s.is_empty());
+    memory.record_turn(
+        user_summary,
+        parsed.reply.clone(),
+        actions_summary,
+        active_window,
+        true,
+    );
+}

@@ -1,0 +1,1138 @@
+//! Phase-2 integration helpers bridging `skydive-vision`, `skydive-brain`,
+//! `skydive-voice`, and `skydive-input` inside the single Tauri desktop engine.
+
+use serde::Serialize;
+use skydive_brain::{should_attach_image, CaptionScaleDirective};
+use skydive_input::{InputError, SafetyController};
+use skydive_protocol::{
+    ActionBatch, AgentState, BrainProvider, DangerConfirmationRequest, DesktopAction,
+    OverlayCommand, RiskLevel, ScreenFrameSummary, ScreenPoint, ScreenRect,
+};
+use skydive_vision::{
+    compute_frame_fingerprint, frames_differ, FrameFingerprint, VisionBackend, WindowsVisionBackend,
+};
+use std::sync::Mutex;
+use std::time::Duration;
+use tracing::warn;
+
+/// Streaming caption delta payload emitted over `skydive://caption-delta`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptionDeltaPayload {
+    pub text: String,
+    pub reset: bool,
+    pub done: bool,
+}
+
+/// Convert `CaptionScaleDirective` to the exact snake_case string expected by `CapsuleBar.tsx`.
+pub fn caption_scale_str(dir: CaptionScaleDirective) -> &'static str {
+    match dir {
+        CaptionScaleDirective::Bigger => "bigger",
+        CaptionScaleDirective::Smaller => "smaller",
+        CaptionScaleDirective::SuperBig => "super_big",
+        CaptionScaleDirective::Reset => "reset",
+    }
+}
+
+/// Natural concise confirmation text for instant caption-scale commands.
+pub fn caption_scale_reply(dir: CaptionScaleDirective) -> &'static str {
+    match dir {
+        CaptionScaleDirective::SuperBig => "字调到超大号了。",
+        CaptionScaleDirective::Bigger => "字放大了一档。",
+        CaptionScaleDirective::Smaller => "字调小了一档。",
+        CaptionScaleDirective::Reset => "恢复默认字号了。",
+    }
+}
+
+/// Capture a fresh screen summary using the zero-key speed optimization:
+/// - For `AntigravityAcp` text turns, start with <=80ms text-only UIA extraction and only
+///   capture + encode a SoM JPEG when `should_attach_image(...)` says visual layout is needed.
+/// - For voice turns (no transcript yet) or realtime WebSocket brains, capture with SoM image.
+pub fn capture_screen_smart(
+    vision: &WindowsVisionBackend,
+    prompt_hint: Option<&str>,
+    provider: BrainProvider,
+) -> Option<ScreenFrameSummary> {
+    if provider == BrainProvider::AntigravityAcp {
+        if let Some(prompt) = prompt_hint {
+            match vision.capture_snapshot(false) {
+                Ok(fast_frame) => {
+                    // Populate a lightweight sentinel so `should_attach_image` evaluates
+                    // whether visual pixels are genuinely needed before paying WGC/JPEG cost.
+                    let mut probe = fast_frame.clone();
+                    probe.image_base64 = Some("1".into());
+                    if !should_attach_image(Some(prompt), Some(&probe), false) {
+                        return Some(fast_frame);
+                    }
+                    match vision.capture_snapshot(true) {
+                        Ok(full_frame) => return Some(full_frame),
+                        Err(e) => {
+                            warn!("SoM image capture failed ({e}); falling back to UIA-only frame");
+                            return Some(fast_frame);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Fast UIA capture failed ({e}); retrying with full capture");
+                }
+            }
+        }
+    }
+
+    match vision.capture_snapshot(true) {
+        Ok(frame) => Some(frame),
+        Err(e) => {
+            warn!("Full vision snapshot failed ({e}); retrying UIA-only snapshot");
+            vision.capture_snapshot(false).ok()
+        }
+    }
+}
+
+fn bounding_rect_from_points(points: &[ScreenPoint]) -> Option<ScreenRect> {
+    let first = *points.first()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.x, first.x, first.y, first.y);
+    for pt in &points[1..] {
+        min_x = min_x.min(pt.x);
+        max_x = max_x.max(pt.x);
+        min_y = min_y.min(pt.y);
+        max_y = max_y.max(pt.y);
+    }
+    let pad = 20;
+    let x = (min_x - pad).max(8);
+    let y = (min_y - pad).max(8);
+    let width = ((max_x - min_x) + pad * 2).max(64);
+    let height = ((max_y - min_y) + pad * 2).max(48);
+    Some(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Best-effort target screen rectangle extracted from a high-risk `ActionBatch`
+/// so the 144Hz transparent overlay can frame the dangerous control in crimson.
+pub fn extract_target_rect(batch: &ActionBatch) -> Option<ScreenRect> {
+    for act in &batch.actions {
+        match act {
+            DesktopAction::Annotate {
+                command: OverlayCommand::HighlightBox { rect, .. },
+            } => return Some(*rect),
+            DesktopAction::Click { at, .. } | DesktopAction::MoveMouse { to: at, .. } => {
+                return Some(ScreenRect {
+                    x: (at.x - 72).max(8),
+                    y: (at.y - 26).max(8),
+                    width: 144,
+                    height: 52,
+                });
+            }
+            DesktopAction::Drag { from, to, .. } => {
+                return bounding_rect_from_points(&[*from, *to]);
+            }
+            DesktopAction::DrawPath { points, .. } => {
+                if let Some(rect) = bounding_rect_from_points(points) {
+                    return Some(rect);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Maximum autonomous multi-step continuation depth (`continue_after == true`).
+pub const MAX_CONTINUATION_STEPS: u8 = 5;
+
+/// Delay (ms) after a `continue_after` batch completes so newly launched/focused windows settle
+/// before capturing the next SoM snapshot (`LaunchApp` already waits for window-ready + render).
+/// Checked in 15ms slices for 1ms-responsive abort.
+pub const CONTINUATION_RENDER_DELAY_MS: u64 = 260;
+
+/// Maximum bounded post-action visual verification retries per user turn.
+pub const MAX_VERIFY_RETRIES: u8 = 2;
+
+/// Short settle window (ms) after an interactive GUI batch before taking the lightweight
+/// post-action frame fingerprint (~15-20ms, zero UIA, zero JPEG).
+pub const POST_ACTION_SETTLE_MS: u64 = 160;
+
+/// Normalized frame-diff threshold used to confirm a visible screen change after GUI input.
+const VISUAL_VERIFY_DIFF_THRESHOLD: f32 = 0.004;
+
+/// Lightweight pre/post action checkpoint (zero UIA tree walk, zero JPEG encoding).
+#[derive(Debug, Clone)]
+pub struct PostActionCheckpoint {
+    pub fingerprint: FrameFingerprint,
+    pub foreground_title: String,
+}
+
+/// Result of zero-LLM post-action visual verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    Succeeded,
+    NoVisibleChange,
+    ObstructedByPopup { popup_title: String },
+}
+
+/// Capture a lightweight screen fingerprint + foreground window title (~15-20ms, zero UIA, zero JPEG).
+pub fn capture_lightweight_checkpoint(
+    vision: &WindowsVisionBackend,
+) -> Option<PostActionCheckpoint> {
+    let frame = vision.capture_screen_frame().ok()?;
+    let fingerprint = compute_frame_fingerprint(&frame.rgba, frame.width, frame.height);
+    let foreground_title = skydive_vision::display::foreground_window_meta().title;
+    Some(PostActionCheckpoint {
+        fingerprint,
+        foreground_title,
+    })
+}
+
+/// Returns `true` ONLY when a batch should undergo post-action visual verification:
+/// must belong to an active brain turn (`turn_gen > 0`), must NOT be an already-approved
+/// Tier-1 high-risk confirmation batch (authorized for single execution only!), and must pass
+/// [`batch_needs_visual_verification`].
+pub fn should_run_post_action_verification(
+    batch: &ActionBatch,
+    already_approved: bool,
+    turn_gen: u64,
+) -> bool {
+    !already_approved && turn_gen > 0 && batch_needs_visual_verification(batch)
+}
+
+/// Returns `true` ONLY when `batch` is non-high-risk AND contains at least one interactive GUI
+/// action whose effect should be visually verified (`Click`, `Drag`, `DrawPath`, `TypeText`,
+/// `Scroll`, `Hotkey`). Pure `MediaControl`, `Wait`, `Annotate`, `MoveMouse`, `LaunchApp`-only,
+/// `FocusWindow`-only, and `OpenUrl`-only batches return `false` for exact 0ms overhead.
+pub fn batch_needs_visual_verification(batch: &ActionBatch) -> bool {
+    if batch.risk_hint == RiskLevel::HighRisk {
+        return false;
+    }
+    batch.actions.iter().any(|act| {
+        matches!(
+            act,
+            DesktopAction::Click { .. }
+                | DesktopAction::Drag { .. }
+                | DesktopAction::DrawPath { .. }
+                | DesktopAction::TypeText { .. }
+                | DesktopAction::Scroll { .. }
+                | DesktopAction::Hotkey { .. }
+        )
+    })
+}
+
+fn title_has_popup_signal(title: &str) -> bool {
+    const POPUP_KEYWORDS_ZH: &[&str] = &[
+        "更新", "升级", "广告", "提示", "弹窗", "通知", "错误", "警告",
+    ];
+    const POPUP_KEYWORDS_EN: &[&str] = &[
+        "update", "upgrade", "notice", "alert", "error", "warning",
+    ];
+    if POPUP_KEYWORDS_ZH.iter().any(|kw| title.contains(kw)) {
+        return true;
+    }
+    let lower = title.to_lowercase();
+    POPUP_KEYWORDS_EN.iter().any(|kw| lower.contains(kw))
+}
+
+/// Evaluates whether an interactive GUI `batch` visibly succeeded, produced no visible screen
+/// change, or was interrupted by an unexpected popup/update/ad/error dialog.
+pub fn evaluate_post_action_verification(
+    pre: &PostActionCheckpoint,
+    post: &PostActionCheckpoint,
+    batch: &ActionBatch,
+) -> VerificationOutcome {
+    let pre_title = pre.foreground_title.trim();
+    let post_title = post.foreground_title.trim();
+    let title_changed = post_title != pre_title;
+
+    // 1. Check popup obstruction FIRST so unexpected update/ad/error dialogs are never misread
+    //    as successful navigation.
+    let batch_switches_window = batch.actions.iter().any(|act| {
+        matches!(
+            act,
+            DesktopAction::LaunchApp { .. }
+                | DesktopAction::FocusWindow { .. }
+                | DesktopAction::OpenUrl { .. }
+        )
+    });
+    let matches_declared_target = batch
+        .target_window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_some_and(|expected| skydive_input::window_title_matches(expected, post_title));
+
+    if title_changed
+        && !post_title.is_empty()
+        && !batch_switches_window
+        && !matches_declared_target
+        && title_has_popup_signal(post_title)
+    {
+        return VerificationOutcome::ObstructedByPopup {
+            popup_title: post_title.to_string(),
+        };
+    }
+
+    // 2. Any legitimate foreground window change OR >= 0.4% screen luminance diff -> Succeeded!
+    if title_changed
+        || frames_differ(
+            &pre.fingerprint,
+            &post.fingerprint,
+            VISUAL_VERIFY_DIFF_THRESHOLD,
+        )
+    {
+        return VerificationOutcome::Succeeded;
+    }
+
+    // 3. Same window title AND screen visually unchanged -> trigger bounded self-correction.
+    VerificationOutcome::NoVisibleChange
+}
+
+/// Builds a concise Chinese self-correction prompt for the brain when post-action verification
+/// detects no visible screen change or an unexpected popup obstruction.
+///
+/// When `continue_after == true`, merges the retry guidance and continuation goal into ONE prompt
+/// so Skydive never fires two separate LLM calls.
+pub fn build_verification_retry_prompt(
+    goal: &str,
+    batch_intent: &str,
+    outcome: &VerificationOutcome,
+    continue_after: bool,
+) -> String {
+    let goal_clean = goal.trim();
+    let intent_clean = batch_intent.trim();
+    let action_desc = if intent_clean.is_empty() {
+        "上一步操作"
+    } else {
+        intent_clean
+    };
+
+    match outcome {
+        VerificationOutcome::NoVisibleChange => {
+            if continue_after {
+                format!(
+                    "刚执行「{action_desc}」后屏幕几乎没有变化（可能点偏了一点、控件未获得焦点，或已处于目标状态）。请观察当前最新屏幕：若未生效请微调坐标或先聚焦重试一次，确认生效后继续完成任务：{goal_clean}；若目标其实已完成请不要重复点击，直接结束并告知用户。"
+                )
+            } else {
+                format!(
+                    "刚执行「{action_desc}」后屏幕几乎没有变化（可能点偏了一点、控件未获得焦点，或其实已经生效）。请观察当前最新屏幕：若未生效请微调坐标或先聚焦重试一次以完成「{goal_clean}」；若其实已完成请不要重复操作，直接简短回复用户。"
+                )
+            }
+        }
+        VerificationOutcome::ObstructedByPopup { popup_title } => {
+            if continue_after {
+                format!(
+                    "刚执行「{action_desc}」时突然弹出「{popup_title}」挡住了焦点。请观察当前最新屏幕，先关闭或妥善处理该弹窗，再继续完成任务：{goal_clean}"
+                )
+            } else {
+                format!(
+                    "刚执行「{action_desc}」时突然弹出「{popup_title}」挡住了焦点。请观察当前最新屏幕，先关闭或妥善处理该弹窗，然后继续完成「{goal_clean}」。"
+                )
+            }
+        }
+        VerificationOutcome::Succeeded => {
+            if continue_after {
+                build_continuation_prompt(goal_clean)
+            } else {
+                format!("上一步「{action_desc}」已生效，请确认任务「{goal_clean}」是否已完成。")
+            }
+        }
+    }
+}
+
+/// Build the follow-up brain prompt for a `continue_after` autonomous step.
+pub fn build_continuation_prompt(original_goal: &str) -> String {
+    format!("上一步已完成，请观察当前最新屏幕继续完成任务：{original_goal}")
+}
+
+/// Resolve the concrete multi-step continuation goal when `continue_after == true`.
+/// When `active_goal` is absent or a generic placeholder (e.g. from raw-audio voice fallback),
+/// uses `batch_intent` and the model's latest reply so multi-step voice flows retain their task.
+pub fn resolve_continuation_goal(
+    active_goal: Option<&str>,
+    batch_intent: &str,
+    latest_reply: Option<&str>,
+) -> String {
+    let is_generic = |s: &str| {
+        let t = s.trim();
+        t.is_empty()
+            || t == "继续完成用户的语音指令"
+            || t == "(语音指令)"
+            || t == "正在理解..."
+            || t == "正在聆听..."
+            || t == "…"
+            || t == "..."
+    };
+
+    if let Some(goal) = active_goal.map(str::trim).filter(|g| !is_generic(g)) {
+        return goal.to_string();
+    }
+
+    let intent = batch_intent.trim();
+    let reply = latest_reply.map(str::trim).filter(|r| !is_generic(r));
+
+    match (intent.is_empty(), reply) {
+        (false, Some(r)) if r != intent && !intent.contains(r) => {
+            let short_reply: String = r.chars().take(80).collect();
+            format!("{intent}（刚才回复：{short_reply}）")
+        }
+        (false, _) => intent.to_string(),
+        (true, Some(r)) => r.chars().take(120).collect(),
+        (true, None) => "继续完成上一步未完的桌面操作".to_string(),
+    }
+}
+
+/// Short settle window (ms) after clicking `允许一次` / pressing `Ctrl+Shift+Y` so:
+/// 1) WebView2 hides the confirmation card & resizes the capsule window off target pixels;
+/// 2) the user's hand finishes releasing the mouse while `safety.is_ai_acting() == false`,
+///    preventing post-click mouse drift from triggering a false 1ms mouse-takeover stop.
+pub const APPROVAL_UI_SETTLE_MS: u64 = 110;
+
+/// Brief settle window (ms) after restoring the target app to Windows foreground before
+/// `execute_approved_batch` checks focus and dispatches clicks/typing/hotkeys.
+pub const APPROVAL_FOCUS_SETTLE_MS: u64 = 50;
+
+/// Single atomic record holding everything needed for a staged high-risk confirmation,
+/// eliminating lock-ordering or partial-state races between confirmation UI and batch payload.
+#[derive(Debug, Clone)]
+pub struct PendingApprovalEntry {
+    pub request: DangerConfirmationRequest,
+    pub batch: ActionBatch,
+    pub target_hwnd: Option<isize>,
+    pub target_title: Option<String>,
+    pub turn_gen: u64,
+    pub step_count: u8,
+}
+
+/// Extracted payload returned by [`take_pending_approval`] once a pending confirmation is consumed.
+#[derive(Debug, Clone)]
+pub struct ApprovalPlan {
+    pub batch: ActionBatch,
+    pub target_hwnd: Option<isize>,
+    pub target_title: Option<String>,
+    pub turn_gen: u64,
+    pub step_count: u8,
+}
+
+/// Atomically consumes a staged high-risk confirmation entry.
+///
+/// - When `expected_request_id` is `Some(id)` (non-empty, e.g. from the `允许一次` / `取消` button),
+///   verifies it matches the currently staged `request.request_id`; a stale/mismatched ID leaves
+///   the current pending entry untouched and returns `None`.
+/// - When `expected_request_id` is `None` (e.g. `Ctrl+Shift+Y` / `Esc` shortcut), consumes whatever
+///   entry is currently staged.
+/// - Guarantees at-most-once consumption so double-clicks or concurrent button + hotkey clicks
+///   can NEVER execute a high-risk batch twice.
+pub fn take_pending_approval(
+    slot: &Mutex<Option<PendingApprovalEntry>>,
+    expected_request_id: Option<&str>,
+) -> Option<ApprovalPlan> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = expected_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if guard.as_ref()?.request.request_id != expected {
+            return None;
+        }
+    }
+    guard.take().map(|entry| ApprovalPlan {
+        batch: entry.batch,
+        target_hwnd: entry.target_hwnd,
+        target_title: entry.target_title,
+        turn_gen: entry.turn_gen,
+        step_count: entry.step_count,
+    })
+}
+
+/// Resets safety flags cleanly when the user approves a pending high-risk batch:
+/// - clears `awaiting_confirm` so confirmation shortcuts disarm;
+/// - keeps `ai_acting = false` throughout the UI-collapse & focus-restore settle window so
+///   post-click physical mouse drift is harmlessly absorbed by the mouse hook;
+/// - clears any stale `abort_flag` set prior to clicking `允许一次` so execution is never
+///   aborted immediately on start (while still honoring any fresh Double-Esc / Stop after click).
+pub fn prepare_safety_for_approval(safety: &SafetyController) {
+    safety.set_awaiting_confirm(false);
+    safety.set_ai_acting(false);
+    safety.reset_abort();
+}
+
+/// Reconciles `batch.target_window_title` right after restoring focus to the target application
+/// for an approved batch.
+///
+/// Clicking `允许一次` briefly focuses Skydive's own `"Antigravity Skydive"` capsule window. Once
+/// we restore the real external app window (via `focus_window_by_title`, saved `HWND`, or Z-order
+/// fallback), models sometimes specify a logical dialog/alias name (e.g. `"收银台"` or `"WeChat"`)
+/// that does not substring-match the real Win32 title (e.g. `"Google Chrome"` or `"微信"`).
+/// Reconciling to the verified non-Skydive foreground title prevents false `InputError::FocusChanged`
+/// aborts while preserving mid-batch popup focus protection.
+pub fn reconcile_approved_target_window(
+    batch: &mut ActionBatch,
+    live_fg_title: &str,
+    live_fg_is_own_process: bool,
+    restored_window_title: Option<&str>,
+) {
+    if live_fg_is_own_process {
+        return;
+    }
+    let live_clean = live_fg_title.trim();
+    if live_clean.is_empty() {
+        return;
+    }
+    if let Some(expected) = batch.target_window_title.as_deref() {
+        if !skydive_input::window_title_matches(expected, live_clean)
+            && restored_window_title.is_some()
+        {
+            batch.target_window_title = Some(live_clean.to_string());
+        }
+    }
+}
+
+/// Returns `true` when an incoming `BrainEvent::Status` should NOT overwrite the current
+/// `AgentState` (e.g. a trailing `Status(Idle)` emitted by a realtime brain right after
+/// `ExecuteBatch` must never clobber an active `AwaitingConfirm` popup or running `Acting` batch).
+pub fn should_preserve_agent_state_on_brain_status(
+    current: AgentState,
+    incoming: AgentState,
+    has_pending_confirm: bool,
+    ai_acting: bool,
+) -> bool {
+    if incoming != AgentState::Idle {
+        return false;
+    }
+    if has_pending_confirm || current == AgentState::AwaitingConfirm {
+        return true;
+    }
+    ai_acting || current == AgentState::Acting
+}
+
+/// Sleeps for `total_ms` in 15ms abort-checked slices. Returns `true` if the full interval
+/// elapsed cleanly, or `false` if `safety.is_aborted()` became `true` during the wait.
+pub fn sleep_abortable_ms(total_ms: u64, safety: &SafetyController) -> bool {
+    if total_ms == 0 {
+        return !safety.is_aborted();
+    }
+    let slices = total_ms.div_ceil(15).max(1);
+    let step_ms = (total_ms / slices).max(1);
+    for _ in 0..slices {
+        if safety.is_aborted() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(step_ms));
+    }
+    !safety.is_aborted()
+}
+
+/// Execute an `ActionBatch` that the user explicitly approved via the floating
+/// danger confirmation card (`允许一次` or `Ctrl+Shift+Y`).
+///
+/// Delegates directly to `skydive_input::execute_batch_with_options(..., skip_risk_check = true)`
+/// so `Drag`, `DrawPath`, targeted `MediaControl`, abortable window-ready `LaunchApp`,
+/// 1ms physical emergency stop, and UIPI focus checks behave identically to normal runs.
+pub fn execute_approved_batch<F, O>(
+    batch: &ActionBatch,
+    controller: &SafetyController,
+    on_cursor: F,
+    on_overlay: O,
+) -> Result<(), InputError>
+where
+    F: FnMut(f64, f64, bool),
+    O: FnMut(OverlayCommand),
+{
+    skydive_input::execute_batch_with_options(batch, controller, true, on_cursor, on_overlay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skydive_protocol::{MediaCommand, MouseButton, OverlayTone, RiskLevel};
+
+    fn solid_fingerprint(rgb: [u8; 3]) -> FrameFingerprint {
+        let mut rgba = Vec::with_capacity(64 * 36 * 4);
+        for _ in 0..(64 * 36) {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        compute_frame_fingerprint(&rgba, 64, 36)
+    }
+
+    fn sample_batch(actions: Vec<DesktopAction>, risk_hint: RiskLevel) -> ActionBatch {
+        ActionBatch {
+            batch_id: "b-verify".into(),
+            intent: "点击搜索按钮".into(),
+            target_window_title: None,
+            risk_hint,
+            continue_after: false,
+            actions,
+        }
+    }
+
+    #[test]
+    fn extract_target_rect_derives_box_around_first_click() {
+        let batch = ActionBatch {
+            batch_id: "b-1".into(),
+            intent: "点击支付".into(),
+            target_window_title: None,
+            risk_hint: RiskLevel::HighRisk,
+            continue_after: false,
+            actions: vec![DesktopAction::Click {
+                at: ScreenPoint { x: 500, y: 300 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+        };
+        let rect = extract_target_rect(&batch).unwrap();
+        assert_eq!(rect.center(), ScreenPoint { x: 500, y: 300 });
+        assert_eq!(rect.width, 144);
+        assert_eq!(rect.height, 52);
+    }
+
+    #[test]
+    fn extract_target_rect_handles_drag_and_draw_path() {
+        let drag_batch = ActionBatch {
+            batch_id: "b-drag".into(),
+            intent: "拖动文件到回收站".into(),
+            target_window_title: None,
+            risk_hint: RiskLevel::HighRisk,
+            continue_after: false,
+            actions: vec![DesktopAction::Drag {
+                from: ScreenPoint { x: 300, y: 200 },
+                to: ScreenPoint { x: 100, y: 400 },
+                button: MouseButton::Left,
+                duration_ms: 300,
+            }],
+        };
+        let drag_rect = extract_target_rect(&drag_batch).unwrap();
+        assert_eq!(drag_rect.x, 80);
+        assert_eq!(drag_rect.y, 180);
+        assert_eq!(drag_rect.width, 240);
+        assert_eq!(drag_rect.height, 240);
+
+        let draw_batch = ActionBatch {
+            batch_id: "b-draw".into(),
+            intent: "绘制路径".into(),
+            target_window_title: None,
+            risk_hint: RiskLevel::Safe,
+            continue_after: false,
+            actions: vec![DesktopAction::DrawPath {
+                points: vec![
+                    ScreenPoint { x: 200, y: 300 },
+                    ScreenPoint { x: 420, y: 250 },
+                    ScreenPoint { x: 350, y: 500 },
+                ],
+                button: MouseButton::Left,
+                duration_ms: 500,
+            }],
+        };
+        let draw_rect = extract_target_rect(&draw_batch).unwrap();
+        assert_eq!(draw_rect.x, 180);
+        assert_eq!(draw_rect.y, 230);
+        assert_eq!(draw_rect.width, 260);
+        assert_eq!(draw_rect.height, 290);
+    }
+
+    #[test]
+    fn caption_delta_payload_serializes_cleanly() {
+        let payload = CaptionDeltaPayload {
+            text: "你好".into(),
+            reset: true,
+            done: false,
+        };
+        let v = serde_json::to_value(payload).unwrap();
+        assert_eq!(v["text"], "你好");
+        assert_eq!(v["reset"], true);
+        assert_eq!(v["done"], false);
+        assert_eq!(caption_scale_str(CaptionScaleDirective::SuperBig), "super_big");
+    }
+
+    #[test]
+    fn continuation_prompt_and_render_delay_are_configured() {
+        assert_eq!(CONTINUATION_RENDER_DELAY_MS, 260);
+        let p = build_continuation_prompt("在QQ音乐播放周杰伦的晴天");
+        assert!(p.contains("上一步已完成"));
+        assert!(p.contains("在QQ音乐播放周杰伦的晴天"));
+    }
+
+    #[test]
+    fn resolve_continuation_goal_prefers_concrete_goal_and_avoids_generic_placeholder() {
+        assert_eq!(
+            resolve_continuation_goal(
+                Some("打开画板帮我画个太阳"),
+                "打开画图",
+                Some("好，打开画图这就画。")
+            ),
+            "打开画板帮我画个太阳"
+        );
+
+        let from_voice = resolve_continuation_goal(
+            None,
+            "打开画图准备画笑脸",
+            Some("好，打开画图这就画个笑脸。"),
+        );
+        assert!(from_voice.contains("打开画图准备画笑脸"));
+        assert!(from_voice.contains("画个笑脸"));
+        assert!(!from_voice.contains("继续完成用户的语音指令"));
+
+        let replaced_generic = resolve_continuation_goal(
+            Some("继续完成用户的语音指令"),
+            "在QQ音乐搜索晴天",
+            None,
+        );
+        assert_eq!(replaced_generic, "在QQ音乐搜索晴天");
+
+        let replaced_ellipsis = resolve_continuation_goal(Some("…"), "打开画图", Some("…"));
+        assert_eq!(replaced_ellipsis, "打开画图");
+    }
+
+    #[test]
+    fn batch_needs_visual_verification_only_for_non_high_risk_interactive_gui() {
+        // Non-interactive / zero-overhead batches MUST return false
+        let zero_cost_cases = vec![
+            sample_batch(vec![], RiskLevel::Safe),
+            sample_batch(
+                vec![DesktopAction::MediaControl {
+                    command: MediaCommand::PlayPause,
+                    target_app: None,
+                }],
+                RiskLevel::Safe,
+            ),
+            sample_batch(vec![DesktopAction::Wait { ms: 200 }], RiskLevel::Safe),
+            sample_batch(
+                vec![DesktopAction::Annotate {
+                    command: OverlayCommand::HighlightBox {
+                        id: "h1".into(),
+                        rect: ScreenRect {
+                            x: 10,
+                            y: 10,
+                            width: 100,
+                            height: 40,
+                        },
+                        label: None,
+                        tone: OverlayTone::Guide,
+                        duration_ms: Some(1500),
+                    },
+                }],
+                RiskLevel::Safe,
+            ),
+            sample_batch(
+                vec![DesktopAction::MoveMouse {
+                    to: ScreenPoint { x: 200, y: 200 },
+                    duration_ms: 150,
+                }],
+                RiskLevel::Safe,
+            ),
+            sample_batch(
+                vec![DesktopAction::LaunchApp {
+                    name: "chrome".into(),
+                    args: vec![],
+                }],
+                RiskLevel::Safe,
+            ),
+            sample_batch(
+                vec![DesktopAction::OpenUrl {
+                    url: "https://example.com".into(),
+                }],
+                RiskLevel::Safe,
+            ),
+            sample_batch(
+                vec![DesktopAction::FocusWindow {
+                    title_contains: "设置".into(),
+                }],
+                RiskLevel::Safe,
+            ),
+            // HighRisk interactive click MUST return false
+            sample_batch(
+                vec![DesktopAction::Click {
+                    at: ScreenPoint { x: 300, y: 300 },
+                    button: MouseButton::Left,
+                    double: false,
+                }],
+                RiskLevel::HighRisk,
+            ),
+        ];
+
+        for batch in zero_cost_cases {
+            assert!(
+                !batch_needs_visual_verification(&batch),
+                "expected zero-overhead skip for {:?}",
+                batch.actions
+            );
+        }
+
+        // Interactive GUI batches MUST return true
+        let interactive_cases = vec![
+            DesktopAction::Click {
+                at: ScreenPoint { x: 100, y: 100 },
+                button: MouseButton::Left,
+                double: false,
+            },
+            DesktopAction::Drag {
+                from: ScreenPoint { x: 10, y: 10 },
+                to: ScreenPoint { x: 80, y: 80 },
+                button: MouseButton::Left,
+                duration_ms: 200,
+            },
+            DesktopAction::DrawPath {
+                points: vec![
+                    ScreenPoint { x: 10, y: 10 },
+                    ScreenPoint { x: 50, y: 50 },
+                ],
+                button: MouseButton::Left,
+                duration_ms: 300,
+            },
+            DesktopAction::TypeText {
+                text: "hello".into(),
+                press_enter: true,
+            },
+            DesktopAction::Scroll {
+                at: None,
+                delta_x: 0,
+                delta_y: -240,
+            },
+            DesktopAction::Hotkey {
+                keys: vec!["Ctrl".into(), "S".into()],
+            },
+        ];
+
+        for act in interactive_cases {
+            let batch = sample_batch(vec![act], RiskLevel::Safe);
+            assert!(batch_needs_visual_verification(&batch));
+        }
+
+        // CRITICAL SAFETY: user-approved Tier-1 High-Risk confirmation batches (even when model
+        // sent `risk_hint: Safe`) MUST NEVER trigger post-action visual verification or auto-retry!
+        let approved_payment_click = sample_batch(
+            vec![DesktopAction::Click {
+                at: ScreenPoint { x: 600, y: 400 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+            RiskLevel::Safe,
+        );
+        assert!(should_run_post_action_verification(
+            &approved_payment_click,
+            false,
+            1
+        ));
+        assert!(!should_run_post_action_verification(
+            &approved_payment_click,
+            true,
+            1
+        ));
+        assert!(!should_run_post_action_verification(
+            &approved_payment_click,
+            false,
+            0
+        ));
+    }
+
+    #[test]
+    fn evaluate_post_action_verification_covers_happy_unchanged_and_popup_cases() {
+        let fp_dark = solid_fingerprint([30, 32, 38]);
+        let fp_bright = solid_fingerprint([220, 224, 230]);
+
+        let click_batch = sample_batch(
+            vec![DesktopAction::Click {
+                at: ScreenPoint { x: 400, y: 300 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+            RiskLevel::Safe,
+        );
+
+        // 1. Happy path: same window title, pixels changed visibly -> Succeeded
+        let pre = PostActionCheckpoint {
+            fingerprint: fp_dark.clone(),
+            foreground_title: "Google Chrome".into(),
+        };
+        let post_changed = PostActionCheckpoint {
+            fingerprint: fp_bright.clone(),
+            foreground_title: "Google Chrome".into(),
+        };
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_changed, &click_batch),
+            VerificationOutcome::Succeeded
+        );
+
+        // 2. Happy path: legitimate window navigation to another app -> Succeeded
+        let post_nav = PostActionCheckpoint {
+            fingerprint: fp_dark.clone(),
+            foreground_title: "设置 - 显示".into(),
+        };
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_nav, &click_batch),
+            VerificationOutcome::Succeeded
+        );
+
+        // 3. Unchanged: same title + identical fingerprint -> NoVisibleChange
+        let post_same = PostActionCheckpoint {
+            fingerprint: fp_dark.clone(),
+            foreground_title: "Google Chrome".into(),
+        };
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_same, &click_batch),
+            VerificationOutcome::NoVisibleChange
+        );
+
+        // 4. Popup obstruction (Chinese & English signals) -> ObstructedByPopup
+        let post_popup_zh = PostActionCheckpoint {
+            fingerprint: fp_bright.clone(),
+            foreground_title: "发现新版本更新提示".into(),
+        };
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_popup_zh, &click_batch),
+            VerificationOutcome::ObstructedByPopup {
+                popup_title: "发现新版本更新提示".into()
+            }
+        );
+
+        let post_popup_en = PostActionCheckpoint {
+            fingerprint: fp_bright.clone(),
+            foreground_title: "Software Update Alert".into(),
+        };
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_popup_en, &click_batch),
+            VerificationOutcome::ObstructedByPopup {
+                popup_title: "Software Update Alert".into()
+            }
+        );
+
+        // 5. Explicitly targeting an update window OR launching an app -> NOT treated as popup
+        let mut target_update_batch = click_batch.clone();
+        target_update_batch.target_window_title = Some("更新".into());
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_popup_zh, &target_update_batch),
+            VerificationOutcome::Succeeded
+        );
+
+        let launch_and_click = sample_batch(
+            vec![
+                DesktopAction::LaunchApp {
+                    name: "updater".into(),
+                    args: vec![],
+                },
+                DesktopAction::Click {
+                    at: ScreenPoint { x: 400, y: 300 },
+                    button: MouseButton::Left,
+                    double: false,
+                },
+            ],
+            RiskLevel::Safe,
+        );
+        assert_eq!(
+            evaluate_post_action_verification(&pre, &post_popup_zh, &launch_and_click),
+            VerificationOutcome::Succeeded
+        );
+    }
+
+    #[test]
+    fn build_verification_retry_prompt_merges_continue_after_into_single_prompt() {
+        assert_eq!(MAX_VERIFY_RETRIES, 2);
+        assert_eq!(POST_ACTION_SETTLE_MS, 160);
+
+        let p_no_change = build_verification_retry_prompt(
+            "搜索周杰伦",
+            "点击搜索框",
+            &VerificationOutcome::NoVisibleChange,
+            false,
+        );
+        assert!(p_no_change.contains("点击搜索框"));
+        assert!(p_no_change.contains("搜索周杰伦"));
+        assert!(p_no_change.contains("没有变化"));
+
+        let p_no_change_cont = build_verification_retry_prompt(
+            "在QQ音乐播放晴天",
+            "点击搜索结果",
+            &VerificationOutcome::NoVisibleChange,
+            true,
+        );
+        assert!(p_no_change_cont.contains("点击搜索结果"));
+        assert!(p_no_change_cont.contains("继续完成任务"));
+        assert!(p_no_change_cont.contains("在QQ音乐播放晴天"));
+
+        let p_popup = build_verification_retry_prompt(
+            "提交表单",
+            "点击提交",
+            &VerificationOutcome::ObstructedByPopup {
+                popup_title: "广告升级弹窗".into(),
+            },
+            true,
+        );
+        assert!(p_popup.contains("广告升级弹窗"));
+        assert!(p_popup.contains("先关闭或妥善处理该弹窗"));
+        assert!(p_popup.contains("继续完成任务：提交表单"));
+    }
+
+    #[test]
+    fn approval_clears_stale_emergency_stop_and_disarms_ai_acting_during_settle() {
+        let safety = SafetyController::new();
+        // Simulate stale mouse-movement emergency stop triggered before user clicked 允许一次.
+        safety.set_awaiting_confirm(true);
+        safety.set_ai_acting(true);
+        safety.trigger_abort();
+        assert!(safety.is_aborted());
+        assert!(safety.is_awaiting_confirm());
+
+        prepare_safety_for_approval(&safety);
+
+        assert!(!safety.is_aborted(), "stale abort must be cleared on approval");
+        assert!(
+            !safety.is_awaiting_confirm(),
+            "awaiting_confirm must clear immediately on approval"
+        );
+        assert!(
+            !safety.is_ai_acting(),
+            "ai_acting must stay false during card collapse & focus settle so post-click mouse drift never false-stops"
+        );
+
+        // Settle completes cleanly when no fresh emergency stop arrives.
+        assert!(sleep_abortable_ms(20, &safety));
+
+        // Fresh emergency stop AFTER approval MUST still abort settle immediately!
+        safety.trigger_abort();
+        assert!(!sleep_abortable_ms(60, &safety));
+    }
+
+    #[test]
+    fn take_pending_approval_is_at_most_once_and_validates_request_id() {
+        let batch = sample_batch(
+            vec![DesktopAction::Wait { ms: 5 }],
+            RiskLevel::HighRisk,
+        );
+        let entry = PendingApprovalEntry {
+            request: DangerConfirmationRequest {
+                request_id: "req-123".into(),
+                summary: "确认删除文件".into(),
+                matched_rule: "keyword:删除".into(),
+                target_rect: None,
+                timestamp_ms: 1,
+            },
+            batch,
+            target_hwnd: Some(0x1234),
+            target_title: Some("文件资源管理器".into()),
+            turn_gen: 7,
+            step_count: 1,
+        };
+        let slot = Mutex::new(Some(entry));
+
+        // Wrong request_id MUST NOT consume the staged entry.
+        assert!(take_pending_approval(&slot, Some("req-stale")).is_none());
+        assert!(slot.lock().unwrap().is_some());
+
+        // Matching request_id consumes it cleanly once.
+        let plan = take_pending_approval(&slot, Some("req-123")).expect("approved plan");
+        assert_eq!(plan.target_hwnd, Some(0x1234));
+        assert_eq!(plan.target_title.as_deref(), Some("文件资源管理器"));
+        assert_eq!(plan.turn_gen, 7);
+        assert_eq!(plan.step_count, 1);
+
+        // Double-click or simultaneous Ctrl+Shift+Y MUST NOT execute twice.
+        assert!(take_pending_approval(&slot, Some("req-123")).is_none());
+        assert!(take_pending_approval(&slot, None).is_none());
+    }
+
+    #[test]
+    fn reconcile_approved_target_window_prevents_false_focus_abort_after_restore() {
+        let mut batch = sample_batch(
+            vec![DesktopAction::Click {
+                at: ScreenPoint { x: 420, y: 310 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+            RiskLevel::HighRisk,
+        );
+        batch.target_window_title = Some("收银台".into());
+
+        // If foreground is still Skydive's own window, NEVER overwrite target_window_title!
+        reconcile_approved_target_window(
+            &mut batch,
+            "Antigravity Skydive",
+            true,
+            Some("Google Chrome"),
+        );
+        assert_eq!(batch.target_window_title.as_deref(), Some("收银台"));
+
+        // Once the real saved browser window is restored to foreground, reconcile mismatched
+        // dialog alias ("收银台") to the real Win32 title ("支付宝 - Google Chrome") so
+        // execute_approved_batch succeeds while still guarding against mid-batch popups.
+        reconcile_approved_target_window(
+            &mut batch,
+            "支付宝 - Google Chrome",
+            false,
+            Some("支付宝 - Google Chrome"),
+        );
+        assert_eq!(
+            batch.target_window_title.as_deref(),
+            Some("支付宝 - Google Chrome")
+        );
+    }
+
+    #[test]
+    fn brain_status_idle_never_clobbers_awaiting_confirm_or_acting() {
+        assert!(should_preserve_agent_state_on_brain_status(
+            AgentState::AwaitingConfirm,
+            AgentState::Idle,
+            true,
+            false
+        ));
+        assert!(should_preserve_agent_state_on_brain_status(
+            AgentState::Acting,
+            AgentState::Idle,
+            false,
+            true
+        ));
+        assert!(!should_preserve_agent_state_on_brain_status(
+            AgentState::Thinking,
+            AgentState::Idle,
+            false,
+            false
+        ));
+        assert!(!should_preserve_agent_state_on_brain_status(
+            AgentState::AwaitingConfirm,
+            AgentState::Stopped,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn execute_approved_batch_runs_high_risk_batch_off_thread_and_never_reprompts() {
+        let safety = SafetyController::new();
+        // Simulate stale mouse emergency stop before clicking 允许一次.
+        safety.set_awaiting_confirm(true);
+        safety.trigger_abort();
+        prepare_safety_for_approval(&safety);
+
+        let batch = ActionBatch {
+            batch_id: "approved-high-risk".into(),
+            intent: "确认删除临时测试项".into(),
+            target_window_title: None,
+            risk_hint: RiskLevel::HighRisk,
+            continue_after: false,
+            actions: vec![
+                DesktopAction::Annotate {
+                    command: OverlayCommand::Clear {
+                        id: Some("danger-confirm-box".into()),
+                    },
+                },
+                DesktopAction::Wait { ms: 5 },
+            ],
+        };
+
+        // v2.3 safety rule: approved High-Risk batches NEVER trigger post-action auto-retry.
+        assert!(!should_run_post_action_verification(&batch, true, 1));
+
+        // Execute off the caller thread (mirroring tokio::task::spawn_blocking).
+        let safety_bg = safety.clone();
+        let batch_bg = batch.clone();
+        let handle = std::thread::spawn(move || {
+            let mut overlay_count = 0usize;
+            let res = execute_approved_batch(
+                &batch_bg,
+                &safety_bg,
+                |_, _, _| {},
+                |_| overlay_count += 1,
+            );
+            (res, overlay_count)
+        });
+
+        let (res, overlay_count) = handle.join().expect("approved worker should not panic");
+        assert!(res.is_ok(), "approved high-risk batch must execute cleanly: {res:?}");
+        assert_eq!(overlay_count, 1);
+        assert!(!safety.is_ai_acting());
+    }
+}
