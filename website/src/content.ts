@@ -182,7 +182,7 @@ export const COPY: Record<Lang, CopyBundle> = {
     },
     langSwitchLabel: '切换界面语言',
     hero: {
-      title: '动口即控，用语音直接操控电脑',
+      title: '开口即达，桌面随心而动',
       subtitle:
         '喊一声 sky 开口说话，凌空（Skye）就能看懂屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。',
       cta: '下载 Windows 安装包',
@@ -496,7 +496,7 @@ export const COPY: Record<Lang, CopyBundle> = {
     },
     langSwitchLabel: 'Switch interface language',
     hero: {
-      title: 'Just speak. Control your PC by voice.',
+      title: 'Speak once. Your desktop moves with you.',
       subtitle:
         'Say "sky" and speak naturally. Skye reads your Windows screen to click, type, and run apps for you, with a 1ms mouse-move stop anytime.',
       cta: 'Download for Windows',
