@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use skydive_protocol::{
-    ActionBatch, AgentState, BrainProvider, OverlayCommand, ScreenFrameSummary, SkydiveConfig,
+    ActionBatch, AgentState, BrainProvider, DesktopAction, OverlayCommand, ScreenFrameSummary,
+    SkydiveConfig,
 };
 use thiserror::Error;
 
@@ -65,6 +66,21 @@ pub enum BrainEvent {
     Overlay(OverlayCommand),
     /// Multi-step desktop action batch ready for `skydive-input` (always passes local safety guard).
     ExecuteBatch(ActionBatch),
+    /// Single safe desktop action emitted incrementally during `<skydive_plan>` streaming
+    /// for confirmed multi-action batches so execution begins before the full JSON finishes.
+    StreamedAction {
+        batch_id: String,
+        intent: String,
+        target_window_title: Option<String>,
+        action: DesktopAction,
+        is_first: bool,
+    },
+    /// Sentinel signaling that all incrementally streamed actions for `batch_id` have been emitted.
+    StreamedBatchEnd {
+        batch_id: String,
+        intent: String,
+        continue_after: bool,
+    },
     /// Automatic caption size adjustment directive ("字大一点 / 超大 / super big").
     ResizeCaption(CaptionScaleDirective),
     /// Agent lifecycle state update driving the Siri glass orb animation.

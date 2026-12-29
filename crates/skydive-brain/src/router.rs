@@ -723,7 +723,7 @@ pub fn route_turn(input: &BrainTurnInput, cfg: &SkydiveConfig) -> IntentRoute {
     let target_model_id = match model_tier {
         ModelTier::Fast => {
             if cfg.agy_fast_model.trim().is_empty() {
-                "claude-sonnet-5-5-low".to_string()
+                "gemini-4-hydrogen-low".to_string()
             } else {
                 cfg.agy_fast_model.clone()
             }

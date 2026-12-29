@@ -622,7 +622,7 @@ impl Default for SkydiveConfig {
         Self {
             mode: AgentMode::Guide,
             brain_provider: BrainProvider::AntigravityAcp,
-            agy_fast_model: "claude-sonnet-5-5-low".to_string(),
+            agy_fast_model: "gemini-4-hydrogen-low".to_string(),
             agy_deep_model: "gemini-4-neon-high".to_string(),
             domestic_vendor: DomesticVendor::QwenOmniRealtime,
             domestic_api_key: String::new(),
@@ -874,9 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn skydive_config_default_uses_gemini_helium_low_fast_model() {
+    fn skydive_config_default_uses_gemini_4_hydrogen_low_fast_model() {
         let cfg = SkydiveConfig::default();
-        assert_eq!(cfg.agy_fast_model, "claude-sonnet-5-5-low");
+        assert_eq!(cfg.agy_fast_model, "gemini-4-hydrogen-low");
         assert_eq!(cfg.agy_deep_model, "gemini-4-neon-high");
         assert_eq!(cfg.ptt_hotkey, PttHotkeySpec::right_alt());
         assert!(cfg.wake_word_enabled);

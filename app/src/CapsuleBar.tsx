@@ -56,7 +56,16 @@ export function CapsuleBar() {
   const dismissedTextRef = useRef<string | null>(null);
   const dragOriginRef = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
   const resizeDragRef = useRef<{ startY: number; startFont: number } | null>(null);
+  const lastSentBoundsRef = useRef<{ width: number; height: number } | null>(null);
+  const streamingCapWRef = useRef<number>(0);
+  const streamingCapHRef = useRef<number>(0);
+  const captionStreamingRef = useRef<boolean>(false);
   captionTextRef.current = captionText;
+
+  const setStreamingFlag = useCallback((streaming: boolean) => {
+    captionStreamingRef.current = streaming;
+    setCaptionStreaming(streaming);
+  }, []);
 
   // Dynamically compute exact transparent window bounds anchored to top-center orb
   // so the glass orb NEVER jumps a single pixel while captions, notices, or panels open!
@@ -64,6 +73,7 @@ export function CapsuleBar() {
     (opts: {
       nextPanel: PanelMode;
       nextCaption: string;
+      isCaptionStreaming: boolean;
       nextFontPx: number;
       hasConfirm: boolean;
       isHandsFree: boolean;
@@ -100,12 +110,25 @@ export function CapsuleBar() {
         height += noticeH + 8;
       }
 
-      if (hasCaption) {
+      if (!hasCaption) {
+        streamingCapWRef.current = 0;
+        streamingCapHRef.current = 0;
+      } else {
         const estChars = Math.min(opts.nextCaption.length, 32);
-        const capW = Math.max(
+        const rawCapW = Math.max(
           300,
           Math.min(780, estChars * opts.nextFontPx * 1.05 + 150),
         );
+        // While streaming, quantize width into stable tiers (420 / 600 / 780 px) and grow
+        // monotonically so the crystal orb and glass caption never jitter horizontally!
+        let capW = rawCapW;
+        if (opts.isCaptionStreaming) {
+          const bucketW = rawCapW <= 420 ? 420 : rawCapW <= 600 ? 600 : 780;
+          capW = Math.max(streamingCapWRef.current, bucketW);
+          streamingCapWRef.current = capW;
+        } else if (streamingCapWRef.current > 0) {
+          capW = Math.max(streamingCapWRef.current, rawCapW);
+        }
         const lines = Math.max(
           1,
           Math.ceil(
@@ -113,7 +136,13 @@ export function CapsuleBar() {
               Math.max(180, capW - 120),
           ),
         );
-        const capH = Math.ceil(lines * opts.nextFontPx * 1.48 + 30);
+        let capH = Math.ceil(lines * opts.nextFontPx * 1.48 + 30);
+        if (opts.isCaptionStreaming) {
+          capH = Math.max(streamingCapHRef.current, capH);
+          streamingCapHRef.current = capH;
+        } else if (streamingCapHRef.current > 0) {
+          capH = Math.max(streamingCapHRef.current, capH);
+        }
         width = Math.max(width, capW + 48);
         height += capH + 16;
       }
@@ -135,12 +164,21 @@ export function CapsuleBar() {
         height += settingsH;
       }
 
-      invoke('set_widget_bounds', { width, height }).catch(() => {});
+      const roundedW = Math.round(width);
+      const roundedH = Math.round(height);
+      const prev = lastSentBoundsRef.current;
+      if (prev && prev.width === roundedW && prev.height === roundedH) {
+        return;
+      }
+      lastSentBoundsRef.current = { width: roundedW, height: roundedH };
+      invoke('set_widget_bounds', { width: roundedW, height: roundedH }).catch(() => {});
     },
     [],
   );
 
   const applyCaptionScale = useCallback((directive: CaptionScaleDirective) => {
+    streamingCapWRef.current = 0;
+    streamingCapHRef.current = 0;
     setCaptionClosing(false);
     setCaptionActivityTick((n) => n + 1);
     switch (directive) {
@@ -183,6 +221,10 @@ export function CapsuleBar() {
         if (trimmedSub !== dismissedTextRef.current) {
           dismissedTextRef.current = null;
           if (next.subtitle !== captionTextRef.current) {
+            if (!captionStreamingRef.current) {
+              streamingCapWRef.current = 0;
+              streamingCapHRef.current = 0;
+            }
             setCaptionClosing(false);
             setCaptionText(next.subtitle);
             setCaptionActivityTick((n) => n + 1);
@@ -193,7 +235,7 @@ export function CapsuleBar() {
         dismissedTextRef.current = null;
       }
       if (next.state !== 'thinking' && next.state !== 'acting' && next.state !== 'guiding') {
-        setCaptionStreaming(false);
+        setStreamingFlag(false);
       }
       if (next.state !== 'listening' && voiceLevelRef.current !== 0) {
         voiceLevelRef.current = 0;
@@ -231,7 +273,7 @@ export function CapsuleBar() {
           if (payload.length > 0) {
             dismissedTextRef.current = null;
             setCaptionClosing(false);
-            setCaptionStreaming(true);
+            setStreamingFlag(true);
             setCaptionText((prev) => prev + payload);
             setCaptionActivityTick((n) => n + 1);
           }
@@ -239,6 +281,14 @@ export function CapsuleBar() {
         }
         if (payload.reset) {
           const nextText = payload.text ?? '';
+          if (
+            nextText.trim().length === 0 ||
+            !payload.done ||
+            !captionStreamingRef.current
+          ) {
+            streamingCapWRef.current = 0;
+            streamingCapHRef.current = 0;
+          }
           dismissedTextRef.current = null;
           setCaptionClosing(false);
           setCaptionText(nextText);
@@ -251,7 +301,7 @@ export function CapsuleBar() {
           setCaptionText((prev) => prev + payload.text);
           setCaptionActivityTick((n) => n + 1);
         }
-        setCaptionStreaming(!payload.done);
+        setStreamingFlag(!payload.done);
       },
     );
 
@@ -272,7 +322,7 @@ export function CapsuleBar() {
       unlistenCaptionDelta.then((u) => u());
       unlistenCaptionScale.then((u) => u());
     };
-  }, [applyCaptionScale]);
+  }, [applyCaptionScale, setStreamingFlag]);
 
   const state = snap?.state ?? 'idle';
   const listening = state === 'listening';
@@ -316,6 +366,7 @@ export function CapsuleBar() {
     syncWindowBounds({
       nextPanel: panel,
       nextCaption: visibleCaption,
+      isCaptionStreaming: captionStreaming,
       nextFontPx: captionFontPx,
       hasConfirm: hasPendingConfirmation,
       isHandsFree,
@@ -329,6 +380,7 @@ export function CapsuleBar() {
   }, [
     panel,
     visibleCaption,
+    captionStreaming,
     captionFontPx,
     hasPendingConfirmation,
     isHandsFree,
@@ -342,6 +394,8 @@ export function CapsuleBar() {
   ]);
 
   const adjustFontSize = (delta: number) => {
+    streamingCapWRef.current = 0;
+    streamingCapHRef.current = 0;
     setCaptionClosing(false);
     setCaptionActivityTick((n) => n + 1);
     setCaptionFontPx((cur) => Math.max(MIN_FONT, Math.min(MAX_FONT, cur + delta)));
@@ -351,6 +405,8 @@ export function CapsuleBar() {
   const startCaptionResize = (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    streamingCapWRef.current = 0;
+    streamingCapHRef.current = 0;
     setIsResizingCaption(true);
     setCaptionClosing(false);
     resizeDragRef.current = { startY: e.screenY, startFont: captionFontPx };
@@ -400,12 +456,14 @@ export function CapsuleBar() {
     if (trimmed.length > 0) {
       dismissedTextRef.current = trimmed;
     }
+    streamingCapWRef.current = 0;
+    streamingCapHRef.current = 0;
     setCaptionClosing(false);
     setCaptionText('');
-    setCaptionStreaming(false);
+    setStreamingFlag(false);
     setIsHoveringCaption(false);
     invoke('clear_caption').catch(() => {});
-  }, [captionText]);
+  }, [captionText, setStreamingFlag]);
 
   const handleToggleMicMute = useCallback(async () => {
     const nextMuted = !micMuted;
@@ -437,16 +495,18 @@ export function CapsuleBar() {
 
   const handleResetConversation = useCallback(async () => {
     dismissedTextRef.current = null;
+    streamingCapWRef.current = 0;
+    streamingCapHRef.current = 0;
     try {
       await invoke('reset_conversation_memory');
-      setCaptionStreaming(false);
+      setStreamingFlag(false);
       setCaptionText('已开启新对话');
       setPanel('none');
     } catch (err) {
-      setCaptionStreaming(false);
+      setStreamingFlag(false);
       setCaptionText(`开启新对话失败：${String(err)}`);
     }
-  }, []);
+  }, [setStreamingFlag]);
 
   const toggleVoiceListening = useCallback(async () => {
     dismissedTextRef.current = null;
@@ -456,6 +516,8 @@ export function CapsuleBar() {
         setPanel('none');
       }
     } catch (err) {
+      streamingCapWRef.current = 0;
+      streamingCapHRef.current = 0;
       setCaptionText(`麦克风开启失败：${String(err)}`);
     }
   }, []);
@@ -557,9 +619,11 @@ export function CapsuleBar() {
         if (trimmed.length > 0) {
           dismissedTextRef.current = trimmed;
         }
+        streamingCapWRef.current = 0;
+        streamingCapHRef.current = 0;
         setCaptionText('');
         setCaptionClosing(false);
-        setCaptionStreaming(false);
+        setStreamingFlag(false);
         setIsHoveringCaption(false);
         invoke('clear_caption').catch(() => {});
       }, CAPTION_FADE_OUT_MS);
@@ -571,7 +635,7 @@ export function CapsuleBar() {
         window.clearTimeout(fadeTimer);
       }
     };
-  }, [canAutoHideCaption, captionText, captionFontPx, captionActivityTick]);
+  }, [canAutoHideCaption, captionText, captionFontPx, captionActivityTick, setStreamingFlag]);
 
   const orbTitle = listening
     ? '正在聆听 · 点击光球结束说话并发送'

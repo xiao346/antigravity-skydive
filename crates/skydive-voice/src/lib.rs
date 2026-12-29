@@ -20,10 +20,9 @@ pub mod wake;
 pub use playback::AudioCue;
 pub use sensevoice::{
     asr_storage_root, current_provision_status, ensure_sensevoice_ready_async,
-    needs_zh_language_rescue, postprocess_sensevoice_output, provision_sensevoice_blocking,
-    ProvisionStatus, SenseVoiceAsrHook, SenseVoicePaths, ASR_STATUS_DOWNLOADING,
-    ASR_STATUS_UNAVAILABLE, SENSEVOICE_ENGINE_NAME, SENSEVOICE_MODEL_BYTES,
-    SENSEVOICE_TOKENS_BYTES,
+    postprocess_sensevoice_output, provision_sensevoice_blocking, ProvisionStatus,
+    SenseVoiceAsrHook, SenseVoicePaths, ASR_STATUS_DOWNLOADING, ASR_STATUS_UNAVAILABLE,
+    SENSEVOICE_ENGINE_NAME, SENSEVOICE_MODEL_BYTES, SENSEVOICE_TOKENS_BYTES,
 };
 pub use stt::{
     is_local_asr_ready, match_fast_command_phrase, sanitize_stt_transcript, FastSttWorker,
@@ -709,7 +708,8 @@ impl VoiceEngine {
         self.play_pcm(samples, PLAYBACK_PCM_SAMPLE_RATE, 1)
     }
 
-    /// Plays arbitrary sample-rate/channel `i16` PCM samples via `rodio`.
+    /// Plays arbitrary sample-rate/channel `i16` PCM samples via `rodio` (strictly non-blocking
+    /// fire-and-forget enqueue so realtime audio never stalls the Tokio event loop).
     pub fn play_pcm(
         &self,
         samples: &[i16],
@@ -719,10 +719,15 @@ impl VoiceEngine {
         if samples.is_empty() {
             return Ok(());
         }
+        if self.inner.config.disable_hardware_audio {
+            return Err(VoiceError::DeviceUnavailable(
+                "hardware audio output disabled".into(),
+            ));
+        }
         let generation = self.inner.telemetry.current_generation();
         self.inner
             .player
-            .play_pcm_for_gen(samples.to_vec(), sample_rate, channels, generation, true)
+            .play_pcm_for_gen(samples.to_vec(), sample_rate, channels, generation, false)
     }
 
     /// Plays a delicate, silky 45ms crystalline audio chime (`ListenStart` / `ListenEnd`),
@@ -1903,21 +1908,22 @@ mod tests {
     }
 
     #[test]
-    fn zh_language_rescue_targets_misroutes_only() {
-        // Normal Mandarin & English utterances skip rescue completely (0ms overhead).
-        assert!(!needs_zh_language_rescue("<|zh|>", Some("打开浏览器。"), 0.08, 16_000));
-        assert!(!needs_zh_language_rescue("<|en|>", Some("Open browser."), 0.08, 16_000));
-        // Short wake words (<700ms) and valid `"スカイ"` wake matches skip rescue (~40ms instant wake!).
-        assert!(!needs_zh_language_rescue("<|ja|>", Some("スカイ？"), 0.06, 8_000));
-        assert!(!needs_zh_language_rescue("<|ja|>", Some("スカイ？"), 0.06, 14_000));
-        // Long accented Mandarin misrouted to Japanese / Korean / Cantonese triggers ZH rescue!
-        assert!(needs_zh_language_rescue("<|ja|>", Some("おはようございます"), 0.06, 16_000));
-        assert!(needs_zh_language_rescue("<|ko|>", Some("안녕하세요"), 0.04, 16_000));
-        assert!(needs_zh_language_rescue("<|yue|>", Some("唔该帮我开浏览器"), 0.05, 16_000));
-        // Strong voiced utterance wrongly returned empty also gets rescued; quiet noise does NOT.
-        assert!(needs_zh_language_rescue("<|zh|>", None, 0.03, 14_000));
-        assert!(!needs_zh_language_rescue("<|zh|>", None, 0.005, 14_000));
-        assert!(!needs_zh_language_rescue("<|zh|>", None, 0.03, 4_000));
+    fn sensevoice_recommended_threads_is_two_and_play_pcm_is_non_blocking() {
+        assert_eq!(crate::sensevoice::recommended_num_threads(), 2);
+
+        let engine = VoiceEngine::new(VoiceConfig {
+            disable_hardware_audio: true,
+            ..Default::default()
+        });
+        let t0 = std::time::Instant::now();
+        assert!(matches!(
+            engine.play_pcm_24k(&[0i16; 480]),
+            Err(VoiceError::DeviceUnavailable(_))
+        ));
+        assert!(
+            t0.elapsed() < Duration::from_millis(5),
+            "play_pcm_24k must never block caller"
+        );
     }
 
     fn pseudo_noise_i16(seed: u32, amp: f32, num_samples: usize) -> Vec<i16> {

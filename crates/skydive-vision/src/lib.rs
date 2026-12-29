@@ -21,7 +21,8 @@ pub use uia::{UiTreeSnapshot, UiaExtractionConfig};
 use capture::NativeCaptureSession;
 use display::primary_display_info;
 use skydive_protocol::{now_ms, DisplayInfo, ScreenFrameSummary, ScreenPoint, UiElementNode};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uia::NativeUiaWorker;
 
@@ -82,6 +83,7 @@ pub struct WindowsVisionBackend {
     capture: NativeCaptureSession,
     uia: NativeUiaWorker,
     last_fingerprint: Mutex<Option<(u64, FrameFingerprint)>>,
+    last_frame: Mutex<Option<(Instant, Arc<CapturedFrame>)>>,
     last_elements: Mutex<Vec<UiElementNode>>,
 }
 
@@ -105,6 +107,7 @@ impl WindowsVisionBackend {
             capture: NativeCaptureSession::new(),
             uia: NativeUiaWorker::new(),
             last_fingerprint: Mutex::new(None),
+            last_frame: Mutex::new(None),
             last_elements: Mutex::new(Vec::new()),
         }
     }
@@ -113,11 +116,48 @@ impl WindowsVisionBackend {
         &self.config
     }
 
+    fn cache_captured_frame(&self, frame: Arc<CapturedFrame>) {
+        if let Ok(mut guard) = self.last_frame.lock() {
+            *guard = Some((Instant::now(), frame));
+        }
+    }
+
+    /// Captures a live primary-monitor frame wrapped in `Arc<CapturedFrame>` and updates
+    /// the zero-copy recent-frame cache.
+    fn capture_screen_frame_arc(&self) -> Result<Arc<CapturedFrame>, VisionError> {
+        let frame = self
+            .capture
+            .capture_primary(self.config.prefer_wgc, self.config.capture_cursor)?;
+        let arc = Arc::new(frame);
+        self.cache_captured_frame(Arc::clone(&arc));
+        Ok(arc)
+    }
+
     /// Capture a live physical-pixel RGBA frame from the primary monitor
     /// (WGC with native monitor DXGI adapter binding, falling back automatically to GDI BitBlt).
     pub fn capture_screen_frame(&self) -> Result<CapturedFrame, VisionError> {
-        self.capture
-            .capture_primary(self.config.prefer_wgc, self.config.capture_cursor)
+        let frame = self
+            .capture
+            .capture_primary(self.config.prefer_wgc, self.config.capture_cursor)?;
+        self.cache_captured_frame(Arc::new(frame.clone()));
+        Ok(frame)
+    }
+
+    /// Returns a zero-copy `Arc<CapturedFrame>` of the most recently captured primary monitor
+    /// frame if it was captured within `max_age_ms` milliseconds, letting pre-action
+    /// verification checkpoints compute both global and local-patch fingerprints in ~0.02ms
+    /// without triggering a redundant WGC capture.
+    pub fn recent_captured_frame_if_fresh(
+        &self,
+        max_age_ms: u64,
+    ) -> Option<std::sync::Arc<CapturedFrame>> {
+        let guard = self.last_frame.lock().ok()?;
+        let (captured_at, frame) = guard.as_ref()?;
+        if captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
+            Some(Arc::clone(frame))
+        } else {
+            None
+        }
     }
 
     /// Extract visible interactive controls from the current foreground window within the
@@ -205,7 +245,7 @@ impl WindowsVisionBackend {
         &self,
         base: &ScreenFrameSummary,
     ) -> Result<ScreenFrameSummary, VisionError> {
-        let frame = self.capture_screen_frame()?;
+        let frame = self.capture_screen_frame_arc()?;
         let _ = self.has_frame_changed(&frame);
         let encoded = self.render_som_image(&frame, &base.elements)?;
         Ok(ScreenFrameSummary {
@@ -231,7 +271,7 @@ impl WindowsVisionBackend {
         include_som_image: bool,
     ) -> Result<ScreenFrameSummary, VisionError> {
         if include_som_image {
-            let frame = self.capture_screen_frame()?;
+            let frame = self.capture_screen_frame_arc()?;
             let _ = self.has_frame_changed(&frame);
             self.assemble_summary(Some(&frame), ui, true)
         } else {
@@ -251,12 +291,12 @@ impl WindowsVisionBackend {
     fn capture_frame_and_ui_parallel(
         &self,
     ) -> (
-        Result<CapturedFrame, VisionError>,
+        Result<Arc<CapturedFrame>, VisionError>,
         Result<UiTreeSnapshot, VisionError>,
     ) {
         std::thread::scope(|s| {
             let ui_handle = s.spawn(|| self.extract_ui_elements());
-            let frame_res = self.capture_screen_frame();
+            let frame_res = self.capture_screen_frame_arc();
             let ui_res = ui_handle.join().unwrap_or_else(|_| {
                 Err(VisionError::UiaFailed(
                     "UIA extraction thread panicked".into(),
@@ -323,8 +363,8 @@ impl WindowsVisionBackend {
             let frame = match captured {
                 Some(f) => f,
                 None => {
-                    owned_frame = self.capture_screen_frame()?;
-                    &owned_frame
+                    owned_frame = self.capture_screen_frame_arc()?;
+                    &*owned_frame
                 }
             };
             let encoded = self.render_som_image(frame, &ui.elements)?;
@@ -813,6 +853,40 @@ mod tests {
 
         backend.reset_frame_diff();
         assert!(backend.peek_frame_changed(&f3));
+    }
+
+    #[test]
+    fn recent_captured_frame_cache_returns_zero_copy_arc_and_respects_ttl() {
+        let backend = WindowsVisionBackend::new();
+        assert!(backend.recent_captured_frame_if_fresh(1200).is_none());
+
+        let f = Arc::new(synthetic_frame(640, 360, [10, 20, 30, 255]));
+        backend.cache_captured_frame(Arc::clone(&f));
+
+        let hit = backend
+            .recent_captured_frame_if_fresh(1200)
+            .expect("expected fresh cached frame");
+        assert!(Arc::ptr_eq(&f, &hit));
+
+        // Simulate expired timestamp
+        if let Ok(mut guard) = backend.last_frame.lock() {
+            *guard = Some((
+                Instant::now() - Duration::from_millis(500),
+                Arc::clone(&f),
+            ));
+        }
+        assert!(backend.recent_captured_frame_if_fresh(100).is_none());
+        assert!(backend.recent_captured_frame_if_fresh(2000).is_some());
+    }
+
+    #[test]
+    fn uia_config_defaults_and_soft_deadline_margin_prevent_worker_thrashing() {
+        let cfg = UiaExtractionConfig::default();
+        assert_eq!(cfg.timeout_ms, 80);
+        assert_eq!(cfg.max_nodes_visited, 350);
+        assert_eq!(uia::compute_uia_soft_deadline_ms(80), 62);
+        assert_eq!(uia::compute_uia_soft_deadline_ms(20), 10);
+        assert_eq!(uia::compute_uia_soft_deadline_ms(10), 10);
     }
 
     #[cfg(windows)]

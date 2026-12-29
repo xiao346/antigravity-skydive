@@ -43,7 +43,7 @@ pub const SKYDIVE_SYSTEM_INSTRUCTION: &str = r#"你是「反重力 Skydive」Win
    - `target_window_title` 仅在必须防当前窗口误触时填，涉及系统动作/快捷键/最小化/关闭填 `null` 或省略。
 3. 自主判断：要动手→输出 `action_batch`；要教学/指在哪→只输出 `overlay_commands`；改字号→输出 `caption_scale`（`bigger`/`smaller`/`super_big`/`reset`）；纯聊天/问答（含问当前时间）直接用 1 句短话答复，不输出 `<skydive_plan>`。
 4. 安全红线：**对外发送/发布属于常规安全操作**（发消息/微信/邮件/回复/提交等一律 `"risk_hint": "safe"` 直接执行）；仅限 **支付/付款/转账**、**永久删除/清空回收站/格式化**、**注销或删除账号**、**修改密码/关机/重启电脑** 才标 `"high_risk"`。
-5. 极简输出示例（省略 null/空字段以加速生成；语音轮可附 `"heard"`）：
+5. 极简输出示例（`action_batch` 内务必按 `"intent"` → `"risk_hint"` → `"norm"`(需要时) → `"actions"` → `"continue_after"` 顺序排列以便流式提速；省略 null/空字段；语音轮可附 `"heard"`）：
 收起浏览器。
 <skydive_plan>
 {"action_batch":{"intent":"最小化浏览器","risk_hint":"safe","actions":[{"action":"hotkey","keys":["WindowMinimize"]}]}}
@@ -102,7 +102,7 @@ fn current_local_datetime_str() -> Option<String> {
 }
 
 /// Maximum number of UI Automation controls serialized into the compact text context.
-const MAX_PROMPT_ELEMENTS: usize = 80;
+pub(crate) const MAX_PROMPT_ELEMENTS: usize = 50;
 
 /// Formats a compact, token-efficient desktop UI context block from `ScreenFrameSummary`.
 pub fn format_screen_context(screen: &ScreenFrameSummary, image_attached: bool) -> String {
@@ -155,17 +155,30 @@ pub fn format_screen_context(screen: &ScreenFrameSummary, image_attached: bool) 
                 flags.push_str(" [disabled]");
             }
             let clean_name = el.name.replace('\n', " ").replace('\r', "");
-            out.push_str(&format!(
-                "[{}] {} \"{}\" @({},{},{}x{}){}\n",
-                el.som_id,
-                el.role,
-                clean_name,
-                el.rect.x,
-                el.rect.y,
-                el.rect.width,
-                el.rect.height,
-                flags
-            ));
+            // Omit @(x,y,wxH) on standard som_id-clickable controls to cut ~35% prompt tokens;
+            // keep geometry for Document/Pane/Custom/Image canvas & custom regions.
+            let keep_rect = matches!(
+                el.role.as_str(),
+                "Document" | "Pane" | "Custom" | "Image"
+            );
+            if keep_rect {
+                out.push_str(&format!(
+                    "[{}] {} \"{}\" @({},{},{}x{}){}\n",
+                    el.som_id,
+                    el.role,
+                    clean_name,
+                    el.rect.x,
+                    el.rect.y,
+                    el.rect.width,
+                    el.rect.height,
+                    flags
+                ));
+            } else {
+                out.push_str(&format!(
+                    "[{}] {} \"{}\"{}\n",
+                    el.som_id, el.role, clean_name, flags
+                ));
+            }
         }
         if screen.elements.len() > MAX_PROMPT_ELEMENTS {
             out.push_str(&format!(
@@ -253,6 +266,12 @@ pub struct StreamingReplyFilter {
 impl StreamingReplyFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` once `<skydive_plan`, fenced JSON, or raw JSON has been detected and
+    /// natural-language streaming has ended (used to flush unpunctuated TTS clauses immediately).
+    pub fn is_suppressing(&self) -> bool {
+        self.suppressing
     }
 
     /// Push a newly arrived text delta. Returns the portion safe to stream immediately to UI.
@@ -1188,6 +1207,772 @@ fn parse_desktop_action(
     }
 }
 
+/// High-risk CJK & command-pattern substrings that MUST NEVER be incrementally stream-executed.
+const STREAM_HIGH_RISK_SUBSTRINGS: &[&str] = &[
+    "支付",
+    "付款",
+    "转账",
+    "结算",
+    "下单",
+    "充值",
+    "提现",
+    "删除",
+    "清空回收站",
+    "格式化",
+    "卸载",
+    "注销",
+    "改密",
+    "修改密码",
+    "重置密码",
+    "关机",
+    "重启",
+    "关闭防火墙",
+    "注册表",
+    "confirm payment",
+    "wire transfer",
+    "rm -rf",
+    "del /f",
+    "delete account",
+    "delete permanently",
+    "drop table",
+    "drop database",
+    "git push --force",
+    "git push -f",
+    "change password",
+];
+
+/// ASCII high-risk words matched at ASCII word boundaries so benign words (`"payload"`,
+/// `"wireless"`) never false-positive while `"pay"`, `"delete"`, `"format"`, `"shutdown"`,
+/// `"reboot"` always trigger.
+const STREAM_HIGH_RISK_ASCII_WORDS: &[&str] = &[
+    "pay",
+    "payment",
+    "checkout",
+    "transfer",
+    "purchase",
+    "wire",
+    "delete",
+    "format",
+    "uninstall",
+    "shutdown",
+    "reboot",
+    "regedit",
+];
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ascii_word(lower_haystack: &str, lower_kw: &str) -> bool {
+    let kw_len = lower_kw.len();
+    if kw_len == 0 {
+        return false;
+    }
+    let bytes = lower_haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = lower_haystack[from..].find(lower_kw) {
+        let start = from + rel;
+        let end = start + kw_len;
+        let left_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Returns `true` if `text` contains any destructive, financial, account-termination,
+/// or system-critical keyword that must block incremental streaming and require full confirmation.
+pub(crate) fn contains_high_risk_keyword(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if STREAM_HIGH_RISK_SUBSTRINGS
+        .iter()
+        .any(|kw| lower.contains(&kw.to_lowercase()))
+    {
+        return true;
+    }
+    STREAM_HIGH_RISK_ASCII_WORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&lower, kw))
+}
+
+/// Per-action safety check used before emitting any incrementally streamed action.
+pub(crate) fn is_action_high_risk(action: &DesktopAction) -> bool {
+    match action {
+        DesktopAction::TypeText { text, .. } => contains_high_risk_keyword(text),
+        DesktopAction::Hotkey { keys } => {
+            let norm: Vec<String> = keys.iter().map(|k| k.trim().to_lowercase()).collect();
+            let has_shift = norm
+                .iter()
+                .any(|k| matches!(k.as_str(), "shift" | "lshift" | "rshift"));
+            let has_ctrl = norm
+                .iter()
+                .any(|k| matches!(k.as_str(), "ctrl" | "control" | "lctrl" | "rctrl"));
+            let has_alt = norm
+                .iter()
+                .any(|k| matches!(k.as_str(), "alt" | "lalt" | "ralt" | "menu"));
+            let has_delete = norm.iter().any(|k| matches!(k.as_str(), "delete" | "del"));
+            // Shift+Delete (permanent file deletion) or Ctrl+Alt+Delete.
+            (has_shift && has_delete) || (has_ctrl && has_alt && has_delete)
+        }
+        DesktopAction::LaunchApp { name, args } => {
+            contains_high_risk_keyword(name) || args.iter().any(|a| contains_high_risk_keyword(a))
+        }
+        DesktopAction::OpenUrl { url } => contains_high_risk_keyword(url),
+        _ => false,
+    }
+}
+
+fn action_references_high_risk_som(
+    item: &Value,
+    screen: Option<&ScreenFrameSummary>,
+) -> bool {
+    for key in ["som_id", "from_som_id", "to_som_id"] {
+        if let Some(sid) = parse_som_id_field(item, key) {
+            if let Some(el) = find_som_element(screen, sid) {
+                if contains_high_risk_keyword(&el.name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Single incrementally scanned safe action ready to be dispatched as `BrainEvent::StreamedAction`.
+#[derive(Debug, Clone)]
+pub struct StreamedActionEvent {
+    pub batch_id: String,
+    pub intent: String,
+    pub target_window_title: Option<String>,
+    pub action: DesktopAction,
+    pub is_first: bool,
+}
+
+/// Output produced by one incremental scan pass of [`IncrementalPlanActionScanner`].
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalScanOutput {
+    pub actions: Vec<StreamedActionEvent>,
+    /// True if streaming was halted mid-batch because a later action triggered the safety guard.
+    pub aborted_mid_stream: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StreamedBatchHeader {
+    batch_id: String,
+    intent: String,
+    target_window_title: Option<String>,
+    norm: bool,
+}
+
+#[derive(Debug)]
+struct BufferedFirstAction {
+    action: DesktopAction,
+    high_risk: bool,
+}
+
+#[derive(Debug)]
+struct ScanningElementsState {
+    header: StreamedBatchHeader,
+    cursor: usize,
+    next_index: usize,
+    buffered_first: Option<BufferedFirstAction>,
+    awaiting_comma_or_end: bool,
+}
+
+#[derive(Debug)]
+enum ScannerPhase {
+    WaitingForActionsArray,
+    ScanningElements(Box<ScanningElementsState>),
+    Completed,
+    Disabled {
+        aborted_mid_stream: bool,
+    },
+}
+
+/// Incremental `<skydive_plan>` scanner that emits safe desktop actions as soon as each
+/// top-level `{...}` element inside `"actions":[...]` (or `"steps":[...]`) completes during
+/// LLM streaming.
+///
+/// Safety guarantees:
+/// 1. Only activates when an explicit `"risk_hint": "safe"` AND an explicit non-empty
+///    `"intent"` appear BEFORE `"actions":[` (rejecting omitted/null/reordered headers as
+///    well as `"high_risk"` or `"caution"`).
+/// 2. Only activates when `intent`, `target_window_title`, and `screen.foreground_title`
+///    contain no high-risk keywords.
+/// 3. Buffers the 1st action until `,` confirms a multi-action batch (single-action batches
+///    stay 100% on normal `ExecuteBatch` at `</skydive_plan>`).
+/// 4. Checks every parsed action (and referenced `som_id` element label) for high-risk
+///    hotkeys/text/targets before emitting; if action #1 and a dangerous action #2 arrive
+///    in the same `scan()` call before anything was emitted, rolls back action #1 cleanly
+///    so the full batch goes through `ExecuteBatch` confirmation.
+#[derive(Debug)]
+pub struct IncrementalPlanActionScanner {
+    phase: ScannerPhase,
+    emitted_count: usize,
+    batch_id: Option<String>,
+    intent: Option<String>,
+}
+
+impl Default for IncrementalPlanActionScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalPlanActionScanner {
+    pub fn new() -> Self {
+        Self {
+            phase: ScannerPhase::WaitingForActionsArray,
+            emitted_count: 0,
+            batch_id: None,
+            intent: None,
+        }
+    }
+
+    /// Returns `true` once at least one `StreamedAction` has been emitted for this turn.
+    pub fn was_engaged(&self) -> bool {
+        self.emitted_count > 0
+    }
+
+    /// Number of valid actions already emitted as `StreamedAction`.
+    pub fn emitted_count(&self) -> usize {
+        self.emitted_count
+    }
+
+    /// Returns the `batch_id` used for emitted `StreamedAction` events, if engaged.
+    pub fn batch_id(&self) -> Option<&str> {
+        self.batch_id.as_deref()
+    }
+
+    /// Returns the `intent` used for emitted `StreamedAction` events, if engaged.
+    pub fn intent(&self) -> Option<&str> {
+        self.intent.as_deref()
+    }
+
+    /// Returns `true` if streaming aborted mid-batch due to a high-risk action or malformed JSON.
+    pub fn aborted_mid_stream(&self) -> bool {
+        matches!(
+            self.phase,
+            ScannerPhase::Disabled {
+                aborted_mid_stream: true
+            }
+        )
+    }
+
+    /// Incrementally scans `accumulated` and returns any newly completed safe actions.
+    pub fn scan(
+        &mut self,
+        accumulated: &str,
+        screen: Option<&ScreenFrameSummary>,
+    ) -> IncrementalScanOutput {
+        let mut out = IncrementalScanOutput::default();
+        let emitted_before = self.emitted_count;
+
+        if matches!(
+            self.phase,
+            ScannerPhase::Completed | ScannerPhase::Disabled { .. }
+        ) {
+            return out;
+        }
+
+        // Phase 1: locate `<skydive_plan>` and the `"actions":[` (or `"steps":[`) opening bracket.
+        if matches!(self.phase, ScannerPhase::WaitingForActionsArray) {
+            let Some(open_idx) = accumulated.find(PLAN_OPEN_TAG) else {
+                return out;
+            };
+            let plan_start = open_idx + PLAN_OPEN_TAG.len();
+            let raw_after = &accumulated[plan_start..];
+            let plan_slice = match raw_after.find(PLAN_CLOSE_TAG) {
+                Some(close_idx) => &raw_after[..close_idx],
+                None => raw_after,
+            };
+
+            let Some((obj_start, bracket_idx)) = find_actions_array_open(plan_slice) else {
+                return out;
+            };
+
+            match parse_stream_header(&plan_slice[obj_start..bracket_idx], screen) {
+                Some(header) => {
+                    self.phase = ScannerPhase::ScanningElements(Box::new(ScanningElementsState {
+                        header,
+                        cursor: plan_start + bracket_idx + 1,
+                        next_index: 1,
+                        buffered_first: None,
+                        awaiting_comma_or_end: false,
+                    }));
+                }
+                None => {
+                    self.phase = ScannerPhase::Disabled {
+                        aborted_mid_stream: false,
+                    };
+                    return out;
+                }
+            }
+        }
+
+        // Limit scanning strictly before `</skydive_plan>` if already present.
+        let scan_end = accumulated
+            .find(PLAN_CLOSE_TAG)
+            .unwrap_or(accumulated.len());
+        let bytes = accumulated.as_bytes();
+
+        // Phase 2: scan complete top-level `{...}` elements inside `"actions":[...]`.
+        let mut next_phase: Option<ScannerPhase> = None;
+        if let ScannerPhase::ScanningElements(ref mut state) = self.phase {
+            let ScanningElementsState {
+                ref mut header,
+                ref mut cursor,
+                ref mut next_index,
+                ref mut buffered_first,
+                ref mut awaiting_comma_or_end,
+            } = **state;
+            loop {
+                while *cursor < scan_end && bytes[*cursor].is_ascii_whitespace() {
+                    *cursor += 1;
+                }
+                if *cursor >= scan_end {
+                    break;
+                }
+
+                if *awaiting_comma_or_end {
+                    match bytes[*cursor] {
+                        b',' => {
+                            *cursor += 1;
+                            *awaiting_comma_or_end = false;
+                            if let Some(first) = buffered_first.take() {
+                                if first.high_risk {
+                                    next_phase = Some(ScannerPhase::Disabled {
+                                        aborted_mid_stream: false,
+                                    });
+                                    break;
+                                }
+                                if is_focus_changing_action(&first.action) {
+                                    header.target_window_title = None;
+                                }
+                                self.batch_id = Some(header.batch_id.clone());
+                                self.intent = Some(header.intent.clone());
+                                self.emitted_count = 1;
+                                out.actions.push(StreamedActionEvent {
+                                    batch_id: header.batch_id.clone(),
+                                    intent: header.intent.clone(),
+                                    target_window_title: header.target_window_title.clone(),
+                                    action: first.action,
+                                    is_first: true,
+                                });
+                            }
+                            continue;
+                        }
+                        b']' => {
+                            if self.emitted_count == 0 {
+                                // Single-action batch: keep 100% on normal ExecuteBatch.
+                                next_phase = Some(ScannerPhase::Disabled {
+                                    aborted_mid_stream: false,
+                                });
+                            } else {
+                                next_phase = Some(ScannerPhase::Completed);
+                            }
+                            break;
+                        }
+                        _ => {
+                            let mid = self.emitted_count > 0;
+                            out.aborted_mid_stream = mid;
+                            next_phase = Some(ScannerPhase::Disabled {
+                                aborted_mid_stream: mid,
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                match bytes[*cursor] {
+                    b']' => {
+                        if self.emitted_count == 0 {
+                            next_phase = Some(ScannerPhase::Disabled {
+                                aborted_mid_stream: false,
+                            });
+                        } else {
+                            next_phase = Some(ScannerPhase::Completed);
+                        }
+                        break;
+                    }
+                    b'{' => {
+                        let Some(end_idx) = find_matching_brace(&accumulated[..scan_end], *cursor)
+                        else {
+                            break;
+                        };
+                        let elem_slice = &accumulated[*cursor..=end_idx];
+                        *cursor = end_idx + 1;
+                        *awaiting_comma_or_end = true;
+
+                        let Ok(item_val) = serde_json::from_str::<Value>(elem_slice) else {
+                            let mid = self.emitted_count > 0;
+                            out.aborted_mid_stream = mid;
+                            next_phase = Some(ScannerPhase::Disabled {
+                                aborted_mid_stream: mid,
+                            });
+                            break;
+                        };
+
+                        let idx = *next_index;
+                        *next_index += 1;
+                        let som_high_risk = action_references_high_risk_som(&item_val, screen);
+                        if let Some(action) =
+                            parse_desktop_action(&item_val, screen, idx, header.norm)
+                        {
+                            let high_risk = som_high_risk || is_action_high_risk(&action);
+                            if self.emitted_count == 0 && buffered_first.is_none() {
+                                *buffered_first = Some(BufferedFirstAction { action, high_risk });
+                            } else if high_risk {
+                                out.aborted_mid_stream = true;
+                                next_phase = Some(ScannerPhase::Disabled {
+                                    aborted_mid_stream: true,
+                                });
+                                break;
+                            } else {
+                                if is_focus_changing_action(&action) {
+                                    header.target_window_title = None;
+                                }
+                                self.emitted_count += 1;
+                                out.actions.push(StreamedActionEvent {
+                                    batch_id: header.batch_id.clone(),
+                                    intent: header.intent.clone(),
+                                    target_window_title: header.target_window_title.clone(),
+                                    action,
+                                    is_first: false,
+                                });
+                            }
+                        } else if som_high_risk {
+                            let mid = self.emitted_count > 0;
+                            out.aborted_mid_stream = mid;
+                            next_phase = Some(ScannerPhase::Disabled {
+                                aborted_mid_stream: mid,
+                            });
+                            break;
+                        }
+                    }
+                    _ => {
+                        let mid = self.emitted_count > 0;
+                        out.aborted_mid_stream = mid;
+                        next_phase = Some(ScannerPhase::Disabled {
+                            aborted_mid_stream: mid,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(phase) = next_phase {
+            // If this scan() call tripped a mid-stream abort BEFORE any action had ever been
+            // returned to the caller (`emitted_before == 0`, e.g., `,` + dangerous action #2
+            // arrived in the same chunk), roll back buffered action #1 completely so the whole
+            // batch waits for full `ExecuteBatch` confirmation!
+            if emitted_before == 0
+                && matches!(
+                    phase,
+                    ScannerPhase::Disabled {
+                        aborted_mid_stream: true
+                    }
+                )
+            {
+                out.actions.clear();
+                out.aborted_mid_stream = false;
+                self.emitted_count = 0;
+                self.batch_id = None;
+                self.intent = None;
+                self.phase = ScannerPhase::Disabled {
+                    aborted_mid_stream: false,
+                };
+            } else {
+                self.phase = phase;
+            }
+        }
+
+        out
+    }
+}
+
+#[derive(Debug)]
+enum JsonScanContainer {
+    Object {
+        open_idx: usize,
+        is_batch_candidate: bool,
+        pending_key: Option<String>,
+        awaiting_value: bool,
+    },
+    Array,
+}
+
+/// Scans `plan_slice` to find the opening `{` of the batch header object and the `[` of its
+/// `"actions"` / `"steps"` array, cleanly ignoring `"overlay_commands"` and strings.
+fn find_actions_array_open(plan_slice: &str) -> Option<(usize, usize)> {
+    let bytes = plan_slice.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<JsonScanContainer> = Vec::with_capacity(4);
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+
+        match bytes[i] {
+            b'"' => {
+                let str_start = i;
+                i += 1;
+                let mut escape = false;
+                let mut closed = false;
+                while i < len {
+                    if escape {
+                        escape = false;
+                    } else if bytes[i] == b'\\' {
+                        escape = true;
+                    } else if bytes[i] == b'"' {
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                let str_end = i;
+                i += 1;
+
+                let is_obj_expecting_key = matches!(
+                    stack.last(),
+                    Some(JsonScanContainer::Object {
+                        awaiting_value: false,
+                        ..
+                    })
+                );
+                if is_obj_expecting_key {
+                    let mut look = i;
+                    while look < len && bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    }
+                    if look >= len {
+                        return None;
+                    }
+                    if bytes[look] == b':' {
+                        let key = plan_slice[str_start + 1..str_end].to_string();
+                        if let Some(JsonScanContainer::Object {
+                            pending_key,
+                            awaiting_value,
+                            ..
+                        }) = stack.last_mut()
+                        {
+                            *pending_key = Some(key);
+                            *awaiting_value = true;
+                        }
+                        i = look + 1;
+                    }
+                } else if let Some(JsonScanContainer::Object {
+                    pending_key,
+                    awaiting_value,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *pending_key = None;
+                    *awaiting_value = false;
+                }
+            }
+            b'{' => {
+                let is_batch_candidate = if stack.is_empty() {
+                    true
+                } else {
+                    matches!(
+                        stack.last(),
+                        Some(JsonScanContainer::Object {
+                            is_batch_candidate: true,
+                            pending_key: Some(k),
+                            awaiting_value: true,
+                            ..
+                        }) if k == "action_batch"
+                    )
+                };
+                if let Some(JsonScanContainer::Object {
+                    pending_key,
+                    awaiting_value,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *pending_key = None;
+                    *awaiting_value = false;
+                }
+                stack.push(JsonScanContainer::Object {
+                    open_idx: i,
+                    is_batch_candidate,
+                    pending_key: None,
+                    awaiting_value: false,
+                });
+                i += 1;
+            }
+            b'[' => {
+                if let Some(JsonScanContainer::Object {
+                    open_idx,
+                    is_batch_candidate: true,
+                    pending_key: Some(k),
+                    awaiting_value: true,
+                }) = stack.last()
+                {
+                    if k == "actions" || k == "steps" {
+                        return Some((*open_idx, i));
+                    }
+                }
+                if let Some(JsonScanContainer::Object {
+                    pending_key,
+                    awaiting_value,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *pending_key = None;
+                    *awaiting_value = false;
+                }
+                stack.push(JsonScanContainer::Array);
+                i += 1;
+            }
+            b'}' => {
+                if matches!(stack.last(), Some(JsonScanContainer::Object { .. })) {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            b']' => {
+                if matches!(stack.last(), Some(JsonScanContainer::Array)) {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            b',' => {
+                if let Some(JsonScanContainer::Object {
+                    pending_key,
+                    awaiting_value,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *pending_key = None;
+                    *awaiting_value = false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    None
+}
+
+fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses and safety-checks the `action_batch` header prefix (`{ ... "actions":`) before `[` opens.
+/// Requires BOTH an explicit `"risk_hint": "safe"` AND an explicit non-empty `"intent"` BEFORE
+/// `"actions":[` so reordered plans (`"actions"` before `"risk_hint":"high_risk"` or `"intent"`)
+/// can never bypass Tier-1 confirmation.
+fn parse_stream_header(
+    prefix_before_bracket: &str,
+    screen: Option<&ScreenFrameSummary>,
+) -> Option<StreamedBatchHeader> {
+    let synthetic = format!("{prefix_before_bracket}[]}}");
+    let val: Value = serde_json::from_str(&synthetic).ok()?;
+
+    // Safety gate (a): require explicit `"risk_hint": "safe"` before `"actions":[`!
+    let rh = val.get("risk_hint")?.as_str()?.trim();
+    if !rh.eq_ignore_ascii_case("safe") {
+        return None;
+    }
+
+    // Safety gate (b): require explicit non-empty `"intent"` before `"actions":[`!
+    let intent = val
+        .get("intent")?
+        .as_str()?
+        .trim();
+    if intent.is_empty() {
+        return None;
+    }
+    let intent = intent.to_string();
+
+    // Safety gate (b): reject high-risk keywords in intent, target window, or foreground window.
+    if contains_high_risk_keyword(&intent) {
+        return None;
+    }
+    let target_window_title = val
+        .get("target_window_title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref title) = target_window_title {
+        if contains_high_risk_keyword(title) {
+            return None;
+        }
+    }
+    if let Some(fg) = screen.map(|s| s.foreground_title.as_str()) {
+        if contains_high_risk_keyword(fg) {
+            return None;
+        }
+    }
+
+    let batch_id = val
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let norm = val.get("norm").and_then(Value::as_bool).unwrap_or(false);
+
+    Some(StreamedBatchHeader {
+        batch_id,
+        intent,
+        target_window_title,
+        norm,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,5 +2050,312 @@ mod tests {
         let parsed_pay = parse_structured_response(pay_plan, None);
         let pay_batch = parsed_pay.action_batch.expect("expected pay batch");
         assert_eq!(pay_batch.risk_hint, RiskLevel::HighRisk);
+    }
+
+    fn test_screen() -> ScreenFrameSummary {
+        ScreenFrameSummary {
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            foreground_title: "无标题 - 画图".into(),
+            foreground_elevated: false,
+            elements: vec![
+                UiElementNode {
+                    som_id: 1,
+                    name: "搜索框".into(),
+                    role: "Edit".into(),
+                    rect: ScreenRect {
+                        x: 200,
+                        y: 50,
+                        width: 300,
+                        height: 36,
+                    },
+                    enabled: true,
+                    focused: true,
+                },
+                UiElementNode {
+                    som_id: 2,
+                    name: "确认支付 ¥99.00".into(),
+                    role: "Button".into(),
+                    rect: ScreenRect {
+                        x: 700,
+                        y: 500,
+                        width: 160,
+                        height: 44,
+                    },
+                    enabled: true,
+                    focused: false,
+                },
+                UiElementNode {
+                    som_id: 3,
+                    name: "画布".into(),
+                    role: "Document".into(),
+                    rect: ScreenRect {
+                        x: 100,
+                        y: 160,
+                        width: 1400,
+                        height: 800,
+                    },
+                    enabled: true,
+                    focused: false,
+                },
+            ],
+            image_base64: None,
+            image_mime: None,
+            image_width: None,
+            image_height: None,
+            captured_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn compact_screen_context_limits_to_50_and_omits_rects_on_standard_controls() {
+        let mut screen = test_screen();
+        screen.elements.clear();
+        for (i, role) in ["Document", "Pane", "Custom", "Image"].into_iter().enumerate() {
+            screen.elements.push(UiElementNode {
+                som_id: (i + 1) as u32,
+                name: format!("区域{i}"),
+                role: role.into(),
+                rect: ScreenRect {
+                    x: 10,
+                    y: 20,
+                    width: 400,
+                    height: 300,
+                },
+                enabled: true,
+                focused: false,
+            });
+        }
+        for i in 0..56u32 {
+            screen.elements.push(UiElementNode {
+                som_id: 5 + i,
+                name: format!("按钮{i}"),
+                role: "Button".into(),
+                rect: ScreenRect {
+                    x: 100,
+                    y: 100,
+                    width: 80,
+                    height: 32,
+                },
+                enabled: true,
+                focused: i == 0,
+            });
+        }
+
+        let ctx = format_screen_context(&screen, false);
+        assert!(ctx.contains("[1] Document \"区域0\" @(10,20,400x300)"));
+        assert!(ctx.contains("[2] Pane \"区域1\" @(10,20,400x300)"));
+        assert!(ctx.contains("[3] Custom \"区域2\" @(10,20,400x300)"));
+        assert!(ctx.contains("[4] Image \"区域3\" @(10,20,400x300)"));
+        assert!(ctx.contains("[5] Button \"按钮0\" [focused]\n"));
+        assert!(!ctx.contains("[5] Button \"按钮0\" @("));
+        assert!(ctx.contains("[50] Button \"按钮45\"\n"));
+        assert!(!ctx.contains("[51] Button"));
+        assert!(ctx.contains("其余 10 个控件已省略"));
+    }
+
+    #[test]
+    fn streaming_reply_filter_reports_is_suppressing_on_plan_start() {
+        let mut filter = StreamingReplyFilter::new();
+        assert!(!filter.is_suppressing());
+        assert_eq!(filter.push("刷好了"), Some("刷好了".into()));
+        assert!(!filter.is_suppressing());
+        assert_eq!(filter.push("\n<skydive_plan>\n{"), None);
+        assert!(filter.is_suppressing());
+    }
+
+    #[test]
+    fn incremental_scanner_streams_multi_stroke_norm_draw_path_incrementally() {
+        let screen = test_screen();
+        let mut scanner = IncrementalPlanActionScanner::new();
+        let mut acc = String::new();
+
+        let chunks = [
+            "画个小猫。\n<skydive_plan>\n{\"action_batch\":{",
+            "\"intent\":\"画小猫\",\"risk_hint\":\"safe\",\"norm\":true,\"actions\":[",
+            "{\"action\":\"draw_path\",\"points\":[[400,400],[500,300],[600,400]]}",
+            ",",
+            "{\"action\":\"draw_path\",\"points\":[[450,450],[550,450]]}",
+            ",{\"action\":\"click\",\"at\":[500,500]}],\"continue_after\":false}}</skydive_plan>",
+        ];
+
+        for c in &chunks[..2] {
+            acc.push_str(c);
+            let out = scanner.scan(&acc, Some(&screen));
+            assert!(out.actions.is_empty());
+            assert!(!scanner.was_engaged());
+        }
+
+        acc.push_str(chunks[2]);
+        let out3 = scanner.scan(&acc, Some(&screen));
+        assert!(out3.actions.is_empty());
+        assert!(!scanner.was_engaged());
+
+        acc.push_str(chunks[3]);
+        let out4 = scanner.scan(&acc, Some(&screen));
+        assert_eq!(out4.actions.len(), 1);
+        assert!(out4.actions[0].is_first);
+        assert!(scanner.was_engaged());
+        assert_eq!(scanner.emitted_count(), 1);
+        match &out4.actions[0].action {
+            DesktopAction::DrawPath { points, .. } => {
+                assert_eq!(points[0], ScreenPoint { x: 768, y: 432 });
+                assert_eq!(points[1], ScreenPoint { x: 960, y: 324 });
+            }
+            other => panic!("expected DrawPath, got {other:?}"),
+        }
+
+        acc.push_str(chunks[4]);
+        let out5 = scanner.scan(&acc, Some(&screen));
+        assert_eq!(out5.actions.len(), 1);
+        assert!(!out5.actions[0].is_first);
+        assert_eq!(out5.actions[0].batch_id, out4.actions[0].batch_id);
+        assert_eq!(scanner.emitted_count(), 2);
+
+        acc.push_str(chunks[5]);
+        let out6 = scanner.scan(&acc, Some(&screen));
+        assert_eq!(out6.actions.len(), 1);
+        assert!(!out6.actions[0].is_first);
+        assert_eq!(scanner.emitted_count(), 3);
+        assert!(!scanner.aborted_mid_stream());
+    }
+
+    #[test]
+    fn incremental_scanner_keeps_single_action_batch_on_normal_execute_batch() {
+        let mut scanner = IncrementalPlanActionScanner::new();
+        let raw = "收起窗口。\n<skydive_plan>{\"action_batch\":{\"intent\":\"最小化\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"hotkey\",\"keys\":[\"WindowMinimize\"]}]}}</skydive_plan>";
+        let out = scanner.scan(raw, None);
+        assert!(out.actions.is_empty());
+        assert!(!scanner.was_engaged());
+        assert_eq!(scanner.emitted_count(), 0);
+    }
+
+    #[test]
+    fn incremental_scanner_blocks_high_risk_caution_and_unsafe_keywords() {
+        let screen = test_screen();
+
+        let mut s1 = IncrementalPlanActionScanner::new();
+        let r1 = "<skydive_plan>{\"action_batch\":{\"intent\":\"点击\",\"risk_hint\":\"high_risk\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}]}}</skydive_plan>";
+        assert!(s1.scan(r1, Some(&screen)).actions.is_empty());
+        assert!(!s1.was_engaged());
+
+        let mut s2 = IncrementalPlanActionScanner::new();
+        let r2 = "<skydive_plan>{\"action_batch\":{\"intent\":\"点击\",\"risk_hint\":\"caution\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}]}}</skydive_plan>";
+        assert!(s2.scan(r2, Some(&screen)).actions.is_empty());
+        assert!(!s2.was_engaged());
+
+        for kw in ["确认支付订单", "删除重要文件", "shutdown computer now", "wire money"] {
+            let mut s = IncrementalPlanActionScanner::new();
+            let raw = format!(
+                "<skydive_plan>{{\"action_batch\":{{\"intent\":\"{kw}\",\"risk_hint\":\"safe\",\"actions\":[{{\"action\":\"click\",\"at\":[10,10]}},{{\"action\":\"click\",\"at\":[20,20]}}]}}}}</skydive_plan>"
+            );
+            assert!(
+                s.scan(&raw, Some(&screen)).actions.is_empty(),
+                "expected streaming blocked for intent '{kw}'"
+            );
+            assert!(!s.was_engaged());
+        }
+
+        // Benign word containing "wire" ("wireless") must NOT false-positive
+        let mut s_wireless = IncrementalPlanActionScanner::new();
+        let r_wireless = "<skydive_plan>{\"action_batch\":{\"intent\":\"open wireless settings\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}]}}</skydive_plan>";
+        assert_eq!(s_wireless.scan(r_wireless, Some(&screen)).actions.len(), 2);
+
+        // Reordered keys: `"actions"` BEFORE `"risk_hint": "high_risk"` or `"intent": "确认支付"`
+        // or omitted `"risk_hint"` / `"intent"` MUST NEVER engage streaming!
+        for reordered in [
+            "<skydive_plan>{\"action_batch\":{\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}],\"intent\":\"确认支付 ¥99.00\",\"risk_hint\":\"high_risk\"}}</skydive_plan>",
+            "<skydive_plan>{\"action_batch\":{\"intent\":\"普通点击\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}],\"risk_hint\":\"high_risk\"}}</skydive_plan>",
+            "<skydive_plan>{\"action_batch\":{\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}],\"intent\":\"确认支付 ¥99.00\"}}</skydive_plan>",
+            "<skydive_plan>{\"action_batch\":{\"intent\":\"\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"at\":[10,10]},{\"action\":\"click\",\"at\":[20,20]}]}}</skydive_plan>",
+        ] {
+            let mut s = IncrementalPlanActionScanner::new();
+            assert!(
+                s.scan(reordered, Some(&screen)).actions.is_empty(),
+                "expected streaming disabled for reordered/missing header: {reordered}"
+            );
+            assert!(!s.was_engaged());
+        }
+
+        let mut s4 = IncrementalPlanActionScanner::new();
+        let r4 = "<skydive_plan>{\"action_batch\":{\"intent\":\"点击按钮\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":2},{\"action\":\"wait\",\"ms\":100}]}}</skydive_plan>";
+        assert!(s4.scan(r4, Some(&screen)).actions.is_empty());
+        assert!(!s4.was_engaged());
+    }
+
+    #[test]
+    fn incremental_scanner_aborts_mid_stream_on_dangerous_hotkey_or_text() {
+        let screen = test_screen();
+
+        // 1-chunk arrival: safe action #1 + `,` + dangerous action #2 arrive in the SAME scan()
+        // -> rolls back action #1 completely so full batch goes to ExecuteBatch confirmation!
+        let mut s_one_chunk = IncrementalPlanActionScanner::new();
+        let r1 = "<skydive_plan>{\"action_batch\":{\"intent\":\"整理文件\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":1},{\"action\":\"hotkey\",\"keys\":[\"Shift\",\"Delete\"]}]}}</skydive_plan>";
+        let out_one = s_one_chunk.scan(r1, Some(&screen));
+        assert!(out_one.actions.is_empty());
+        assert!(!out_one.aborted_mid_stream);
+        assert!(!s_one_chunk.was_engaged());
+        assert!(!s_one_chunk.aborted_mid_stream());
+        assert_eq!(s_one_chunk.emitted_count(), 0);
+
+        let mut s_one_text = IncrementalPlanActionScanner::new();
+        let r2 = "<skydive_plan>{\"action_batch\":{\"intent\":\"终端操作\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":1},{\"action\":\"type_text\",\"text\":\"rm -rf /tmp/test\",\"press_enter\":true}]}}</skydive_plan>";
+        let out_one_text = s_one_text.scan(r2, Some(&screen));
+        assert!(out_one_text.actions.is_empty());
+        assert!(!s_one_text.was_engaged());
+
+        // 2-chunk arrival: Chunk 1 emits safe action #1 on `,`; Chunk 2 brings dangerous Shift+Delete
+        // -> aborts mid-stream cleanly without emitting action #2!
+        let mut s_two_chunk = IncrementalPlanActionScanner::new();
+        let mut acc = String::from("<skydive_plan>{\"action_batch\":{\"intent\":\"整理文件\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":1},");
+        let out_c1 = s_two_chunk.scan(&acc, Some(&screen));
+        assert_eq!(out_c1.actions.len(), 1);
+        assert!(out_c1.actions[0].is_first);
+        assert!(!out_c1.aborted_mid_stream);
+        assert!(s_two_chunk.was_engaged());
+
+        acc.push_str("{\"action\":\"hotkey\",\"keys\":[\"Shift\",\"Delete\"]}]}}</skydive_plan>");
+        let out_c2 = s_two_chunk.scan(&acc, Some(&screen));
+        assert!(out_c2.actions.is_empty());
+        assert!(out_c2.aborted_mid_stream);
+        assert!(s_two_chunk.aborted_mid_stream());
+        assert_eq!(s_two_chunk.emitted_count(), 1);
+
+        // 2-chunk arrival with dangerous TypeText on Chunk 2
+        let mut s_two_text = IncrementalPlanActionScanner::new();
+        let mut acc2 = String::from("<skydive_plan>{\"action_batch\":{\"intent\":\"终端操作\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":1},");
+        assert_eq!(s_two_text.scan(&acc2, Some(&screen)).actions.len(), 1);
+        acc2.push_str("{\"action\":\"type_text\",\"text\":\"rm -rf /tmp/test\",\"press_enter\":true}]}}</skydive_plan>");
+        let out_t2 = s_two_text.scan(&acc2, Some(&screen));
+        assert!(out_t2.actions.is_empty());
+        assert!(out_t2.aborted_mid_stream);
+        assert!(s_two_text.aborted_mid_stream());
+    }
+
+    #[test]
+    fn incremental_scanner_ignores_overlay_commands_and_handles_steps_and_quotes() {
+        let screen = test_screen();
+        let mut scanner = IncrementalPlanActionScanner::new();
+        let raw = "好的。\n<skydive_plan>{\"heard\":\"搜一下\",\"overlay_commands\":[{\"kind\":\"highlight_box\",\"som_id\":1}],\"action_batch\":{\"intent\":\"搜索内容\",\"risk_hint\":\"safe\",\"steps\":[{\"action\":\"click\",\"som_id\":1},{\"action\":\"type_text\",\"text\":\"a \\\"}\\\" b\",\"press_enter\":true}]}}</skydive_plan>";
+
+        let mut acc = String::new();
+        let mut total = Vec::new();
+        for ch in raw.chars() {
+            acc.push(ch);
+            let out = scanner.scan(&acc, Some(&screen));
+            total.extend(out.actions);
+        }
+        assert_eq!(total.len(), 2);
+        assert!(total[0].is_first);
+        assert!(!total[1].is_first);
+        assert_eq!(total[0].batch_id, total[1].batch_id);
+        match &total[1].action {
+            DesktopAction::TypeText { text, press_enter } => {
+                assert_eq!(text, "a \"}\" b");
+                assert!(*press_enter);
+            }
+            other => panic!("expected TypeText, got {other:?}"),
+        }
     }
 }

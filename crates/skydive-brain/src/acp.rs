@@ -11,14 +11,18 @@
 use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput, CaptionScaleDirective};
 use crate::memory::MemoryStore;
 use crate::parser::{
-    build_acp_turn_text, parse_structured_response, ParsedBrainResponse, StreamingReplyFilter,
-    PLAN_CLOSE_TAG, SKYDIVE_SYSTEM_INSTRUCTION,
+    build_acp_turn_text, is_action_high_risk, parse_structured_response,
+    IncrementalPlanActionScanner, ParsedBrainResponse, StreamingReplyFilter, PLAN_CLOSE_TAG,
+    SKYDIVE_SYSTEM_INSTRUCTION,
 };
 use crate::router::{route_turn, IntentRoute};
 use crate::util::bytes_to_base64;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use skydive_protocol::{AgentState, BrainProvider, ScreenFrameSummary, SkydiveConfig};
+use skydive_protocol::{
+    ActionBatch, AgentState, BrainProvider, DesktopAction, OverlayCommand, RiskLevel,
+    ScreenFrameSummary, SkydiveConfig,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,6 +40,20 @@ pub const DEFAULT_AGY_FALLBACK_PATH: &str = r"D:\AntigravityCLI\agy.exe";
 /// Bounded post-cancel grace window before dropping/recycling a stale `agy acp` connection
 /// so a slow-unwinding cancelled `session/prompt` never blocks the user's next turn.
 pub(crate) const POST_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Default fast model ID when `cfg.agy_fast_model` is blank.
+pub(crate) const DEFAULT_ACP_FAST_MODEL: &str = "gemini-4-hydrogen-low";
+
+/// Maximum retry attempts for cold `session/new` `avail=0` race & `session/set_model` errors.
+const SESSION_MODEL_RETRY_ATTEMPTS: u32 = 3;
+
+/// Delay between `session/new` / `session/set_model` retry attempts on a warm daemon.
+const SESSION_MODEL_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Rotate the warm `agy acp` session via `session/close` + `session/new` (~31ms) once this
+/// many visual (screenshot-bearing) turns have accumulated, keeping context lean without
+/// killing the child process.
+pub(crate) const VISUAL_TURNS_ROTATION_THRESHOLD: u32 = 8;
 
 /// Discovers the local `agy` executable path.
 pub fn discover_agy_binary() -> Option<PathBuf> {
@@ -101,6 +119,37 @@ pub fn build_session_new_request(id: u64, cwd: &str) -> Value {
             "mcpServers": []
         }
     })
+}
+
+/// Builds JSON-RPC 2.0 `session/close` request to cleanly retire a session on the warm process.
+pub fn build_session_close_request(id: u64, session_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/close",
+        "params": {
+            "sessionId": session_id
+        }
+    })
+}
+
+/// Returns `true` if a `session/new` response reports an empty `models.availableModels` array
+/// (the cold `agy acp` daemon `avail=0` race where immediate `session/set_model` fails with
+/// `Unknown model ID`).
+pub(crate) fn session_new_models_empty(res: &Value) -> bool {
+    res.get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+}
+
+/// Returns `true` when `text` is an autonomous continuation (`"上一步已完成..."`) or
+/// visual verification retry (`"刚执行「..."`) turn that must keep its live in-session context.
+pub(crate) fn is_continuation_or_verify_prompt(text: Option<&str>) -> bool {
+    let Some(t) = text.map(str::trim) else {
+        return false;
+    };
+    t.starts_with("上一步已完成") || t.starts_with("刚执行「")
 }
 
 /// Builds JSON-RPC 2.0 `session/set_model` request (3ms hot model switch!).
@@ -261,6 +310,7 @@ impl ClauseSplitter {
 struct ActiveTurnState {
     filter: StreamingReplyFilter,
     clause_splitter: ClauseSplitter,
+    plan_scanner: IncrementalPlanActionScanner,
     accumulated: String,
     cancelled: Arc<AtomicBool>,
     screen_snapshot: Option<ScreenFrameSummary>,
@@ -282,9 +332,11 @@ struct AcpConnection {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending: PendingRpcMap,
     active_turn: Arc<StdMutex<Option<ActiveTurnState>>>,
+    cwd: String,
     session_id: String,
     current_model: String,
     system_header_sent: bool,
+    visual_turns_in_session: u32,
     alive: Arc<AtomicBool>,
     child: Child,
 }
@@ -330,11 +382,222 @@ impl AntigravityAcpBrain {
         self
     }
 
-    /// Cleanly resets the active `agy acp` session so old conversation history is truly discarded.
+    /// Cleanly resets the active `agy acp` session by recycling via `session/close` +
+    /// `session/new` (~31ms) + `session/set_model` (<3ms) on the SAME warm child process,
+    /// falling back to process shutdown/respawn ONLY if the process is dead or `session/new` fails.
     pub async fn reset_session(&self) -> Result<(), BrainError> {
         self.cancel_now();
         let _turn_guard = self.turn_lock.lock().await;
-        self.shutdown().await
+        let target_fast_model = self.effective_fast_model();
+
+        let recycle_outcome = {
+            let mut guard = self.conn.lock().await;
+            match guard.as_mut() {
+                Some(conn) if conn.alive.load(Ordering::Relaxed) => {
+                    Some(self.recycle_session_in_place(conn, Some(&target_fast_model)).await)
+                }
+                Some(_) => Some(Err(BrainError::NotConnected(BrainProvider::AntigravityAcp))),
+                None => return Ok(()),
+            }
+        };
+
+        match recycle_outcome {
+            Some(Ok(())) => {
+                info!("Recycled warm `agy acp` session in place via session/close + session/new");
+                Ok(())
+            }
+            Some(Err(e)) => {
+                warn!("Warm `agy acp` session recycle failed ({e}); falling back to process respawn");
+                self.shutdown().await
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn effective_fast_model(&self) -> String {
+        let cfg = self.config.lock().unwrap();
+        if cfg.agy_fast_model.trim().is_empty() {
+            DEFAULT_ACP_FAST_MODEL.to_string()
+        } else {
+            cfg.agy_fast_model.clone()
+        }
+    }
+
+    /// Best-effort `session/close` RPC so the warm `agy acp` process releases old session state.
+    async fn close_session_best_effort(
+        &self,
+        stdin_tx: &mpsc::UnboundedSender<String>,
+        pending: &PendingRpcMap,
+        session_id: &str,
+    ) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let close_id = self.alloc_id();
+        let close_req = build_session_close_request(close_id, session_id);
+        if let Err(e) = send_rpc_raw(
+            stdin_tx,
+            pending,
+            close_id,
+            &close_req,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            debug!(session_id = %session_id, "best-effort session/close ignored: {e}");
+        }
+    }
+
+    /// Calls `session/new` with up to 3 attempts (250ms backoff) if cold `agy acp` returns
+    /// empty `models.availableModels` (preventing subsequent `Unknown model ID` fallback to
+    /// slow `gemini-4-neon-high`).
+    async fn open_session_with_retry(
+        &self,
+        stdin_tx: &mpsc::UnboundedSender<String>,
+        pending: &PendingRpcMap,
+        cwd: &str,
+    ) -> Result<(String, String), BrainError> {
+        let mut last_result: Option<(String, String)> = None;
+        for attempt in 1..=SESSION_MODEL_RETRY_ATTEMPTS {
+            let new_id = self.alloc_id();
+            let new_req = build_session_new_request(new_id, cwd);
+            let new_res = send_rpc_raw(
+                stdin_tx,
+                pending,
+                new_id,
+                &new_req,
+                Duration::from_secs(20),
+            )
+            .await?;
+
+            let session_id = new_res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BrainError::Protocol("session/new missing sessionId".into()))?
+                .to_string();
+
+            let current_model = new_res
+                .get("models")
+                .and_then(|m| m.get("currentModelId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            if session_new_models_empty(&new_res) && attempt < SESSION_MODEL_RETRY_ATTEMPTS {
+                warn!(
+                    attempt,
+                    session_id = %session_id,
+                    "`agy acp` session/new returned empty availableModels; retrying in 250ms"
+                );
+                self.close_session_best_effort(stdin_tx, pending, &session_id)
+                    .await;
+                tokio::time::sleep(SESSION_MODEL_RETRY_DELAY).await;
+                last_result = Some((session_id, current_model));
+                continue;
+            }
+
+            return Ok((session_id, current_model));
+        }
+
+        last_result.ok_or_else(|| BrainError::Protocol("session/new exhausted retries".into()))
+    }
+
+    /// Switches `conn` to `target_model`, retrying `session/close` + `session/new` +
+    /// `session/set_model` up to 3 attempts (250ms backoff) if `session/set_model` errors
+    /// (e.g. cold `Unknown model ID` race).
+    async fn select_model_with_retry(&self, conn: &mut AcpConnection, target_model: &str) {
+        if target_model.trim().is_empty() || conn.current_model == target_model {
+            return;
+        }
+
+        for attempt in 1..=SESSION_MODEL_RETRY_ATTEMPTS {
+            let set_id = self.alloc_id();
+            let set_req = build_set_model_request(set_id, &conn.session_id, target_model);
+            match send_rpc_raw(
+                &conn.stdin_tx,
+                &conn.pending,
+                set_id,
+                &set_req,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(_) => {
+                    debug!(
+                        from = %conn.current_model,
+                        to = %target_model,
+                        attempt,
+                        "Selected `agy acp` model"
+                    );
+                    conn.current_model = target_model.to_string();
+                    return;
+                }
+                Err(e) => {
+                    if attempt < SESSION_MODEL_RETRY_ATTEMPTS {
+                        warn!(
+                            target_model = %target_model,
+                            attempt,
+                            "session/set_model failed ({e}); waiting 250ms and retrying session/new + set_model"
+                        );
+                        let old_sid = conn.session_id.clone();
+                        self.close_session_best_effort(&conn.stdin_tx, &conn.pending, &old_sid)
+                            .await;
+                        tokio::time::sleep(SESSION_MODEL_RETRY_DELAY).await;
+                        match self
+                            .open_session_with_retry(&conn.stdin_tx, &conn.pending, &conn.cwd)
+                            .await
+                        {
+                            Ok((new_sid, new_model)) => {
+                                conn.session_id = new_sid;
+                                conn.current_model = new_model;
+                                conn.system_header_sent = false;
+                                conn.visual_turns_in_session = 0;
+                                if conn.current_model == target_model {
+                                    return;
+                                }
+                            }
+                            Err(new_err) => {
+                                warn!(
+                                    target_model = %target_model,
+                                    "retry session/new failed while recovering set_model: {new_err}"
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        warn!(
+                            target_model = %target_model,
+                            current_model = %conn.current_model,
+                            "session/set_model failed after {SESSION_MODEL_RETRY_ATTEMPTS} attempts (continuing on current model): {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recycles `conn` to a fresh session on the SAME warm `agy acp` process (~31ms)
+    /// via `session/close` + `session/new` + `session/set_model`.
+    async fn recycle_session_in_place(
+        &self,
+        conn: &mut AcpConnection,
+        target_model: Option<&str>,
+    ) -> Result<(), BrainError> {
+        let old_sid = conn.session_id.clone();
+        self.close_session_best_effort(&conn.stdin_tx, &conn.pending, &old_sid)
+            .await;
+        let (new_sid, new_model) = self
+            .open_session_with_retry(&conn.stdin_tx, &conn.pending, &conn.cwd)
+            .await?;
+        conn.session_id = new_sid;
+        conn.current_model = new_model;
+        conn.system_header_sent = false;
+        conn.visual_turns_in_session = 0;
+
+        if let Some(model) = target_model.filter(|m| !m.trim().is_empty()) {
+            self.select_model_with_retry(conn, model).await;
+        }
+        Ok(())
     }
 
     /// Optional custom binary path override (useful for testing or portable installs).
@@ -537,6 +800,7 @@ impl AntigravityAcpBrain {
                                     if let Some(turn) = guard.as_mut() {
                                         if !turn.cancelled.load(Ordering::Relaxed) {
                                             turn.accumulated.push_str(chunk);
+                                            let was_suppressing = turn.filter.is_suppressing();
                                             if let Some(clean_delta) = turn.filter.push(chunk) {
                                                 let _ = events_r
                                                     .send(BrainEvent::TextDelta(clean_delta.clone()));
@@ -545,9 +809,43 @@ impl AntigravityAcpBrain {
                                                         events_r.send(BrainEvent::SpeakClause(clause));
                                                 }
                                             }
-                                            // Early streaming plan dispatch: execute desktop actions
-                                            // or overlays the instant `</skydive_plan>` arrives,
-                                            // cutting 50-200ms of trailing JSON-RPC turn-close wait!
+                                            // The instant `<skydive_plan` starts arriving, flush any
+                                            // unpunctuated short reply so TTS begins 300–1,200ms earlier!
+                                            if !was_suppressing && turn.filter.is_suppressing() {
+                                                if let Some(rem) = turn.clause_splitter.finish() {
+                                                    let _ =
+                                                        events_r.send(BrainEvent::SpeakClause(rem));
+                                                }
+                                            }
+                                            // Per-action incremental streaming execution for confirmed
+                                            // safe multi-action batches (e.g. UI chains & multi-stroke
+                                            // drawings) while remaining JSON is still generating!
+                                            if !turn.plan_dispatched {
+                                                let scan = turn.plan_scanner.scan(
+                                                    &turn.accumulated,
+                                                    turn.screen_snapshot.as_ref(),
+                                                );
+                                                for ev in scan.actions {
+                                                    if ev.is_first {
+                                                        let _ = events_r.send(BrainEvent::Status(
+                                                            AgentState::Acting,
+                                                        ));
+                                                    }
+                                                    let _ = events_r.send(
+                                                        BrainEvent::StreamedAction {
+                                                            batch_id: ev.batch_id,
+                                                            intent: ev.intent,
+                                                            target_window_title: ev
+                                                                .target_window_title,
+                                                            action: ev.action,
+                                                            is_first: ev.is_first,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            // Early streaming plan close: flush final actions/overlays
+                                            // the instant `</skydive_plan>` arrives, cutting trailing
+                                            // JSON-RPC turn-close wait!
                                             if !turn.plan_dispatched
                                                 && turn.accumulated.contains(PLAN_CLOSE_TAG)
                                             {
@@ -555,9 +853,10 @@ impl AntigravityAcpBrain {
                                                     &turn.accumulated,
                                                     turn.screen_snapshot.as_ref(),
                                                 );
-                                                let has_overlays =
-                                                    !parsed.overlay_commands.is_empty();
-                                                if parsed.action_batch.is_some() || has_overlays {
+                                                let has_plan_work = turn.plan_scanner.was_engaged()
+                                                    || parsed.action_batch.is_some()
+                                                    || !parsed.overlay_commands.is_empty();
+                                                if has_plan_work {
                                                     if let Some(tail) = turn.filter.finish() {
                                                         let _ = events_r.send(
                                                             BrainEvent::TextDelta(tail.clone()),
@@ -575,30 +874,20 @@ impl AntigravityAcpBrain {
                                                         let _ = events_r
                                                             .send(BrainEvent::SpeakClause(rem));
                                                     }
-                                                    if let Some(scale) = parsed.caption_scale {
-                                                        if turn.route_caption_scale != Some(scale) {
-                                                            let _ = events_r.send(
-                                                                BrainEvent::ResizeCaption(scale),
-                                                            );
-                                                        }
+                                                    let dispatched = dispatch_plan_events(
+                                                        parsed.caption_scale,
+                                                        parsed.overlay_commands,
+                                                        parsed.action_batch,
+                                                        &turn.plan_scanner,
+                                                        turn.route_caption_scale,
+                                                        false,
+                                                        &mut |ev| {
+                                                            let _ = events_r.send(ev);
+                                                        },
+                                                    );
+                                                    if dispatched {
+                                                        turn.plan_dispatched = true;
                                                     }
-                                                    for cmd in parsed.overlay_commands {
-                                                        let _ =
-                                                            events_r.send(BrainEvent::Overlay(cmd));
-                                                    }
-                                                    if let Some(batch) = parsed.action_batch {
-                                                        let _ = events_r.send(BrainEvent::Status(
-                                                            AgentState::Acting,
-                                                        ));
-                                                        let _ = events_r.send(
-                                                            BrainEvent::ExecuteBatch(batch),
-                                                        );
-                                                    } else if has_overlays {
-                                                        let _ = events_r.send(BrainEvent::Status(
-                                                            AgentState::Guiding,
-                                                        ));
-                                                    }
-                                                    turn.plan_dispatched = true;
                                                 }
                                             }
                                         }
@@ -637,30 +926,10 @@ impl AntigravityAcpBrain {
         )
         .await?;
 
-        // 2. Handshake: session/new
-        let new_id = self.alloc_id();
-        let new_req = build_session_new_request(new_id, &cwd);
-        let new_res = send_rpc_raw(
-            &stdin_tx,
-            &pending,
-            new_id,
-            &new_req,
-            Duration::from_secs(20),
-        )
-        .await?;
-
-        let session_id = new_res
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrainError::Protocol("session/new missing sessionId".into()))?
-            .to_string();
-
-        let current_model = new_res
-            .get("models")
-            .and_then(|m| m.get("currentModelId"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        // 2. Handshake: session/new (with cold avail=0 retry)
+        let (session_id, current_model) = self
+            .open_session_with_retry(&stdin_tx, &pending, &cwd)
+            .await?;
 
         info!(
             session_id = %session_id,
@@ -672,9 +941,11 @@ impl AntigravityAcpBrain {
             stdin_tx,
             pending,
             active_turn,
+            cwd,
             session_id,
             current_model,
             system_header_sent: false,
+            visual_turns_in_session: 0,
             alive,
             child,
         });
@@ -688,48 +959,14 @@ impl AntigravityAcpBrain {
         let _turn_guard = self.turn_lock.lock().await;
         self.ensure_connected(None).await?;
 
-        let target_fast_model = {
-            let cfg = self.config.lock().unwrap();
-            if cfg.agy_fast_model.trim().is_empty() {
-                "claude-sonnet-5-5-low".to_string()
-            } else {
-                cfg.agy_fast_model.clone()
-            }
-        };
+        let target_fast_model = self.effective_fast_model();
 
         let mut guard = self.conn.lock().await;
         let conn = guard
             .as_mut()
             .ok_or(BrainError::NotConnected(BrainProvider::AntigravityAcp))?;
 
-        if !target_fast_model.is_empty() && conn.current_model != target_fast_model {
-            let set_id = self.alloc_id();
-            let set_req = build_set_model_request(set_id, &conn.session_id, &target_fast_model);
-            match send_rpc_raw(
-                &conn.stdin_tx,
-                &conn.pending,
-                set_id,
-                &set_req,
-                Duration::from_secs(5),
-            )
-            .await
-            {
-                Ok(_) => {
-                    info!(
-                        from = %conn.current_model,
-                        to = %target_fast_model,
-                        "Pre-warmed `agy acp` fast model"
-                    );
-                    conn.current_model = target_fast_model;
-                }
-                Err(e) => {
-                    warn!(
-                        target_model = %target_fast_model,
-                        "prewarm session/set_model failed (continuing on current model): {e}"
-                    );
-                }
-            }
-        }
+        self.select_model_with_retry(conn, &target_fast_model).await;
 
         // Silently prime the backend model + system instruction once at startup (`active_turn`
         // is None so ZERO UI events/captions/TTS emit!), cutting 2.5–4.0s off the user's first turn!
@@ -813,7 +1050,8 @@ impl AntigravityAcpBrain {
         // dozens of compressed screenshots without paying a 10s mid-chat cold respawn penalty!).
         self.ensure_connected(input.cwd.as_deref()).await?;
 
-        // Grab short lock on conn to hot-switch model (3ms) and set up streaming capture.
+        // Grab short lock on conn for smart rolling context rotation (on the SAME warm process),
+        // 3ms hot model switch, and streaming capture setup.
         let (
             stdin_tx,
             pending,
@@ -828,33 +1066,30 @@ impl AntigravityAcpBrain {
                 .as_mut()
                 .ok_or(BrainError::NotConnected(BrainProvider::AntigravityAcp))?;
 
-            // 3ms hot model switch when Fast <-> Deep changes!
-            if !route.target_model_id.is_empty() && conn.current_model != route.target_model_id {
-                let set_id = self.alloc_id();
-                let set_req =
-                    build_set_model_request(set_id, &conn.session_id, &route.target_model_id);
-                if let Err(e) = send_rpc_raw(
-                    &conn.stdin_tx,
-                    &conn.pending,
-                    set_id,
-                    &set_req,
-                    Duration::from_secs(5),
-                )
-                .await
+            // Smart rolling context rotation: once >= 8 visual turns have accumulated on a
+            // non-continuation/verify turn, rotate cleanly via session/close + session/new (~31ms)
+            // on the SAME warm process (NEVER killing child!), preserving conversational continuity
+            // automatically via `self.memory.format_full_context()`.
+            if conn.visual_turns_in_session >= VISUAL_TURNS_ROTATION_THRESHOLD
+                && !is_continuation_or_verify_prompt(input.text.as_deref())
+            {
+                info!(
+                    visual_turns = conn.visual_turns_in_session,
+                    "Rotating warm `agy acp` session via session/close + session/new to prevent context bloat"
+                );
+                if let Err(e) = self
+                    .recycle_session_in_place(conn, Some(&route.target_model_id))
+                    .await
                 {
                     warn!(
-                        target_model = %route.target_model_id,
-                        "session/set_model failed (continuing on current model): {e}"
+                        "Rolling context rotation failed (continuing on existing warm session): {e}"
                     );
-                } else {
-                    debug!(
-                        from = %conn.current_model,
-                        to = %route.target_model_id,
-                        "Hot-switched `agy acp` model"
-                    );
-                    conn.current_model = route.target_model_id.clone();
                 }
             }
+
+            // 3ms hot model switch (with cold avail=0 / Unknown model ID retry safety!)
+            self.select_model_with_retry(conn, &route.target_model_id)
+                .await;
 
             let include_header = !conn.system_header_sent;
 
@@ -863,6 +1098,7 @@ impl AntigravityAcpBrain {
             *conn.active_turn.lock().unwrap() = Some(ActiveTurnState {
                 filter: StreamingReplyFilter::new(),
                 clause_splitter: ClauseSplitter::new(),
+                plan_scanner: IncrementalPlanActionScanner::new(),
                 accumulated: String::new(),
                 cancelled: Arc::clone(&cancel_flag),
                 screen_snapshot: input.screen.clone(),
@@ -976,6 +1212,23 @@ impl AntigravityAcpBrain {
                     self.emit(BrainEvent::Status(AgentState::Stopped));
                     return Err(BrainError::Cancelled);
                 }
+                if let Some(ref state) = finished {
+                    if !state.plan_dispatched && state.plan_scanner.was_engaged() {
+                        self.emit(BrainEvent::StreamedBatchEnd {
+                            batch_id: state
+                                .plan_scanner
+                                .batch_id()
+                                .unwrap_or_default()
+                                .to_string(),
+                            intent: state
+                                .plan_scanner
+                                .intent()
+                                .unwrap_or("执行桌面操作")
+                                .to_string(),
+                            continue_after: false,
+                        });
+                    }
+                }
                 self.emit(BrainEvent::Error(format!("反重力引擎调用失败：{e}")));
                 self.emit(BrainEvent::Status(AgentState::Idle));
                 return Err(e);
@@ -992,17 +1245,28 @@ impl AntigravityAcpBrain {
             return Err(BrainError::Cancelled);
         }
 
-        if include_header {
+        let attached_visual_image = route.attach_image
+            && screen_ref
+                .and_then(|s| s.image_base64.as_deref())
+                .is_some_and(|b| !b.trim().is_empty());
+        if include_header || attached_visual_image {
             if let Some(conn) = self.conn.lock().await.as_mut() {
-                conn.system_header_sent = true;
+                if include_header {
+                    conn.system_header_sent = true;
+                }
+                if attached_visual_image {
+                    conn.visual_turns_in_session = conn.visual_turns_in_session.saturating_add(1);
+                }
             }
         }
         self.memory.mark_synced_to_acp(sync_watermark);
 
         let mut raw_accumulated = String::new();
         let mut plan_already_dispatched = false;
+        let mut finished_scanner = IncrementalPlanActionScanner::new();
         if let Some(mut state) = finished {
             plan_already_dispatched = state.plan_dispatched;
+            finished_scanner = state.plan_scanner;
             if let Some(tail) = state.filter.finish() {
                 self.emit(BrainEvent::TextDelta(tail.clone()));
                 for clause in state.clause_splitter.push(&tail) {
@@ -1042,19 +1306,15 @@ impl AntigravityAcpBrain {
         }
 
         if !plan_already_dispatched {
-            let has_overlays = !parsed.overlay_commands.is_empty();
-            for cmd in parsed.overlay_commands {
-                self.emit(BrainEvent::Overlay(cmd));
-            }
-
-            if let Some(batch) = parsed.action_batch {
-                self.emit(BrainEvent::Status(AgentState::Acting));
-                self.emit(BrainEvent::ExecuteBatch(batch));
-            } else if has_overlays {
-                self.emit(BrainEvent::Status(AgentState::Guiding));
-            } else {
-                self.emit(BrainEvent::Status(AgentState::Idle));
-            }
+            let _ = dispatch_plan_events(
+                None,
+                parsed.overlay_commands,
+                parsed.action_batch,
+                &finished_scanner,
+                route.caption_scale,
+                true,
+                &mut |ev| self.emit(ev),
+            );
         }
 
         Ok(())
@@ -1352,4 +1612,134 @@ pub(crate) fn record_completed_acp_turn(
         active_window,
         true,
     );
+}
+
+/// Shared plan-completion dispatcher used both when `</skydive_plan>` arrives mid-stream
+/// and at end-of-turn fallback.
+///
+/// - When `scanner.was_engaged()` is `true`: emits any un-emitted tail actions as
+///   `BrainEvent::StreamedAction` followed by `BrainEvent::StreamedBatchEnd` (NEVER
+///   double-emitting `ExecuteBatch`!). If a mid-stream safety abort or post-array non-safe
+///   `risk_hint` was detected, closes the stream with `continue_after: false` and hands
+///   only the remaining un-emitted actions to `BrainEvent::ExecuteBatch` for Tier-1 confirmation.
+/// - When `scanner.was_engaged()` is `false` (1-action batch or high-risk): emits standard
+///   `BrainEvent::ExecuteBatch` / `Overlay` / `Status` unchanged.
+pub(crate) fn dispatch_plan_events(
+    caption_scale: Option<CaptionScaleDirective>,
+    overlay_commands: Vec<OverlayCommand>,
+    action_batch: Option<ActionBatch>,
+    scanner: &IncrementalPlanActionScanner,
+    route_caption_scale: Option<CaptionScaleDirective>,
+    emit_idle_if_empty: bool,
+    emit: &mut impl FnMut(BrainEvent),
+) -> bool {
+    let engaged = scanner.was_engaged();
+    let has_overlays = !overlay_commands.is_empty();
+    let has_batch = action_batch.is_some();
+
+    if !engaged && !has_batch && !has_overlays {
+        if emit_idle_if_empty {
+            if let Some(scale) = caption_scale {
+                if route_caption_scale != Some(scale) {
+                    emit(BrainEvent::ResizeCaption(scale));
+                }
+            }
+            emit(BrainEvent::Status(AgentState::Idle));
+        }
+        return false;
+    }
+
+    if let Some(scale) = caption_scale {
+        if route_caption_scale != Some(scale) {
+            emit(BrainEvent::ResizeCaption(scale));
+        }
+    }
+
+    for cmd in overlay_commands {
+        emit(BrainEvent::Overlay(cmd));
+    }
+
+    if engaged {
+        let emitted_count = scanner.emitted_count();
+        let batch_id = scanner
+            .batch_id()
+            .map(ToString::to_string)
+            .or_else(|| action_batch.as_ref().map(|b| b.batch_id.clone()))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let intent = scanner
+            .intent()
+            .map(ToString::to_string)
+            .or_else(|| action_batch.as_ref().map(|b| b.intent.clone()))
+            .unwrap_or_else(|| "执行桌面操作".to_string());
+
+        if let Some(batch) = action_batch {
+            let remaining: Vec<DesktopAction> =
+                batch.actions.into_iter().skip(emitted_count).collect();
+            let has_high_risk_trigger = scanner.aborted_mid_stream()
+                || batch.risk_hint == RiskLevel::HighRisk
+                || remaining.iter().any(is_action_high_risk);
+            let post_risk_unsafe = has_high_risk_trigger || batch.risk_hint != RiskLevel::Safe;
+
+            if post_risk_unsafe {
+                if remaining.is_empty() {
+                    emit(BrainEvent::StreamedBatchEnd {
+                        batch_id,
+                        intent,
+                        continue_after: false,
+                    });
+                } else {
+                    // Omit `StreamedBatchEnd` when handing remaining actions to `ExecuteBatch`
+                    // (which cancels/replaces the stream directly without racing `StreamStep::End`
+                    // against `AwaitingConfirm`), and escalate to `HighRisk` whenever any
+                    // high-risk trigger fired (even if `batch.risk_hint` was `Caution`).
+                    let escalated_risk = if has_high_risk_trigger {
+                        RiskLevel::HighRisk
+                    } else {
+                        batch.risk_hint
+                    };
+                    if escalated_risk != RiskLevel::HighRisk {
+                        emit(BrainEvent::Status(AgentState::Acting));
+                    }
+                    emit(BrainEvent::ExecuteBatch(ActionBatch {
+                        batch_id,
+                        intent,
+                        target_window_title: batch.target_window_title,
+                        actions: remaining,
+                        risk_hint: escalated_risk,
+                        continue_after: batch.continue_after,
+                    }));
+                }
+            } else {
+                for act in remaining {
+                    emit(BrainEvent::StreamedAction {
+                        batch_id: batch_id.clone(),
+                        intent: intent.clone(),
+                        target_window_title: batch.target_window_title.clone(),
+                        action: act,
+                        is_first: false,
+                    });
+                }
+                emit(BrainEvent::StreamedBatchEnd {
+                    batch_id,
+                    intent,
+                    continue_after: batch.continue_after,
+                });
+            }
+        } else {
+            emit(BrainEvent::StreamedBatchEnd {
+                batch_id,
+                intent,
+                continue_after: false,
+            });
+        }
+        return true;
+    }
+
+    if let Some(batch) = action_batch {
+        emit(BrainEvent::Status(AgentState::Acting));
+        emit(BrainEvent::ExecuteBatch(batch));
+    } else if has_overlays {
+        emit(BrainEvent::Status(AgentState::Guiding));
+    }
+    true
 }

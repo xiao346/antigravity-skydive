@@ -23,7 +23,7 @@ pub struct UiaExtractionConfig {
     pub timeout_ms: u64,
     /// Maximum BFS tree depth from foreground window root (default: 10).
     pub max_depth: usize,
-    /// Maximum total UIA nodes visited before cutting off (default: 600).
+    /// Maximum total UIA nodes visited before cutting off (default: 350).
     pub max_nodes_visited: usize,
     /// Maximum interactive elements returned with SoM IDs (default: 80).
     pub max_elements: usize,
@@ -36,11 +36,18 @@ impl Default for UiaExtractionConfig {
         Self {
             timeout_ms: 80,
             max_depth: 10,
-            max_nodes_visited: 600,
+            max_nodes_visited: 350,
             max_elements: 80,
             max_children_per_node: 60,
         }
     }
+}
+
+/// Computes the cooperative inner BFS soft-deadline budget with an 18ms safety margin below
+/// `timeout_ms` so individual Chrome/Electron COM hops finish cleanly without triggering
+/// `detach_stuck_worker()` thrashing.
+pub(crate) fn compute_uia_soft_deadline_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.saturating_sub(18).max(10)
 }
 
 /// Output of a foreground UI Automation scan.
@@ -459,7 +466,7 @@ mod imp {
         cache_req: &IUIAutomationCacheRequest,
         job: &UiaJob,
     ) -> bool {
-        let soft_ms = job.config.timeout_ms.saturating_sub(6).max(10);
+        let soft_ms = compute_uia_soft_deadline_ms(job.config.timeout_ms);
         let soft_deadline = Instant::now() + Duration::from_millis(soft_ms);
 
         let hwnd = HWND(job.hwnd_raw as *mut core::ffi::c_void);
@@ -475,7 +482,7 @@ mod imp {
         };
 
         let max_depth = job.config.max_depth.clamp(3, 12);
-        let max_visited = job.config.max_nodes_visited.clamp(80, 800);
+        let max_visited = job.config.max_nodes_visited.clamp(80, 350);
         let max_children = job.config.max_children_per_node.clamp(12, 80);
         let collect_cap = job.config.max_elements.saturating_mul(2).max(80);
 

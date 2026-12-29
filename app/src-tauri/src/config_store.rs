@@ -47,15 +47,14 @@ pub fn load_config_from(path: &Path) -> SkydiveConfig {
 }
 
 /// Default Antigravity ACP fast-tier model ID (`agy acp` canonical ID).
-const DEFAULT_FAST_MODEL: &str = "claude-sonnet-5-5-low";
+const DEFAULT_FAST_MODEL: &str = "gemini-4-hydrogen-low";
 
-/// Upgrade legacy default fast-model IDs (`gemini-4-hydrogen-low` / `gemini-helium-low`)
-/// to `claude-sonnet-5-5-low` (empirically 2x faster TTFT & vision precision),
-/// leaving any other user-selected custom model untouched.
+/// Upgrade legacy default fast-model IDs (`claude-sonnet-5-5-low` / `gemini-helium-low`)
+/// to `gemini-4-hydrogen-low`, leaving any other user-selected custom model untouched.
 fn migrate_legacy_fast_model(cfg: &mut SkydiveConfig) -> bool {
     if matches!(
         cfg.agy_fast_model.as_str(),
-        "gemini-4-hydrogen-low" | "gemini-helium-low"
+        "claude-sonnet-5-5-low" | "gemini-helium-low"
     ) {
         cfg.agy_fast_model = DEFAULT_FAST_MODEL.to_string();
         true
@@ -203,24 +202,29 @@ mod tests {
 
     #[test]
     fn migrates_legacy_fast_model_and_persists() {
-        let dir = std::env::temp_dir().join(format!(
-            "skydive-config-migrate-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let path = dir.join("config.json");
+        for legacy_model in ["claude-sonnet-5-5-low", "gemini-helium-low"] {
+            let dir = std::env::temp_dir().join(format!(
+                "skydive-config-migrate-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let path = dir.join("config.json");
 
-        let mut cfg = default_runtime_config();
-        cfg.agy_fast_model = "gemini-helium-low".to_string();
-        save_config_to(&path, &cfg).unwrap();
+            let mut cfg = default_runtime_config();
+            cfg.agy_fast_model = legacy_model.to_string();
+            save_config_to(&path, &cfg).unwrap();
 
-        let loaded = load_and_migrate_config_from(&path);
-        assert_eq!(loaded.agy_fast_model, "claude-sonnet-5-5-low");
+            let loaded = load_and_migrate_config_from(&path);
+            assert_eq!(
+                loaded.agy_fast_model, "gemini-4-hydrogen-low",
+                "expected legacy model {legacy_model} to migrate"
+            );
 
-        // Verify the upgraded value was actually persisted to disk.
-        let persisted = load_config_from(&path);
-        assert_eq!(persisted.agy_fast_model, "claude-sonnet-5-5-low");
+            // Verify the upgraded value was actually persisted to disk.
+            let persisted = load_config_from(&path);
+            assert_eq!(persisted.agy_fast_model, "gemini-4-hydrogen-low");
 
-        let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

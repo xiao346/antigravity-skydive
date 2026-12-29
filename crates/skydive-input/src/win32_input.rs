@@ -5,8 +5,87 @@
 use crate::{InputError, SafetyController, SKYDIVE_MAGIC_TAG};
 use skydive_protocol::{now_ms, ElevationStatus, MediaCommand, MouseButton, ScreenPoint};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Scoped RAII guard requesting 1ms Windows multimedia timer resolution (`timeBeginPeriod(1)`)
+/// strictly during active pointer flight / drawing / batch execution, automatically calling
+/// `timeEndPeriod(1)` on drop for 0% idle power impact.
+#[must_use = "dropping HighResTimerGuard immediately restores default OS timer resolution"]
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+#[cfg(windows)]
+mod winmm_timer {
+    pub(super) const TIMERR_NOERROR: u32 = 0;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        pub(super) fn timeBeginPeriod(u_period: u32) -> u32;
+        pub(super) fn timeEndPeriod(u_period: u32) -> u32;
+    }
+}
+
+impl HighResTimerGuard {
+    /// Request 1ms OS timer resolution for the lifetime of this guard.
+    pub fn enter() -> Self {
+        #[cfg(windows)]
+        {
+            let res = unsafe { winmm_timer::timeBeginPeriod(1) };
+            Self {
+                active: res == winmm_timer::TIMERR_NOERROR,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    /// Returns `true` if 1ms timer resolution was successfully acquired on this platform.
+    pub fn is_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.active
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe {
+                winmm_timer::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Tracks whether the most recent `LaunchApp` call focused an already-running window
+/// (fast ~5ms path) rather than cold-launching a new process via `ShellExecuteExW`.
+static LAST_LAUNCH_ALREADY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Resets the `LaunchApp` already-running flag to `false` (called at the start of `execute_batch`).
+pub fn reset_last_launch_already_running() {
+    LAST_LAUNCH_ALREADY_RUNNING.store(false, Ordering::Release);
+}
+
+/// Returns `true` if the most recent `launch_app_or_focus_abortable` focused an already-open
+/// window instead of cold-launching a new process.
+pub fn last_launch_was_already_running() -> bool {
+    LAST_LAUNCH_ALREADY_RUNNING.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_last_launch_already_running(already_running: bool) {
+    LAST_LAUNCH_ALREADY_RUNNING.store(already_running, Ordering::Release);
+}
 
 /// Compute a snappy, natural distance-adaptive Bezier glide duration (ms) for pointer hops
 /// before clicks, drags, drawing strokes, and targeted scrolls.
@@ -1308,6 +1387,7 @@ mod imp {
     where
         F: FnMut(f64, f64, bool),
     {
+        let _timer = HighResTimerGuard::enter();
         move_mouse_bezier(to, duration_ms, false, controller, on_cursor)
     }
 
@@ -1351,6 +1431,7 @@ mod imp {
         if controller.is_aborted() {
             return Err(InputError::Aborted("拖拽开始前收到 1ms 急停信号".into()));
         }
+        let _timer = HighResTimerGuard::enter();
         let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), from, 62);
         move_mouse_smooth(from, pre_glide, controller, on_cursor)?;
         let (down_flag, up_flag) = mouse_button_flags(button);
@@ -1406,6 +1487,7 @@ mod imp {
         if controller.is_aborted() {
             return Err(InputError::Aborted("绘制路径开始前收到 1ms 急停信号".into()));
         }
+        let _timer = HighResTimerGuard::enter();
         if points.len() == 1 {
             let pt = points[0];
             let pre_glide = adaptive_glide_duration_ms(get_cursor_pos(), pt, 55);
@@ -1533,6 +1615,7 @@ mod imp {
         steps: u32,
         controller: &SafetyController,
     ) -> Result<(), InputError> {
+        let _timer = HighResTimerGuard::enter();
         let steps = steps.clamp(1, 24) as i32;
         let mut rem_x = delta_x;
         let mut rem_y = delta_y;
@@ -1742,7 +1825,8 @@ mod imp {
     }
 
     pub fn is_self_elevated() -> bool {
-        unsafe {
+        static SELF_ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SELF_ELEVATED.get_or_init(|| unsafe {
             let mut token = HANDLE::default();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
                 return false;
@@ -1750,7 +1834,7 @@ mod imp {
             let res = is_token_elevated(token);
             let _ = CloseHandle(token);
             res
-        }
+        })
     }
 
     fn window_title(hwnd: HWND) -> String {
@@ -2182,6 +2266,7 @@ mod imp {
         args: &[String],
         controller: Option<&SafetyController>,
     ) -> Result<String, InputError> {
+        set_last_launch_already_running(false);
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(InputError::Win32("应用名称不能为空".into()));
@@ -2193,6 +2278,7 @@ mod imp {
         // 1) Fast path: if no explicit CLI arguments were passed, switch to an already-running window.
         if args.is_empty() {
             if let Ok(focused) = focus_window_by_title(trimmed) {
+                set_last_launch_already_running(true);
                 return Ok(focused);
             }
         }
@@ -2200,6 +2286,7 @@ mod imp {
         // 2) Direct file path if the caller provided an existing executable or shortcut path.
         let direct_path = Path::new(trimmed);
         if direct_path.is_file() {
+            set_last_launch_already_running(false);
             shell_open_silent(direct_path.as_os_str(), args)?;
             let poll_query = direct_path
                 .file_stem()
@@ -2265,6 +2352,7 @@ mod imp {
             } else {
                 args
             };
+            set_last_launch_already_running(false);
             match shell_open_silent(&cand, pass_args) {
                 Ok(()) => return wait_for_launched_window(trimmed, cand_str, controller),
                 Err(e) => last_err = Some(e),
@@ -2724,6 +2812,7 @@ mod imp {
         _args: &[String],
         _controller: Option<&SafetyController>,
     ) -> Result<String, InputError> {
+        set_last_launch_already_running(false);
         if name.trim().is_empty() {
             return Err(InputError::Win32("应用名称不能为空".into()));
         }

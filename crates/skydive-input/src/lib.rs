@@ -23,7 +23,16 @@ pub use protection::{
     classify_foreground_signals, inspect_foreground_protection, ForegroundSignals,
     NotificationState, RectBounds,
 };
-pub use win32_input::SmtcSessionSnapshot;
+pub use win32_input::{
+    last_launch_was_already_running, reset_last_launch_already_running, HighResTimerGuard,
+    SmtcSessionSnapshot,
+};
+
+/// Enter a scoped 1ms Windows multimedia timer resolution guard (`timeBeginPeriod(1)` ->
+/// `timeEndPeriod(1)` on drop) for active input flight with 0% idle power impact.
+pub fn enter_high_res_timer() -> HighResTimerGuard {
+    HighResTimerGuard::enter()
+}
 
 /// Unique extra-info signature stamped onto every synthetic `SendInput` event
 /// emitted by Antigravity Skydive so the low-level hook never confuses AI
@@ -247,6 +256,7 @@ where
     if elev.foreground_elevated && !elev.self_elevated {
         return Err(InputError::ElevationRequired(elev.foreground_title));
     }
+    let _timer = enter_high_res_timer();
     if let Some(pt) = at {
         let glide = win32_input::adaptive_glide_duration_ms(win32_input::get_cursor_pos(), pt, 48);
         win32_input::move_mouse_smooth(pt, glide, controller, &mut on_cursor)?;
@@ -409,6 +419,8 @@ where
     F: FnMut(f64, f64, bool),
     O: FnMut(skydive_protocol::OverlayCommand),
 {
+    reset_last_launch_already_running();
+
     let elev = probe_elevation();
     if batch_needs_prebatch_focus_check(&batch.actions) {
         verify_step_focus(
@@ -432,6 +444,7 @@ where
     let mut active_target_title = batch.target_window_title.clone();
 
     let result = (|| {
+        let _timer = enter_high_res_timer();
         for act in &batch.actions {
             if controller.is_aborted() {
                 return Err(InputError::Aborted("收到 1ms 急停信号".into()));
@@ -1150,5 +1163,73 @@ mod tests {
             sessions.len(),
             sessions
         );
+    }
+
+    #[test]
+    fn high_res_timer_guard_and_launch_already_running_tracking_work() {
+        // 1) Scoped RAII timer guard acquires cleanly (nested & sequential) and restores on drop.
+        {
+            let outer = enter_high_res_timer();
+            #[cfg(windows)]
+            assert!(
+                outer.is_active(),
+                "timeBeginPeriod(1) should succeed on Windows"
+            );
+            {
+                let inner = HighResTimerGuard::enter();
+                #[cfg(windows)]
+                assert!(inner.is_active());
+                let t0 = std::time::Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                eprintln!(
+                    "[timer-smoke] Sleep(1) under HighResTimerGuard took {:?}",
+                    t0.elapsed()
+                );
+            }
+            #[cfg(windows)]
+            assert!(outer.is_active());
+        }
+
+        // 2) LaunchApp already-running flag tracks set/reset and clears at start of execute_batch.
+        reset_last_launch_already_running();
+        assert!(!last_launch_was_already_running());
+
+        win32_input::set_last_launch_already_running(true);
+        assert!(last_launch_was_already_running());
+
+        // execute_batch resets stale already-running state before running new actions.
+        let controller = SafetyController::new();
+        let batch = ActionBatch {
+            batch_id: "reset-launch-flag".into(),
+            intent: "清空旧标记".into(),
+            target_window_title: None,
+            risk_hint: RiskLevel::Safe,
+            continue_after: false,
+            actions: vec![DesktopAction::Annotate {
+                command: OverlayCommand::Clear { id: None },
+            }],
+        };
+        execute_batch_with_probe(
+            &batch,
+            &controller,
+            false,
+            || ElevationStatus {
+                foreground_title: "桌面".into(),
+                foreground_elevated: false,
+                self_elevated: false,
+            },
+            |_, _, _| {},
+            |_| {},
+        )
+        .expect("annotate batch should succeed");
+        assert!(
+            !last_launch_was_already_running(),
+            "execute_batch must reset LAST_LAUNCH_ALREADY_RUNNING at entry"
+        );
+
+        // 3) Cached is_self_elevated() returns consistent results across repeated calls.
+        let e1 = is_self_elevated();
+        let e2 = is_self_elevated();
+        assert_eq!(e1, e2);
     }
 }

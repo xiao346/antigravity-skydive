@@ -38,7 +38,7 @@ use skydive_voice::{
     match_fast_command_phrase, AudioCue, VoiceConfig, VoiceEngine, VoiceEvent,
     WakeConversationTracker, WakeDecision,
 };
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -59,6 +59,96 @@ const EVT_SPEAKING_STATE: &str = "skydive://speaking-state";
 
 const INITIAL_W: f64 = 112.0;
 const INITIAL_H: f64 = 100.0;
+const AI_CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Throttles high-frequency `OverlayCommand::AiCursor` glide/draw updates to ~60Hz (`>= 16ms`)
+/// while always emitting clicking/visibility state transitions (`clicking` edge or `visible == false`)
+/// immediately so click ripples and cursor hide never lag.
+struct AiCursorThrottler {
+    last_emit: Option<Instant>,
+    last_clicking: bool,
+    last_visible: bool,
+}
+
+impl AiCursorThrottler {
+    fn new() -> Self {
+        Self {
+            last_emit: None,
+            last_clicking: false,
+            last_visible: false,
+        }
+    }
+
+    fn should_emit_at(&mut self, visible: bool, clicking: bool, now: Instant) -> bool {
+        let state_transition =
+            !visible || clicking != self.last_clicking || visible != self.last_visible;
+        let interval_elapsed = self
+            .last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= AI_CURSOR_MIN_INTERVAL);
+        if state_transition || interval_elapsed {
+            self.last_emit = Some(now);
+            self.last_clicking = clicking;
+            self.last_visible = visible;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn should_emit(&mut self, visible: bool, clicking: bool) -> bool {
+        self.should_emit_at(visible, clicking, Instant::now())
+    }
+}
+
+/// Returns `true` when `schedule_continuation_turn` can safely skip the 140ms render settle
+/// delay (e.g. post-action verification already settled, `LaunchApp` focused an already-running
+/// window in ~5ms, or a `FocusWindow`-only batch ran without cold-launching a new app/URL).
+fn should_skip_continuation_delay(
+    batch: &ActionBatch,
+    post_verified_settled: bool,
+    last_launch_already_running: bool,
+) -> bool {
+    let has_launch_app = batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::LaunchApp { .. }));
+    let has_open_url = batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::OpenUrl { .. }));
+    let launch_already_running = has_launch_app && last_launch_already_running;
+    let launched_new_app = (has_launch_app && !launch_already_running) || has_open_url;
+    let focus_window_only = batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::FocusWindow { .. }))
+        && batch.actions.iter().all(|a| {
+            matches!(
+                a,
+                DesktopAction::FocusWindow { .. }
+                    | DesktopAction::Annotate { .. }
+                    | DesktopAction::Wait { .. }
+            )
+        });
+    !launched_new_app && (post_verified_settled || launch_already_running || focus_window_only)
+}
+
+enum StreamStep {
+    Action {
+        batch: ActionBatch,
+    },
+    End {
+        intent: String,
+        continue_after: bool,
+    },
+}
+
+struct ActiveStreamQueue {
+    batch_id: String,
+    turn_gen: u64,
+    tx: Option<std::sync::mpsc::Sender<StreamStep>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct BatchRunOpts {
@@ -74,6 +164,7 @@ struct AppState {
     agent_state: Mutex<AgentState>,
     subtitle: Mutex<String>,
     pending_approval: Mutex<Option<PendingApprovalEntry>>,
+    active_stream: Mutex<Option<ActiveStreamQueue>>,
     active_goal: Mutex<Option<String>>,
     last_model_reply: Mutex<Option<String>>,
     turn_generation: AtomicU64,
@@ -152,6 +243,18 @@ fn current_active_brain_turn(state: &AppState) -> Option<u64> {
     }
 }
 
+/// Immediately invalidates and closes any in-flight incremental streaming action queue.
+/// Returns `true` if a live streaming queue was active and cancelled.
+fn cancel_active_stream(state: &AppState) -> bool {
+    if let Some(mut q) = state.active_stream.lock().unwrap().take() {
+        q.cancelled.store(true, Ordering::SeqCst);
+        drop(q.tx.take());
+        true
+    } else {
+        false
+    }
+}
+
 /// Immediately invalidates any previous in-flight brain turn or multi-step continuation so a
 /// late `Status(Idle)` / `FinalReply` from an earlier turn can NEVER clobber `AgentState::Listening`.
 fn invalidate_active_turn_for_listening(state: &Arc<AppState>) {
@@ -160,6 +263,7 @@ fn invalidate_active_turn_for_listening(state: &Arc<AppState>) {
     state.active_brain_turn_gen.store(0, Ordering::Release);
     state.continuation_step.store(0, Ordering::Release);
     state.verify_retry_count.store(0, Ordering::Release);
+    cancel_active_stream(state);
     state.brain.cancel_now();
     state.safety.reset_abort();
     state.voice.stop_speaking();
@@ -650,6 +754,322 @@ fn schedule_verification_retry_turn(
     });
 }
 
+fn handle_batch_input_error(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    batch: ActionBatch,
+    err: InputError,
+    opts: BatchRunOpts,
+) -> String {
+    match err {
+        InputError::Aborted(msg) => {
+            *state.agent_state.lock().unwrap() = AgentState::Stopped;
+            *state.subtitle.lock().unwrap() = "已 1ms 急停并交还控制权".into();
+            emit_caption_delta(app, "已 1ms 急停并交还控制权", true, true);
+            emit_state(app, state);
+            maybe_finish_wake_turn(app, state);
+            msg
+        }
+        InputError::NeedsConfirmation(reason) => {
+            stage_danger_confirmation(app, state, batch, "tier1:needs_confirmation".into(), opts);
+            reason
+        }
+        InputError::ProtectedInput(reason) => {
+            // Item #6 Short-Circuit: NEVER retry protected security/bank/game input!
+            let clean_reason = reason
+                .trim_start_matches("[PROTECTED_INPUT]")
+                .trim()
+                .to_string();
+            let notice = match inspect_foreground_protection() {
+                Some(mut detected) => {
+                    detected.blocked_action = true;
+                    if detected.message.trim().is_empty() && !clean_reason.is_empty() {
+                        detected.message = clean_reason;
+                    }
+                    detected
+                }
+                None => ForegroundProtectionNotice {
+                    kind: ForegroundProtectionKind::ProtectedSecurityControl,
+                    window_title: foreground_elevation().foreground_title,
+                    message: if clean_reason.is_empty() {
+                        "当前窗口受系统安全限制，无法自动操作，请手动完成".to_string()
+                    } else {
+                        clean_reason
+                    },
+                    blocked_action: true,
+                },
+            };
+            surface_blocked_protection_notice(app, state, notice);
+            reason
+        }
+        InputError::ElevationRequired(title) => {
+            let notice = ForegroundProtectionNotice {
+                kind: ForegroundProtectionKind::ElevatedWindow,
+                window_title: title.clone(),
+                message: format!(
+                    "当前窗口「{title}」为管理员或系统保护权限，普通模式无法代点，请点提权重启或手动操作"
+                ),
+                blocked_action: true,
+            };
+            surface_blocked_protection_notice(app, state, notice);
+            format!("foreground window '{title}' requires elevation")
+        }
+        InputError::FocusChanged { expected, actual } => {
+            *state.agent_state.lock().unwrap() = AgentState::Stopped;
+            let msg = format!("窗口焦点已切换到「{actual}」，已自动停手保护");
+            *state.subtitle.lock().unwrap() = msg.clone();
+            emit_caption_delta(app, msg, true, true);
+            emit_state(app, state);
+            maybe_finish_wake_turn(app, state);
+            format!("focus changed from '{expected}' to '{actual}'")
+        }
+        other => {
+            *state.agent_state.lock().unwrap() = AgentState::Idle;
+            let msg = format!("操作中断：{other}");
+            *state.subtitle.lock().unwrap() = msg.clone();
+            emit_caption_delta(app, msg, true, true);
+            emit_state(app, state);
+            maybe_finish_wake_turn(app, state);
+            other.to_string()
+        }
+    }
+}
+
+/// Spawns a dedicated FIFO background worker thread for incremental streaming actions
+/// (`BrainEvent::StreamedAction` + `BrainEvent::StreamedBatchEnd`), preserving sequential
+/// execution, 1ms emergency-stop checks, 60Hz throttled `AiCursor`, and clean continuation.
+fn spawn_stream_action_worker(
+    app: AppHandle,
+    state: Arc<AppState>,
+    batch_id: String,
+    turn_gen: u64,
+    step_count: u8,
+    cancelled: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<StreamStep>,
+) {
+    std::thread::spawn(move || {
+        let mut cursor_throttler = AiCursorThrottler::new();
+        let mut cleared_target_title = false;
+        let mut had_cold_launch_or_url = false;
+        let mut had_launch_already_running = false;
+        let mut had_focus_window = false;
+        let mut had_other_ui_action = false;
+        let mut finished_or_errored = false;
+
+        while let Ok(step) = rx.recv() {
+            if cancelled.load(Ordering::Acquire)
+                || state.safety.is_aborted()
+                || state.turn_generation.load(Ordering::Acquire) != turn_gen
+            {
+                break;
+            }
+
+            match step {
+                StreamStep::Action { mut batch } => {
+                    if cleared_target_title {
+                        batch.target_window_title = None;
+                    }
+                    let is_launch_app = batch
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, DesktopAction::LaunchApp { .. }));
+                    let is_open_url = batch
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, DesktopAction::OpenUrl { .. }));
+                    let is_focus_window = batch
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, DesktopAction::FocusWindow { .. }));
+                    let is_other_ui = batch.actions.iter().any(|a| {
+                        !matches!(
+                            a,
+                            DesktopAction::LaunchApp { .. }
+                                | DesktopAction::OpenUrl { .. }
+                                | DesktopAction::FocusWindow { .. }
+                                | DesktopAction::Annotate { .. }
+                                | DesktopAction::Wait { .. }
+                        )
+                    });
+
+                    let app_cursor = app.clone();
+                    let app_overlay = app.clone();
+                    let res = skydive_input::execute_batch(
+                        &batch,
+                        &state.safety,
+                        |x, y, clicking| {
+                            if cursor_throttler.should_emit(true, clicking) {
+                                emit_overlay(
+                                    &app_cursor,
+                                    OverlayCommand::AiCursor {
+                                        x,
+                                        y,
+                                        visible: true,
+                                        clicking,
+                                        label: None,
+                                    },
+                                );
+                            }
+                        },
+                        |cmd| emit_overlay(&app_overlay, cmd),
+                    );
+
+                    match res {
+                        Ok(()) => {
+                            if is_launch_app {
+                                cleared_target_title = true;
+                                if skydive_input::last_launch_was_already_running() {
+                                    had_launch_already_running = true;
+                                } else {
+                                    had_cold_launch_or_url = true;
+                                }
+                            } else if is_open_url {
+                                cleared_target_title = true;
+                                had_cold_launch_or_url = true;
+                            } else if is_focus_window {
+                                cleared_target_title = true;
+                                had_focus_window = true;
+                            } else if is_other_ui {
+                                had_other_ui_action = true;
+                            }
+                        }
+                        Err(err) => {
+                            finished_or_errored = true;
+                            emit_overlay(
+                                &app,
+                                OverlayCommand::AiCursor {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    visible: false,
+                                    clicking: false,
+                                    label: None,
+                                },
+                            );
+                            if !cancelled.load(Ordering::Acquire)
+                                && state.turn_generation.load(Ordering::Acquire) == turn_gen
+                            {
+                                cancelled.store(true, Ordering::SeqCst);
+                                let _ = handle_batch_input_error(
+                                    &app,
+                                    &state,
+                                    batch,
+                                    err,
+                                    BatchRunOpts {
+                                        already_approved: false,
+                                        preserve_subtitle: true,
+                                        skip_verify: true,
+                                        turn_gen,
+                                        step_count,
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+                StreamStep::End {
+                    intent,
+                    continue_after,
+                } => {
+                    let has_pending_confirm = state.pending_approval.lock().unwrap().is_some();
+                    if has_pending_confirm
+                        || cancelled.load(Ordering::Acquire)
+                        || state.safety.is_aborted()
+                        || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                    {
+                        break;
+                    }
+                    emit_overlay(
+                        &app,
+                        OverlayCommand::AiCursor {
+                            x: 0.0,
+                            y: 0.0,
+                            visible: false,
+                            clicking: false,
+                            label: None,
+                        },
+                    );
+                    let can_continue = continue_after
+                        && step_count < MAX_CONTINUATION_STEPS
+                        && !state.safety.is_aborted()
+                        && turn_gen > 0
+                        && state.turn_generation.load(Ordering::Acquire) == turn_gen;
+                    if can_continue {
+                        let already_settled = !had_cold_launch_or_url
+                            && (had_launch_already_running
+                                || (had_focus_window && !had_other_ui_action));
+                        schedule_continuation_turn(
+                            app.clone(),
+                            Arc::clone(&state),
+                            intent,
+                            turn_gen,
+                            step_count + 1,
+                            already_settled,
+                        );
+                    } else {
+                        let still_no_pending = state.pending_approval.lock().unwrap().is_none();
+                        if still_no_pending
+                            && !cancelled.load(Ordering::Acquire)
+                            && !state.safety.is_aborted()
+                            && state.turn_generation.load(Ordering::Acquire) == turn_gen
+                        {
+                            let mut cur = state.agent_state.lock().unwrap();
+                            if *cur == AgentState::Acting {
+                                *cur = AgentState::Idle;
+                                drop(cur);
+                                emit_state(&app, &state);
+                                maybe_finish_wake_turn(&app, &state);
+                            }
+                        }
+                    }
+                    finished_or_errored = true;
+                    break;
+                }
+            }
+        }
+
+        // Always hide AiCursor on worker exit (idempotent).
+        emit_overlay(
+            &app,
+            OverlayCommand::AiCursor {
+                x: 0.0,
+                y: 0.0,
+                visible: false,
+                clicking: false,
+                label: None,
+            },
+        );
+
+        // Clean up our slot in `active_stream` if it still belongs to this worker.
+        {
+            let mut slot = state.active_stream.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|q| q.batch_id == batch_id && q.turn_gen == turn_gen)
+            {
+                *slot = None;
+            }
+        }
+
+        // Defense-in-depth: if the stream channel closed without `End` and wasn't externally
+        // cancelled/superseded, ensure the orb never stays stuck in `Acting`.
+        if !finished_or_errored
+            && state.pending_approval.lock().unwrap().is_none()
+            && !cancelled.load(Ordering::Acquire)
+            && !state.safety.is_aborted()
+            && state.turn_generation.load(Ordering::Acquire) == turn_gen
+        {
+            let mut cur = state.agent_state.lock().unwrap();
+            if *cur == AgentState::Acting {
+                *cur = AgentState::Idle;
+                drop(cur);
+                emit_state(&app, &state);
+                maybe_finish_wake_turn(&app, &state);
+            }
+        }
+    });
+}
+
 fn execute_batch_sync(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -696,21 +1116,24 @@ fn execute_batch_sync(
 
     let app_cursor = app.clone();
     let app_overlay = app.clone();
+    let mut cursor_throttler = AiCursorThrottler::new();
     let res = if opts.already_approved {
         execute_approved_batch(
             &batch,
             &state.safety,
             move |x, y, clicking| {
-                emit_overlay(
-                    &app_cursor,
-                    OverlayCommand::AiCursor {
-                        x,
-                        y,
-                        visible: true,
-                        clicking,
-                        label: None,
-                    },
-                );
+                if cursor_throttler.should_emit(true, clicking) {
+                    emit_overlay(
+                        &app_cursor,
+                        OverlayCommand::AiCursor {
+                            x,
+                            y,
+                            visible: true,
+                            clicking,
+                            label: None,
+                        },
+                    );
+                }
             },
             move |cmd| emit_overlay(&app_overlay, cmd),
         )
@@ -719,16 +1142,18 @@ fn execute_batch_sync(
             &batch,
             &state.safety,
             move |x, y, clicking| {
-                emit_overlay(
-                    &app_cursor,
-                    OverlayCommand::AiCursor {
-                        x,
-                        y,
-                        visible: true,
-                        clicking,
-                        label: None,
-                    },
-                );
+                if cursor_throttler.should_emit(true, clicking) {
+                    emit_overlay(
+                        &app_cursor,
+                        OverlayCommand::AiCursor {
+                            x,
+                            y,
+                            visible: true,
+                            clicking,
+                            label: None,
+                        },
+                    );
+                }
             },
             move |cmd| emit_overlay(&app_overlay, cmd),
         )
@@ -817,19 +1242,18 @@ fn execute_batch_sync(
                 && state.turn_generation.load(Ordering::Acquire) == opts.turn_gen;
 
             if can_continue {
-                let launched_new_app = batch.actions.iter().any(|a| {
-                    matches!(
-                        a,
-                        DesktopAction::LaunchApp { .. } | DesktopAction::OpenUrl { .. }
-                    )
-                });
+                let already_settled = should_skip_continuation_delay(
+                    &batch,
+                    post_verified_settled,
+                    skydive_input::last_launch_was_already_running(),
+                );
                 schedule_continuation_turn(
                     app.clone(),
                     Arc::clone(state),
                     batch.intent.clone(),
                     opts.turn_gen,
                     opts.step_count + 1,
-                    post_verified_settled && !launched_new_app,
+                    already_settled,
                 );
             } else {
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
@@ -843,76 +1267,7 @@ fn execute_batch_sync(
             }
             Ok(())
         }
-        Err(InputError::Aborted(msg)) => {
-            *state.agent_state.lock().unwrap() = AgentState::Stopped;
-            *state.subtitle.lock().unwrap() = "已 1ms 急停并交还控制权".into();
-            emit_caption_delta(app, "已 1ms 急停并交还控制权", true, true);
-            emit_state(app, state);
-            maybe_finish_wake_turn(app, state);
-            Err(msg)
-        }
-        Err(InputError::NeedsConfirmation(reason)) => {
-            stage_danger_confirmation(app, state, batch, "tier1:needs_confirmation".into(), opts);
-            Err(reason)
-        }
-        Err(InputError::ProtectedInput(reason)) => {
-            // Item #6 Short-Circuit: NEVER retry protected security/bank/game input!
-            let clean_reason = reason
-                .trim_start_matches("[PROTECTED_INPUT]")
-                .trim()
-                .to_string();
-            let notice = match inspect_foreground_protection() {
-                Some(mut detected) => {
-                    detected.blocked_action = true;
-                    if detected.message.trim().is_empty() && !clean_reason.is_empty() {
-                        detected.message = clean_reason;
-                    }
-                    detected
-                }
-                None => ForegroundProtectionNotice {
-                    kind: ForegroundProtectionKind::ProtectedSecurityControl,
-                    window_title: foreground_elevation().foreground_title,
-                    message: if clean_reason.is_empty() {
-                        "当前窗口受系统安全限制，无法自动操作，请手动完成".to_string()
-                    } else {
-                        clean_reason
-                    },
-                    blocked_action: true,
-                },
-            };
-            surface_blocked_protection_notice(app, state, notice);
-            Err(reason)
-        }
-        Err(InputError::ElevationRequired(title)) => {
-            let notice = ForegroundProtectionNotice {
-                kind: ForegroundProtectionKind::ElevatedWindow,
-                window_title: title.clone(),
-                message: format!(
-                    "当前窗口「{title}」为管理员或系统保护权限，普通模式无法代点，请点提权重启或手动操作"
-                ),
-                blocked_action: true,
-            };
-            surface_blocked_protection_notice(app, state, notice);
-            Err(format!("foreground window '{title}' requires elevation"))
-        }
-        Err(InputError::FocusChanged { expected, actual }) => {
-            *state.agent_state.lock().unwrap() = AgentState::Stopped;
-            let msg = format!("窗口焦点已切换到「{actual}」，已自动停手保护");
-            *state.subtitle.lock().unwrap() = msg.clone();
-            emit_caption_delta(app, msg, true, true);
-            emit_state(app, state);
-            maybe_finish_wake_turn(app, state);
-            Err(format!("focus changed from '{expected}' to '{actual}'"))
-        }
-        Err(e) => {
-            *state.agent_state.lock().unwrap() = AgentState::Idle;
-            let msg = format!("操作中断：{e}");
-            *state.subtitle.lock().unwrap() = msg.clone();
-            emit_caption_delta(app, msg, true, true);
-            emit_state(app, state);
-            maybe_finish_wake_turn(app, state);
-            Err(e.to_string())
-        }
+        Err(err) => Err(handle_batch_input_error(app, state, batch, err, opts)),
     }
 }
 
@@ -1146,6 +1501,7 @@ fn trigger_full_stop(app: &AppHandle, state: &Arc<AppState>, reason: StopReason)
     state.active_brain_turn_gen.store(0, Ordering::Release);
     state.continuation_step.store(0, Ordering::Release);
     state.verify_retry_count.store(0, Ordering::Release);
+    cancel_active_stream(state);
     *state.active_goal.lock().unwrap() = None;
     *state.last_model_reply.lock().unwrap() = None;
     state.safety.trigger_abort();
@@ -1358,6 +1714,7 @@ async fn perform_reset_conversation(
     state.active_brain_turn_gen.store(0, Ordering::Release);
     state.continuation_step.store(0, Ordering::Release);
     state.verify_retry_count.store(0, Ordering::Release);
+    cancel_active_stream(&state);
     *state.active_goal.lock().unwrap() = None;
     *state.last_model_reply.lock().unwrap() = None;
     state.safety.set_awaiting_confirm(false);
@@ -1411,6 +1768,7 @@ fn dispatch_user_text_command_with_prefetched_ui(
 
     // Invalidate any older in-flight brain turn before starting this new turn.
     state.active_brain_turn_gen.store(0, Ordering::Release);
+    cancel_active_stream(state);
     state.brain.cancel_now();
     state.safety.reset_abort();
     state.continuation_step.store(0, Ordering::Release);
@@ -1864,6 +2222,7 @@ fn main() {
                 agent_state: Mutex::new(AgentState::Idle),
                 subtitle: Mutex::new(initial_subtitle),
                 pending_approval: Mutex::new(None),
+                active_stream: Mutex::new(None),
                 active_goal: Mutex::new(None),
                 last_model_reply: Mutex::new(None),
                 turn_generation: AtomicU64::new(0),
@@ -1887,7 +2246,7 @@ fn main() {
 
             app.manage(Arc::clone(&shared_state));
 
-            // 0) Non-blocking Background Pre-Warming (Physical Mic + 280ms Pre-Roll + WinRT TTS + SenseVoice ASR + `agy acp`)
+            // 0) Non-blocking Parallel Background Pre-Warming (Physical Mic + 280ms Pre-Roll + WinRT TTS + SenseVoice ASR + Brain)
             let prewarm_state = Arc::clone(&shared_state);
             let prewarm_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -1896,12 +2255,17 @@ fn main() {
                 sync_asr_engine_status(&prewarm_handle, &prewarm_state);
 
                 let voice_for_mic = prewarm_state.voice.clone();
-                let mic_res = tokio::task::spawn_blocking(move || {
+                let mic_fut = tokio::task::spawn_blocking(move || {
                     let res = voice_for_mic.start_capture();
                     let dev = voice_for_mic.active_input_device_name();
                     (res, dev)
-                })
-                .await;
+                });
+
+                let provider = prewarm_state.config.lock().unwrap().brain_provider;
+                let brain_for_prewarm = prewarm_state.brain.clone();
+                let brain_fut = async move { brain_for_prewarm.prewarm().await };
+
+                let (mic_res, brain_res) = tokio::join!(mic_fut, brain_fut);
                 match mic_res {
                     Ok((Ok(()), dev)) => {
                         info!(
@@ -1917,15 +2281,12 @@ fn main() {
                     }
                 }
 
-                let provider = prewarm_state.config.lock().unwrap().brain_provider;
-                if provider == BrainProvider::AntigravityAcp {
-                    match prewarm_state.brain.prewarm().await {
-                        Ok(()) => {
-                            info!("Background `agy acp` pre-warm complete (fast model ready)");
-                        }
-                        Err(e) => {
-                            warn!("Background `agy acp` pre-warm warning: {e}");
-                        }
+                match brain_res {
+                    Ok(()) => {
+                        info!(?provider, "Background brain pre-warm complete");
+                    }
+                    Err(e) => {
+                        warn!(?provider, "Background brain pre-warm warning: {e}");
                     }
                 }
             });
@@ -2147,6 +2508,7 @@ fn main() {
             let mut voice_rx = shared_state.voice.subscribe();
             tauri::async_runtime::spawn(async move {
                 let mut last_emitted_amp: f32 = 0.0;
+                let mut realtime_audio_sent_this_session = false;
                 loop {
                     match voice_rx.recv().await {
                         Ok(VoiceEvent::Amplitude(level)) => {
@@ -2194,12 +2556,18 @@ fn main() {
                                     .0
                                     == WakeState::Standby;
                             if provider != BrainProvider::AntigravityAcp && !in_standby_gate {
-                                if let Err(e) = voice_state.brain.push_audio_pcm16k(&samples).await {
-                                    debug!("Realtime PCM forward skipped: {e}");
+                                match voice_state.brain.push_audio_pcm16k(&samples).await {
+                                    Ok(()) => {
+                                        realtime_audio_sent_this_session = true;
+                                    }
+                                    Err(e) => {
+                                        debug!("Realtime PCM forward skipped: {e}");
+                                    }
                                 }
                             }
                         }
                         Ok(VoiceEvent::SpeechStarted) => {
+                            realtime_audio_sent_this_session = false;
                             voice_state.speech_session_id.fetch_add(1, Ordering::AcqRel);
                             let (provider, hands_free) = {
                                 let c = voice_state.config.lock().unwrap();
@@ -2230,6 +2598,7 @@ fn main() {
                                     .store(0, Ordering::Release);
                                 voice_state.continuation_step.store(0, Ordering::Release);
                                 voice_state.verify_retry_count.store(0, Ordering::Release);
+                                cancel_active_stream(&voice_state);
                                 voice_state.brain.cancel_now();
                             }
                             *voice_state.agent_state.lock().unwrap() = AgentState::Listening;
@@ -2240,6 +2609,7 @@ fn main() {
                             // Feed a fresh screen frame to realtime WS brains as the user begins speaking,
                             // and arm a fresh active turn generation so realtime replies pass the gen guard.
                             if provider != BrainProvider::AntigravityAcp {
+                                cancel_active_stream(&voice_state);
                                 voice_state.safety.reset_abort();
                                 let turn_gen = voice_state
                                     .turn_generation
@@ -2270,10 +2640,81 @@ fn main() {
                         Ok(VoiceEvent::SpeechEnded) => {
                             last_emitted_amp = 0.0;
                             emit_voice_level(&voice_handle, 0.0);
-                            // If no UtteranceWav transitions us to Thinking within 260ms (e.g. silent press),
-                            // gently settle back to Idle — ONLY if no newer speech session has started!
+                            let had_realtime_audio = realtime_audio_sent_this_session;
+                            realtime_audio_sent_this_session = false;
+                            let provider = voice_state.config.lock().unwrap().brain_provider;
                             let ended_session =
                                 voice_state.speech_session_id.load(Ordering::Acquire);
+
+                            // For non-ACP realtime WS providers (Qwen-Omni / GLM-Realtime / Gemini Live),
+                            // local VAD stops sending `PcmChunk16k` at `SpeechEnded`. Flush a short 600ms
+                            // zero-PCM silence tail so server-side VAD / activity detection commits cleanly
+                            // without waiting indefinitely, and transition Listening -> Thinking cleanly!
+                            if provider != BrainProvider::AntigravityAcp && had_realtime_audio {
+                                {
+                                    let mut cur = voice_state.agent_state.lock().unwrap();
+                                    if *cur == AgentState::Listening {
+                                        *cur = AgentState::Thinking;
+                                        let mut sub = voice_state.subtitle.lock().unwrap();
+                                        let show_ellipsis = sub.as_str() == "正在聆听...";
+                                        if show_ellipsis {
+                                            *sub = "…".into();
+                                        }
+                                        drop(sub);
+                                        drop(cur);
+                                        if show_ellipsis {
+                                            emit_caption_delta(&voice_handle, "…", true, false);
+                                        }
+                                        emit_state(&voice_handle, &voice_state);
+                                    }
+                                }
+
+                                let h_rt = voice_handle.clone();
+                                let s_rt = Arc::clone(&voice_state);
+                                tauri::async_runtime::spawn(async move {
+                                    if s_rt.brain.is_connected().await {
+                                        let silence_chunk = vec![0i16; 3200]; // 200ms @ 16kHz
+                                        for _ in 0..3 {
+                                            if s_rt.speech_session_id.load(Ordering::Acquire)
+                                                != ended_session
+                                                || s_rt.safety.is_aborted()
+                                            {
+                                                return;
+                                            }
+                                            if let Err(e) =
+                                                s_rt.brain.push_audio_pcm16k(&silence_chunk).await
+                                            {
+                                                debug!("Realtime SpeechEnded silence tail skipped: {e}");
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    // Gentle fallback: if server VAD silently ignored faint noise,
+                                    // never leave the orb stuck in `Thinking` with "…".
+                                    tokio::time::sleep(Duration::from_secs(6)).await;
+                                    if s_rt.speech_session_id.load(Ordering::Acquire)
+                                        != ended_session
+                                    {
+                                        return;
+                                    }
+                                    let mut cur = s_rt.agent_state.lock().unwrap();
+                                    let mut sub = s_rt.subtitle.lock().unwrap();
+                                    if *cur == AgentState::Thinking && sub.as_str() == "…" {
+                                        *cur = AgentState::Idle;
+                                        sub.clear();
+                                        drop(sub);
+                                        drop(cur);
+                                        emit_caption_delta(&h_rt, "", true, true);
+                                        emit_state(&h_rt, &s_rt);
+                                        unpause_wake_without_reset(&h_rt, &s_rt);
+                                    }
+                                });
+                                continue;
+                            }
+
+                            // If no UtteranceWav transitions us to Thinking within 260ms (e.g. silent press),
+                            // gently settle back to Idle — ONLY if no newer speech session has started!
                             let h_settle = voice_handle.clone();
                             let s_settle = Arc::clone(&voice_state);
                             tauri::async_runtime::spawn(async move {
@@ -2305,6 +2746,7 @@ fn main() {
                         }
                         Ok(VoiceEvent::BargeInDetected) => {
                             info!("Voice barge-in detected; halting active speech/action immediately");
+                            realtime_audio_sent_this_session = false;
                             voice_state.speech_session_id.fetch_add(1, Ordering::AcqRel);
                             voice_state.turn_generation.fetch_add(1, Ordering::AcqRel);
                             voice_state
@@ -2312,6 +2754,7 @@ fn main() {
                                 .store(0, Ordering::Release);
                             voice_state.continuation_step.store(0, Ordering::Release);
                             voice_state.verify_retry_count.store(0, Ordering::Release);
+                            cancel_active_stream(&voice_state);
                             *voice_state.active_goal.lock().unwrap() = None;
                             *voice_state.last_model_reply.lock().unwrap() = None;
                             voice_state.safety.trigger_abort();
@@ -2367,6 +2810,7 @@ fn main() {
                                 voice_state
                                     .active_brain_turn_gen
                                     .store(0, Ordering::Release);
+                                cancel_active_stream(&voice_state);
                                 voice_state.brain.cancel_now();
                                 voice_state.continuation_step.store(0, Ordering::Release);
                                 voice_state.verify_retry_count.store(0, Ordering::Release);
@@ -2386,11 +2830,12 @@ fn main() {
                             let s_turn = Arc::clone(&voice_state);
                             tauri::async_runtime::spawn(async move {
                                 // 0) Speculative parallel UIA pre-extraction during active voice turns
-                                //    (NOT standby): overlaps the 20-80ms UIA walk with SenseVoice's
-                                //    ~60-90ms decode so complex LLM turns get ~0ms UIA wait, while
-                                //    fast local commands ignore the receiver with 0ms penalty!
-                                let prefetched_ui_rx = if !is_standby_gate
-                                    && provider == BrainProvider::AntigravityAcp
+                                //    AND standby first-breath commands (>=750ms, e.g. "sky，帮我..."):
+                                //    overlaps the 20-80ms UIA walk with SenseVoice's ~60-90ms decode
+                                //    so complex LLM turns get ~0ms UIA wait, while fast local or
+                                //    pixel-free commands ignore the receiver with 0ms penalty!
+                                let prefetched_ui_rx = if provider == BrainProvider::AntigravityAcp
+                                    && (!is_standby_gate || wav_bytes.len() > 24_000)
                                 {
                                     let (ui_tx, ui_rx) = tokio::sync::oneshot::channel();
                                     let vis_pre = Arc::clone(&s_turn.vision);
@@ -2742,6 +3187,7 @@ fn main() {
                 let mut observed_turn_gen: u64 = 0;
                 let mut streamed_delta = false;
                 let mut spoke_clause_this_turn = false;
+                let mut halted_stream_batch_id: Option<String> = None;
                 while let Some(ev) = brain_rx.recv().await {
                     let Some(turn_gen_snap) = current_active_brain_turn(&brain_state) else {
                         debug!("Dropping stale BrainEvent from superseded/interrupted turn");
@@ -2751,6 +3197,8 @@ fn main() {
                         observed_turn_gen = turn_gen_snap;
                         streamed_delta = false;
                         spoke_clause_this_turn = false;
+                        halted_stream_batch_id = None;
+                        cancel_active_stream(&brain_state);
                     }
 
                     match ev {
@@ -2870,10 +3318,154 @@ fn main() {
                             emit_overlay(&brain_handle, cmd);
                             emit_state(&brain_handle, &brain_state);
                         }
+                        BrainEvent::StreamedAction {
+                            batch_id,
+                            intent,
+                            target_window_title,
+                            action,
+                            is_first,
+                        } => {
+                            if current_active_brain_turn(&brain_state) != Some(turn_gen_snap) {
+                                continue;
+                            }
+                            if !is_first
+                                && halted_stream_batch_id.as_deref() == Some(batch_id.as_str())
+                            {
+                                continue;
+                            }
+
+                            let step_count = brain_state.continuation_step.load(Ordering::Acquire);
+                            let single_batch = ActionBatch {
+                                batch_id: batch_id.clone(),
+                                intent: intent.clone(),
+                                target_window_title,
+                                actions: vec![action],
+                                risk_hint: RiskLevel::Safe,
+                                continue_after: false,
+                            };
+
+                            // Tier-1 high-risk check BEFORE enqueueing any streamed action!
+                            let elev = foreground_elevation();
+                            let check = skydive_input::safety::evaluate_batch_risk(
+                                &single_batch,
+                                &elev.foreground_title,
+                            );
+                            if check.level == RiskLevel::HighRisk {
+                                halted_stream_batch_id = Some(batch_id);
+                                if cancel_active_stream(&brain_state) {
+                                    brain_state.safety.trigger_abort();
+                                }
+                                emit_overlay(
+                                    &brain_handle,
+                                    OverlayCommand::AiCursor {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        visible: false,
+                                        clicking: false,
+                                        label: None,
+                                    },
+                                );
+                                stage_danger_confirmation(
+                                    &brain_handle,
+                                    &brain_state,
+                                    single_batch,
+                                    check.matched_rule,
+                                    BatchRunOpts {
+                                        already_approved: false,
+                                        preserve_subtitle: true,
+                                        skip_verify: true,
+                                        turn_gen: turn_gen_snap,
+                                        step_count,
+                                    },
+                                );
+                                continue;
+                            }
+
+                            if is_first {
+                                halted_stream_batch_id = None;
+                                cancel_active_stream(&brain_state);
+                                brain_state.safety.reset_abort();
+                                brain_state.wake_tracker.lock().unwrap().set_busy(true);
+                                *brain_state.agent_state.lock().unwrap() = AgentState::Acting;
+                                {
+                                    let mut sub = brain_state.subtitle.lock().unwrap();
+                                    if sub.trim().is_empty() {
+                                        *sub = format!("正在执行：{intent}");
+                                    }
+                                }
+                                emit_state(&brain_handle, &brain_state);
+
+                                let (tx, rx) = std::sync::mpsc::channel::<StreamStep>();
+                                let cancelled = Arc::new(AtomicBool::new(false));
+                                let _ = tx.send(StreamStep::Action {
+                                    batch: single_batch,
+                                });
+                                *brain_state.active_stream.lock().unwrap() =
+                                    Some(ActiveStreamQueue {
+                                        batch_id: batch_id.clone(),
+                                        turn_gen: turn_gen_snap,
+                                        tx: Some(tx),
+                                        cancelled: Arc::clone(&cancelled),
+                                    });
+                                spawn_stream_action_worker(
+                                    brain_handle.clone(),
+                                    Arc::clone(&brain_state),
+                                    batch_id,
+                                    turn_gen_snap,
+                                    step_count,
+                                    cancelled,
+                                    rx,
+                                );
+                            } else {
+                                let guard = brain_state.active_stream.lock().unwrap();
+                                if let Some(q) = guard.as_ref() {
+                                    if q.batch_id == batch_id
+                                        && q.turn_gen == turn_gen_snap
+                                        && !q.cancelled.load(Ordering::Acquire)
+                                    {
+                                        if let Some(tx) = q.tx.as_ref() {
+                                            let _ = tx.send(StreamStep::Action {
+                                                batch: single_batch,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        BrainEvent::StreamedBatchEnd {
+                            batch_id,
+                            intent,
+                            continue_after,
+                        } => {
+                            if current_active_brain_turn(&brain_state) != Some(turn_gen_snap) {
+                                continue;
+                            }
+                            if halted_stream_batch_id.as_deref() == Some(batch_id.as_str()) {
+                                continue;
+                            }
+                            let mut guard = brain_state.active_stream.lock().unwrap();
+                            if let Some(q) = guard.as_mut() {
+                                if q.batch_id == batch_id
+                                    && q.turn_gen == turn_gen_snap
+                                    && !q.cancelled.load(Ordering::Acquire)
+                                {
+                                    if let Some(tx) = q.tx.take() {
+                                        let _ = tx.send(StreamStep::End {
+                                            intent,
+                                            continue_after,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         BrainEvent::ExecuteBatch(batch) => {
                             if current_active_brain_turn(&brain_state) != Some(turn_gen_snap) {
                                 continue;
                             }
+                            if halted_stream_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
+                                continue;
+                            }
+                            cancel_active_stream(&brain_state);
                             let step_count = brain_state.continuation_step.load(Ordering::Acquire);
                             spawn_action_batch_managed(
                                 &brain_handle,
@@ -2899,6 +3491,8 @@ fn main() {
                         BrainEvent::Error(err) => {
                             streamed_delta = false;
                             spoke_clause_this_turn = false;
+                            halted_stream_batch_id = None;
+                            cancel_active_stream(&brain_state);
                             warn!("Brain event error: {err}");
                             *brain_state.agent_state.lock().unwrap() = AgentState::Idle;
                             *brain_state.subtitle.lock().unwrap() = err.clone();
@@ -3372,5 +3966,86 @@ mod tests {
             tracker.current_state(true, healed_now + Duration::from_secs(16)),
             (WakeState::Standby, 0)
         );
+    }
+
+    #[test]
+    fn ai_cursor_throttler_caps_glide_and_draw_at_60hz_while_preserving_transitions() {
+        let mut throttler = AiCursorThrottler::new();
+        let t0 = Instant::now();
+
+        // First visible emit always fires immediately.
+        assert!(throttler.should_emit_at(true, false, t0));
+        // Rapid 120Hz glide updates (<16ms) are throttled.
+        assert!(!throttler.should_emit_at(true, false, t0 + Duration::from_millis(8)));
+        assert!(!throttler.should_emit_at(true, false, t0 + Duration::from_millis(15)));
+        // At >=16ms, next glide update fires cleanly.
+        assert!(throttler.should_emit_at(true, false, t0 + Duration::from_millis(16)));
+
+        // Clicking edge (false -> true) fires IMMEDIATELY even 2ms later!
+        assert!(throttler.should_emit_at(true, true, t0 + Duration::from_millis(18)));
+        // Sustained clicking during DrawPath 120Hz stroke is throttled to ~60Hz!
+        assert!(!throttler.should_emit_at(true, true, t0 + Duration::from_millis(26)));
+        assert!(throttler.should_emit_at(true, true, t0 + Duration::from_millis(34)));
+
+        // Release edge (true -> false) fires IMMEDIATELY!
+        assert!(throttler.should_emit_at(true, false, t0 + Duration::from_millis(36)));
+        // Hide transition (visible == false) fires IMMEDIATELY!
+        assert!(throttler.should_emit_at(false, false, t0 + Duration::from_millis(37)));
+    }
+
+    #[test]
+    fn should_skip_continuation_delay_skips_for_already_running_launch_and_focus_window() {
+        let launch_batch = ActionBatch {
+            batch_id: "b-launch".into(),
+            intent: "打开微信".into(),
+            target_window_title: None,
+            actions: vec![DesktopAction::LaunchApp {
+                name: "wechat".into(),
+                args: vec![],
+            }],
+            risk_hint: RiskLevel::Safe,
+            continue_after: true,
+        };
+        assert!(should_skip_continuation_delay(&launch_batch, false, true));
+        assert!(!should_skip_continuation_delay(&launch_batch, false, false));
+
+        let focus_batch = ActionBatch {
+            batch_id: "b-focus".into(),
+            intent: "切到QQ音乐".into(),
+            target_window_title: None,
+            actions: vec![DesktopAction::FocusWindow {
+                title_contains: "QQ音乐".into(),
+            }],
+            risk_hint: RiskLevel::Safe,
+            continue_after: true,
+        };
+        assert!(should_skip_continuation_delay(&focus_batch, false, false));
+
+        let url_batch = ActionBatch {
+            batch_id: "b-url".into(),
+            intent: "打开网页".into(),
+            target_window_title: None,
+            actions: vec![DesktopAction::OpenUrl {
+                url: "https://example.com".into(),
+            }],
+            risk_hint: RiskLevel::Safe,
+            continue_after: true,
+        };
+        assert!(!should_skip_continuation_delay(&url_batch, true, true));
+
+        let click_batch = ActionBatch {
+            batch_id: "b-click".into(),
+            intent: "点搜索".into(),
+            target_window_title: None,
+            actions: vec![DesktopAction::Click {
+                at: ScreenPoint { x: 100, y: 100 },
+                button: skydive_protocol::MouseButton::Left,
+                double: false,
+            }],
+            risk_hint: RiskLevel::Safe,
+            continue_after: true,
+        };
+        assert!(!should_skip_continuation_delay(&click_batch, false, false));
+        assert!(should_skip_continuation_delay(&click_batch, true, false));
     }
 }

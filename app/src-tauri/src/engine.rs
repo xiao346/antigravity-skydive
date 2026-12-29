@@ -8,13 +8,13 @@ use skydive_brain::{
 };
 use skydive_input::{InputError, SafetyController};
 use skydive_protocol::{
-    ActionBatch, AgentState, BrainProvider, DangerConfirmationRequest, DesktopAction,
+    now_ms, ActionBatch, AgentState, BrainProvider, DangerConfirmationRequest, DesktopAction,
     OverlayCommand, RiskLevel, ScreenFrameSummary, ScreenPoint, ScreenRect,
 };
 use skydive_vision::{
     compute_frame_fingerprint, compute_local_patch_fingerprint, frames_differ,
-    local_patches_differ, FrameFingerprint, LocalPatchFingerprint, UiTreeSnapshot, VisionBackend,
-    WindowsVisionBackend,
+    local_patches_differ, CapturedFrame, FrameFingerprint, LocalPatchFingerprint, UiTreeSnapshot,
+    VisionBackend, WindowsVisionBackend,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -48,7 +48,33 @@ pub fn caption_scale_reply(dir: CaptionScaleDirective) -> &'static str {
     }
 }
 
+/// Build a zero-UIA, zero-pixel minimal `ScreenFrameSummary` (<1ms) for pure
+/// pixel-free shortcut/scroll/window prompts so the brain gets live foreground title
+/// and display geometry without paying UIA walk or prompt token bloat.
+pub fn build_minimal_pixel_free_screen_summary() -> ScreenFrameSummary {
+    let fg = skydive_vision::display::foreground_window_meta();
+    let (width, height, scale_factor) = match skydive_vision::display::primary_display_info() {
+        Ok(d) => (d.width.max(1) as u32, d.height.max(1) as u32, d.scale_factor),
+        Err(_) => (1920, 1080, 1.0),
+    };
+    ScreenFrameSummary {
+        width,
+        height,
+        scale_factor,
+        foreground_title: fg.title,
+        foreground_elevated: fg.elevated,
+        elements: Vec::new(),
+        image_base64: None,
+        image_mime: None,
+        image_width: None,
+        image_height: None,
+        captured_at_ms: now_ms(),
+    }
+}
+
 /// Capture a fresh screen summary using the zero-duplicate-UIA speed optimization:
+/// - If `prompt_hint` is a pure pixel-free action (`is_pixel_free_action_prompt`), skip walking
+///   UIA completely and return minimal foreground + display metadata in <1ms!
 /// - If `prompt_hint` ALREADY obviously requires pixels (`needs_visual_inspection`, e.g. drawing,
 ///   visual queries, song selection), run WGC + UIA in parallel once (0ms wasted on UIA-first!).
 /// - Otherwise extract UIA once (or reuse `prefetched_ui` captured in parallel with SenseVoice!),
@@ -63,16 +89,10 @@ pub fn capture_screen_smart_with_prefetched_ui(
     if provider == BrainProvider::AntigravityAcp {
         if let Some(prompt) = prompt_hint {
             // Fast branch 0: pure pixel-free action (scroll, refresh, tab/window/app/edit shortcut)
-            // skips slow +2.5s screenshot upload completely while still running through the real AI!
+            // skips BOTH UIA tree walk and screenshot upload completely (<1ms) while still running
+            // through the real AI with live foreground title + display metadata!
             if is_pixel_free_action_prompt(prompt) {
-                if let Some(ui) = prefetched_ui.take() {
-                    if let Ok(fast_frame) = vision.assemble_from_precaptured_ui(ui, false) {
-                        return Some(fast_frame);
-                    }
-                }
-                if let Ok(fast_frame) = vision.capture_snapshot(false) {
-                    return Some(fast_frame);
-                }
+                return Some(build_minimal_pixel_free_screen_summary());
             }
 
             // Fast branch 1: we already have a fresh UIA snapshot extracted in parallel with ASR!
@@ -265,12 +285,12 @@ pub enum VerificationOutcome {
     ObstructedByPopup { popup_title: String },
 }
 
-/// Capture a lightweight screen fingerprint + dense local target patch + foreground title (~20ms).
-pub fn capture_lightweight_checkpoint_for_point(
-    vision: &WindowsVisionBackend,
+/// Compute a lightweight screen fingerprint + optional dense local target patch directly
+/// from an already-captured `CapturedFrame` (~0.02ms, zero WGC capture!).
+fn checkpoint_from_frame(
+    frame: &CapturedFrame,
     target_point: Option<ScreenPoint>,
-) -> Option<PostActionCheckpoint> {
-    let frame = vision.capture_screen_frame().ok()?;
+) -> PostActionCheckpoint {
     let fingerprint = compute_frame_fingerprint(&frame.rgba, frame.width, frame.height);
     let local_patch = target_point.map(|pt| {
         compute_local_patch_fingerprint(
@@ -284,20 +304,34 @@ pub fn capture_lightweight_checkpoint_for_point(
         )
     });
     let foreground_title = skydive_vision::display::foreground_window_meta().title;
-    Some(PostActionCheckpoint {
+    PostActionCheckpoint {
         fingerprint,
         local_patch,
         foreground_title,
-    })
+    }
 }
 
-/// Fast pre-action checkpoint: captures a fresh local target patch when `target_point` is present
-/// (or reuses a very recent cached global fingerprint in 0ms when no local point is needed).
+/// Capture a lightweight screen fingerprint + dense local target patch + foreground title (~20ms).
+pub fn capture_lightweight_checkpoint_for_point(
+    vision: &WindowsVisionBackend,
+    target_point: Option<ScreenPoint>,
+) -> Option<PostActionCheckpoint> {
+    let frame = vision.capture_screen_frame().ok()?;
+    Some(checkpoint_from_frame(&frame, target_point))
+}
+
+/// Fast pre-action checkpoint: checks `vision.recent_captured_frame_if_fresh(max_age_ms)` FIRST
+/// so BOTH the global fingerprint AND dense `target_point` local patch are computed directly from
+/// the cached `Arc<CapturedFrame>` in ~0.02ms (zero pre-click WGC hesitation!). Falls back to
+/// live screen capture only when no fresh cached frame exists.
 pub fn capture_lightweight_checkpoint_or_cached(
     vision: &WindowsVisionBackend,
     max_age_ms: u64,
     target_point: Option<ScreenPoint>,
 ) -> Option<PostActionCheckpoint> {
+    if let Some(frame) = vision.recent_captured_frame_if_fresh(max_age_ms) {
+        return Some(checkpoint_from_frame(&frame, target_point));
+    }
     if target_point.is_none() {
         if let Some(fingerprint) = vision.recent_fingerprint_if_fresh(max_age_ms) {
             let foreground_title = skydive_vision::display::foreground_window_meta().title;
@@ -615,19 +649,25 @@ pub fn reconcile_approved_target_window(
 }
 
 /// Returns `true` when an incoming `BrainEvent::Status` should NOT overwrite the current
-/// `AgentState` (e.g. a trailing `Status(Idle)` emitted by a realtime brain right after
-/// `ExecuteBatch` must never clobber an active `AwaitingConfirm` popup or running `Acting` batch).
+/// `AgentState` (e.g. a trailing `Status(Idle)` / `Status(Acting)` / `Status(Guiding)` must
+/// never clobber an active `AwaitingConfirm` popup, and trailing `Status(Idle)` must never
+/// clobber a running `Acting` batch).
 pub fn should_preserve_agent_state_on_brain_status(
     current: AgentState,
     incoming: AgentState,
     has_pending_confirm: bool,
     ai_acting: bool,
 ) -> bool {
+    if (has_pending_confirm || current == AgentState::AwaitingConfirm)
+        && matches!(
+            incoming,
+            AgentState::Idle | AgentState::Acting | AgentState::Guiding
+        )
+    {
+        return true;
+    }
     if incoming != AgentState::Idle {
         return false;
-    }
-    if has_pending_confirm || current == AgentState::AwaitingConfirm {
-        return true;
     }
     ai_acting || current == AgentState::Acting
 }
@@ -1235,6 +1275,24 @@ mod tests {
             false
         ));
         assert!(should_preserve_agent_state_on_brain_status(
+            AgentState::AwaitingConfirm,
+            AgentState::Acting,
+            true,
+            false
+        ));
+        assert!(should_preserve_agent_state_on_brain_status(
+            AgentState::AwaitingConfirm,
+            AgentState::Guiding,
+            true,
+            false
+        ));
+        assert!(should_preserve_agent_state_on_brain_status(
+            AgentState::Idle,
+            AgentState::Acting,
+            true,
+            false
+        ));
+        assert!(should_preserve_agent_state_on_brain_status(
             AgentState::Acting,
             AgentState::Idle,
             false,
@@ -1299,5 +1357,55 @@ mod tests {
         assert!(res.is_ok(), "approved high-risk batch must execute cleanly: {res:?}");
         assert_eq!(overlay_count, 1);
         assert!(!safety.is_ai_acting());
+    }
+
+    #[test]
+    fn pixel_free_prompt_returns_minimal_screen_summary_without_uia_or_image() {
+        let vision = WindowsVisionBackend::new();
+        let summary = capture_screen_smart_with_prefetched_ui(
+            &vision,
+            Some("往下滚"),
+            BrainProvider::AntigravityAcp,
+            None,
+        )
+        .expect("pixel-free prompt should return minimal summary");
+
+        assert!(summary.elements.is_empty(), "pixel-free prompt must skip UIA walk");
+        assert!(summary.image_base64.is_none(), "pixel-free prompt must not capture image");
+        assert!(summary.width > 0 && summary.height > 0);
+    }
+
+    #[test]
+    fn checkpoint_from_frame_computes_both_global_fingerprint_and_local_patch() {
+        let width = 128u32;
+        let height = 96u32;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                rgba[idx] = (x * 2) as u8;
+                rgba[idx + 1] = (y * 2) as u8;
+                rgba[idx + 2] = 128;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let frame = CapturedFrame {
+            width,
+            height,
+            origin_x: 0,
+            origin_y: 0,
+            scale_factor: 1.0,
+            rgba,
+            captured_at_ms: now_ms(),
+            backend: skydive_vision::CaptureMethod::Synthetic,
+        };
+
+        let cp = checkpoint_from_frame(&frame, Some(ScreenPoint { x: 64, y: 48 }));
+        assert_eq!(cp.fingerprint.width, width);
+        assert_eq!(cp.fingerprint.height, height);
+        assert!(
+            cp.local_patch.is_some(),
+            "cached frame checkpoint must populate local_patch for pointer target"
+        );
     }
 }

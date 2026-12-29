@@ -6,6 +6,40 @@
 
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 
+fn apply_atomic_window_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+
+        if let Ok(hwnd_raw) = win.hwnd() {
+            let hwnd = HWND(hwnd_raw.0);
+            if !hwnd.0.is_null() {
+                let ok = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .is_ok()
+                };
+                if ok {
+                    return;
+                }
+            }
+        }
+    }
+
+    let _ = win.set_size(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
 #[cfg(windows)]
 pub fn harden_overlay_window(win: &WebviewWindow) {
     use windows::Win32::Foundation::HWND;
@@ -63,18 +97,18 @@ fn monitor_work_bounds(win: &WebviewWindow) -> (i32, i32) {
 /// Dock the optical glass orb gracefully at top-center (matching official Skydive).
 pub fn position_orb_top_center(win: &WebviewWindow, logical_w: f64, logical_h: f64) {
     let scale = win.scale_factor().unwrap_or(1.0);
-    let pw = (logical_w * scale).round() as u32;
-    let ph = (logical_h * scale).round() as u32;
+    let pw = (logical_w * scale).round() as i32;
+    let ph = (logical_h * scale).round() as i32;
     let (sw, _sh) = monitor_work_bounds(win);
 
-    let x = ((sw - pw as i32) / 2).max(12);
+    let x = ((sw - pw) / 2).max(12);
     let y = (16.0 * scale).round() as i32;
 
-    let _ = win.set_size(PhysicalSize::new(pw, ph));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    apply_atomic_window_bounds(win, x, y, pw, ph);
 }
 
-/// Resize the floating widget while preserving the horizontal center & top Y of the orb.
+/// Resize the floating widget atomically via a single Win32 `SetWindowPos` while preserving
+/// the horizontal center & top Y of the orb, skipping redundant calls when live bounds match.
 pub fn resize_anchored_top_center(win: &WebviewWindow, logical_w: f64, logical_h: f64) {
     let scale = win.scale_factor().unwrap_or(1.0);
     let new_w = (logical_w.clamp(100.0, 920.0) * scale).round() as i32;
@@ -93,8 +127,18 @@ pub fn resize_anchored_top_center(win: &WebviewWindow, logical_w: f64, logical_h
     let new_x = (center_x - new_w / 2).clamp(pad, (sw - new_w - pad).max(pad));
     let new_y = top_y.clamp(pad, (sh - new_h - pad).max(pad));
 
-    let _ = win.set_size(PhysicalSize::new(new_w as u32, new_h as u32));
-    let _ = win.set_position(PhysicalPosition::new(new_x, new_y));
+    let target = (new_x, new_y, new_w, new_h);
+    let current = (
+        old_pos.x,
+        old_pos.y,
+        old_size.width as i32,
+        old_size.height as i32,
+    );
+    if current == target {
+        return;
+    }
+
+    apply_atomic_window_bounds(win, new_x, new_y, new_w, new_h);
 }
 
 /// Capture the active external (non-Skydive) foreground window `(hwnd, title)` at the moment a

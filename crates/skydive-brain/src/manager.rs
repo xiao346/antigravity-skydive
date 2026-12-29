@@ -306,13 +306,40 @@ impl BrainManager {
     }
 
     /// Pre-warms the active brain session silently in the background (no UI events emitted).
-    /// When `AntigravityAcp` is active, connects `agy acp`, completes `initialize` + `session/new`,
-    /// and selects `agy_fast_model` so the very first user turn is already hot.
+    /// - `AntigravityAcp`: connects `agy acp`, completes `initialize` + `session/new`,
+    ///   and selects `agy_fast_model` so the very first user turn is already hot.
+    /// - `DomesticRealtime` / `GoogleGeminiLive`: when a non-demo real API key is configured,
+    ///   silently initiates the WebSocket TLS handshake + session setup in the background
+    ///   (suppressing prewarm connection errors so no spurious UI alerts fire).
     pub async fn prewarm(&self) -> Result<(), BrainError> {
         self.ensure_bridge_started();
-        match self.active_provider() {
+        let cfg = self.config();
+        match cfg.brain_provider {
             BrainProvider::AntigravityAcp => self.inner.acp.prewarm().await,
-            BrainProvider::DomesticRealtime | BrainProvider::GoogleGeminiLive => Ok(()),
+            BrainProvider::DomesticRealtime => {
+                if is_likely_real_api_key(&cfg.domestic_api_key)
+                    && !self.inner.domestic.is_connected().await
+                {
+                    let domestic = Arc::clone(&self.inner.domestic);
+                    tokio::spawn(async move {
+                        let silence = [0i16; 160];
+                        let _ = domestic.push_audio_pcm16k(&silence).await;
+                    });
+                }
+                Ok(())
+            }
+            BrainProvider::GoogleGeminiLive => {
+                if is_likely_real_api_key(&cfg.gemini_api_key)
+                    && !self.inner.gemini.is_connected().await
+                {
+                    let gemini = Arc::clone(&self.inner.gemini);
+                    tokio::spawn(async move {
+                        let silence = [0i16; 160];
+                        let _ = gemini.push_audio_pcm16k(&silence).await;
+                    });
+                }
+                Ok(())
+            }
         }
     }
 
@@ -382,4 +409,17 @@ impl BrainManager {
         let prefs = self.memory_preferences();
         is_exact_fast_voice_command(text, &prefs)
     }
+}
+
+/// Heuristic filter so silent background WS prewarm only opens real network connections
+/// when the user configured a genuine API key (skipping empty or synthetic test/demo keys).
+fn is_likely_real_api_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.len() < 16 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    !["demo", "test", "fake", "dummy", "placeholder", "example"]
+        .iter()
+        .any(|marker| lower.contains(marker))
 }

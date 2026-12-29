@@ -24,7 +24,9 @@ pub mod router;
 pub mod tools;
 pub mod util;
 
-pub use acp::{discover_agy_binary, AntigravityAcpBrain, ClauseSplitter};
+pub use acp::{
+    build_session_close_request, discover_agy_binary, AntigravityAcpBrain, ClauseSplitter,
+};
 pub use domestic::DomesticRealtimeBrain;
 pub use events::{
     validate_brain_config, BrainError, BrainEvent, BrainSession, BrainTurnInput,
@@ -43,7 +45,8 @@ pub use memory::{
 };
 pub use parser::{
     format_screen_context, parse_structured_response, resolve_som_point, resolve_som_rect,
-    ParsedBrainResponse, StreamingReplyFilter, SKYDIVE_SYSTEM_INSTRUCTION,
+    IncrementalPlanActionScanner, IncrementalScanOutput, ParsedBrainResponse, StreamedActionEvent,
+    StreamingReplyFilter, SKYDIVE_SYSTEM_INSTRUCTION,
 };
 pub use router::{
     detect_caption_scale, has_drawing_intent, is_act_request, is_deep_coding_task,
@@ -63,8 +66,9 @@ mod tests {
     use super::*;
     use crate::acp::{
         build_acp_prompt_blocks, build_cancel_notification, build_initialize_request,
-        build_prompt_request, build_session_new_request, build_set_model_request,
-        extract_acp_message_chunk,
+        build_prompt_request, build_session_close_request, build_session_new_request,
+        build_set_model_request, dispatch_plan_events, extract_acp_message_chunk,
+        is_continuation_or_verify_prompt, session_new_models_empty,
     };
     use crate::domestic::{
         build_domestic_audio_append, build_domestic_cancel, build_domestic_image_append,
@@ -184,14 +188,14 @@ mod tests {
         assert_eq!(code_route.intent, SuggestedIntent::CodeOrDeep);
         assert!(!code_route.attach_image);
 
-        // Straightforward GUI action with rich UIA tree -> fast model (`claude-sonnet-5-5-low`), text-only UI tree!
+        // Straightforward GUI action with rich UIA tree -> fast model (`gemini-4-hydrogen-low`), text-only UI tree!
         let rich_screen = sample_screen(8, true);
         let gui_route = route_turn(
             &BrainTurnInput::text("帮我点开设置里的显示").with_screen(Some(rich_screen)),
             &cfg,
         );
         assert_eq!(gui_route.model_tier, ModelTier::Fast);
-        assert_eq!(gui_route.target_model_id, "claude-sonnet-5-5-low");
+        assert_eq!(gui_route.target_model_id, "gemini-4-hydrogen-low");
         assert_eq!(gui_route.intent, SuggestedIntent::Act);
         assert!(!gui_route.attach_image);
 
@@ -1794,15 +1798,192 @@ mod tests {
     }
 
     #[test]
-    fn default_agy_fast_model_is_claude_sonnet_low() {
+    fn default_agy_fast_model_is_gemini_4_hydrogen_low() {
         let cfg = SkydiveConfig::default();
-        assert_eq!(cfg.agy_fast_model, "claude-sonnet-5-5-low");
+        assert_eq!(cfg.agy_fast_model, "gemini-4-hydrogen-low");
 
         let mut empty_fast = cfg.clone();
         empty_fast.agy_fast_model = "   ".into();
         let route = route_turn(&BrainTurnInput::text("你好"), &empty_fast);
         assert_eq!(route.model_tier, ModelTier::Fast);
-        assert_eq!(route.target_model_id, "claude-sonnet-5-5-low");
+        assert_eq!(route.target_model_id, "gemini-4-hydrogen-low");
+    }
+
+    #[test]
+    fn acp_session_close_builder_avail_check_and_rotation_guards() {
+        let close = build_session_close_request(7, "sid-42");
+        assert_eq!(close["jsonrpc"], "2.0");
+        assert_eq!(close["id"], 7);
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sid-42");
+
+        // Cold `avail=0` detection
+        assert!(session_new_models_empty(&json!({
+            "sessionId": "sid-1",
+            "models": { "currentModelId": "gemini-4-neon-high", "availableModels": [] }
+        })));
+        assert!(session_new_models_empty(&json!({ "sessionId": "sid-1" })));
+        assert!(!session_new_models_empty(&json!({
+            "sessionId": "sid-1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [{ "modelId": "gemini-4-hydrogen-low" }]
+            }
+        })));
+
+        // Continuation & verification turns must never trigger mid-flow context rotation
+        assert!(is_continuation_or_verify_prompt(Some(
+            "上一步已完成，请观察当前最新屏幕继续完成任务"
+        )));
+        assert!(is_continuation_or_verify_prompt(Some(
+            "刚执行「点击按钮」后屏幕几乎没有变化"
+        )));
+        assert!(!is_continuation_or_verify_prompt(Some("帮我画个笑脸")));
+        assert!(!is_continuation_or_verify_prompt(None));
+    }
+
+    #[test]
+    fn clause_splitter_flushes_unpunctuated_reply_when_plan_tag_starts() {
+        let mut filter = StreamingReplyFilter::new();
+        let mut splitter = ClauseSplitter::new();
+        let mut emitted = Vec::new();
+
+        for chunk in ["刷好了", "\n<skydive_plan>\n{\"action_batch\":null}"] {
+            let was_sup = filter.is_suppressing();
+            if let Some(delta) = filter.push(chunk) {
+                emitted.extend(splitter.push(&delta));
+            }
+            if !was_sup && filter.is_suppressing() {
+                if let Some(rem) = splitter.finish() {
+                    emitted.push(rem);
+                }
+            }
+        }
+
+        // Unpunctuated short reply was flushed immediately on `<skydive_plan` start (NOT held until `</skydive_plan>`!)
+        assert_eq!(emitted, vec!["刷好了"]);
+        assert_eq!(splitter.finish(), None);
+    }
+
+    #[test]
+    fn dispatch_plan_events_handles_streamed_non_streamed_and_mid_stream_abort() {
+        let screen = sample_screen(6, false);
+
+        // 1. Multi-action streamed batch -> StreamedAction(s) + StreamedBatchEnd, NO double ExecuteBatch!
+        let mut scanner = IncrementalPlanActionScanner::new();
+        let raw = "好的。\n<skydive_plan>{\"action_batch\":{\"intent\":\"搜索显示\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":2},{\"action\":\"type_text\",\"text\":\"显示\",\"press_enter\":true}],\"continue_after\":true}}</skydive_plan>";
+        let scan = scanner.scan(raw, Some(&screen));
+        assert_eq!(scan.actions.len(), 2);
+        let streamed_bid = scan.actions[0].batch_id.clone();
+
+        let parsed = parse_structured_response(raw, Some(&screen));
+        let mut events = Vec::new();
+        let dispatched = dispatch_plan_events(
+            parsed.caption_scale,
+            parsed.overlay_commands,
+            parsed.action_batch,
+            &scanner,
+            None,
+            false,
+            &mut |ev| events.push(ev),
+        );
+        assert!(dispatched);
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, BrainEvent::ExecuteBatch(_))));
+        assert!(matches!(
+            events.as_slice(),
+            [BrainEvent::StreamedBatchEnd {
+                batch_id,
+                intent,
+                continue_after: true,
+            }] if batch_id == &streamed_bid && intent == "搜索显示"
+        ));
+
+        // 2. Single-action batch -> normal ExecuteBatch, NO StreamedBatchEnd!
+        let mut single_scanner = IncrementalPlanActionScanner::new();
+        let raw_single = "点一下。\n<skydive_plan>{\"action_batch\":{\"intent\":\"点搜索\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":2}]}}</skydive_plan>";
+        assert!(single_scanner.scan(raw_single, Some(&screen)).actions.is_empty());
+        let parsed_single = parse_structured_response(raw_single, Some(&screen));
+        let mut single_events = Vec::new();
+        dispatch_plan_events(
+            parsed_single.caption_scale,
+            parsed_single.overlay_commands,
+            parsed_single.action_batch,
+            &single_scanner,
+            None,
+            false,
+            &mut |ev| single_events.push(ev),
+        );
+        assert!(single_events
+            .iter()
+            .any(|e| matches!(e, BrainEvent::ExecuteBatch(_))));
+        assert!(single_events
+            .iter()
+            .all(|e| !matches!(e, BrainEvent::StreamedBatchEnd { .. })));
+
+        // 3. Mid-stream dangerous action abort (2-chunk arrival) -> omits StreamedBatchEnd &
+        //    Status(Acting) so ExecuteBatch cancels/replaces the stream directly without racing
+        //    AwaitingConfirm, and escalates to HighRisk even if batch.risk_hint was Caution!
+        let mut abort_scanner = IncrementalPlanActionScanner::new();
+        let mut abort_acc = String::from(
+            "删除。\n<skydive_plan>{\"action_batch\":{\"intent\":\"整理\",\"risk_hint\":\"safe\",\"actions\":[{\"action\":\"click\",\"som_id\":2},",
+        );
+        let abort_c1 = abort_scanner.scan(&abort_acc, Some(&screen));
+        assert_eq!(abort_c1.actions.len(), 1);
+        abort_acc.push_str(
+            "{\"action\":\"hotkey\",\"keys\":[\"Shift\",\"Delete\"]}]}}</skydive_plan>",
+        );
+        let abort_c2 = abort_scanner.scan(&abort_acc, Some(&screen));
+        assert!(abort_c2.actions.is_empty());
+        assert!(abort_c2.aborted_mid_stream);
+        let mut parsed_abort = parse_structured_response(&abort_acc, Some(&screen));
+        // Even if batch.risk_hint were Caution, aborted_mid_stream MUST escalate to HighRisk!
+        parsed_abort.action_batch.as_mut().unwrap().risk_hint = RiskLevel::Caution;
+        let mut abort_events = Vec::new();
+        dispatch_plan_events(
+            parsed_abort.caption_scale,
+            parsed_abort.overlay_commands,
+            parsed_abort.action_batch,
+            &abort_scanner,
+            None,
+            false,
+            &mut |ev| abort_events.push(ev),
+        );
+        assert!(abort_events
+            .iter()
+            .all(|e| !matches!(e, BrainEvent::StreamedBatchEnd { .. })));
+        assert!(abort_events
+            .iter()
+            .all(|e| !matches!(e, BrainEvent::Status(AgentState::Acting))));
+        let confirm_batch = abort_events.iter().find_map(|e| match e {
+            BrainEvent::ExecuteBatch(b) => Some(b),
+            _ => None,
+        });
+        let confirm_batch = confirm_batch.expect("expected ExecuteBatch for remaining high-risk action");
+        assert_eq!(confirm_batch.actions.len(), 1);
+        assert_eq!(confirm_batch.risk_hint, RiskLevel::HighRisk);
+
+        // 4. When post_risk_unsafe fires with NO remaining actions -> emits StreamedBatchEnd(continue_after=false)
+        let mut empty_rem_events = Vec::new();
+        let mut parsed_done = parse_structured_response(raw, Some(&screen));
+        parsed_done.action_batch.as_mut().unwrap().risk_hint = RiskLevel::HighRisk;
+        dispatch_plan_events(
+            parsed_done.caption_scale,
+            parsed_done.overlay_commands,
+            parsed_done.action_batch,
+            &scanner,
+            None,
+            false,
+            &mut |ev| empty_rem_events.push(ev),
+        );
+        assert!(matches!(
+            empty_rem_events.as_slice(),
+            [BrainEvent::StreamedBatchEnd {
+                continue_after: false,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1941,7 +2122,7 @@ mod tests {
     async fn live_agy_acp_smoke() {
         let bin = discover_agy_binary().expect("agy binary should be discoverable");
         let cfg = SkydiveConfig::default();
-        assert_eq!(cfg.agy_fast_model, "claude-sonnet-5-5-low");
+        assert_eq!(cfg.agy_fast_model, "gemini-4-hydrogen-low");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let brain = AntigravityAcpBrain::new(cfg, ".", tx).with_binary_path(bin);
 
@@ -1952,7 +2133,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "prewarm must not emit UI events");
         assert_eq!(
             brain.current_model_id().await.as_deref(),
-            Some("claude-sonnet-5-5-low")
+            Some("gemini-4-hydrogen-low")
         );
 
         let t_turn = std::time::Instant::now();
@@ -1982,7 +2163,7 @@ mod tests {
         assert!(got_final, "expected FinalReply from live agy acp");
         assert!(got_clause, "expected SpeakClause from live agy acp");
         eprintln!(
-            "[live_agy_acp_smoke] model=claude-sonnet-5-5-low prewarm={}ms turn={}ms reply={:?}",
+            "[live_agy_acp_smoke] model=gemini-4-hydrogen-low prewarm={}ms turn={}ms reply={:?}",
             prewarm_ms, turn_ms, final_text
         );
 
