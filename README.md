@@ -28,13 +28,13 @@
   <a href="#build-from-source"><strong>Build from Source</strong></a>
 </p>
 
-<sub>Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; Per-User Zero-UAC Setup &nbsp;&middot;&nbsp; MIT License</sub>
+<sub>Supports Antigravity & DeepSeek &nbsp;&middot;&nbsp; Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; Per-User Zero-UAC Setup &nbsp;&middot;&nbsp; MIT License</sub>
 
 </div>
 
 ---
 
-Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up to eliminate every one of those bottlenecks — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.62 MB** Windows installer.
+Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up and natively supports both **Antigravity** and **DeepSeek** users — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.62 MB** Windows installer.
 
 ## Why Skye Feels Instant
 
@@ -47,6 +47,7 @@ Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or
 | **Fast, Accurate Grounding** | **Smart screenshot skip** + **UIA & High-DPI SoM** | Skips redundant image captures on pure commands; blends bounded **80 ms Windows UI Automation** trees with DPI-accurate **Set-of-Mark (`[1] [2] [3]`)** annotations on custom UIs. |
 | **Silky Motion & Warm Engine** | **`1.5 ms`** Windows timing · **`31 ms`** warm recycling | Scoped Win32 `timeBeginPeriod(1)` turns choppy 15ms timer ticks into fluid Bezier cursor motion; in-process warm `agy acp` session rotation every 8 visual turns eliminates 10-second cold respawn stalls. |
 | **Human-First Safety** | **`~1 ms`** physical stop · **Local risk gate** | Nudging the mouse or double-tapping `Esc` halts everything at the Win32 hook layer in ~1ms; financial, destructive, account, and security actions pause behind a mandatory local confirmation card. |
+| **Dual Brain Ready** | **Supports Antigravity & DeepSeek** | Zero-API-key auto-connect for Antigravity users, or switch straight to **DeepSeek (`deepseek-flash`)** in Settings with your own key — no Antigravity required. |
 | **Featherweight Native Footprint** | **`4.62 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
 
 ---

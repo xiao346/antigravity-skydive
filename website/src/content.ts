@@ -190,7 +190,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       subtitle:
         '喊一声 sky 开口说话，Skye 就能看懂屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。',
       cta: '下载 Windows 安装包',
-      metaLine: `Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT 开源`,
+      metaLine: `支持 Antigravity & DeepSeek · Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT 开源`,
       orbStageLabel: 'Skye 实时 WebGL2 流体光球交互预览',
       orbStateGroupLabel: '切换 Skye 光球运行状态',
       orbInteractHint: '移动指针可折射三维光丝，点击光球可触发声波共振',
@@ -534,7 +534,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       copiedLabel: '已复制构建命令',
     },
     footer: {
-      tagline: 'Windows 原生开源 AI 桌面伙伴',
+      tagline: 'Windows 原生开源 AI 桌面伙伴 · 支持 Antigravity & DeepSeek',
       github: 'GitHub 仓库',
       releases: '版本发布',
       license: 'MIT 开源协议',
@@ -560,7 +560,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       subtitle:
         'Say "sky" and speak naturally. Skye reads your Windows screen to click, type, and run apps for you, with a 1ms mouse-move stop anytime.',
       cta: 'Download for Windows',
-      metaLine: `Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT open source`,
+      metaLine: `Works with Antigravity & DeepSeek · Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT open source`,
       orbStageLabel: 'Interactive live WebGL2 liquid-silk Skye orb showcase',
       orbStateGroupLabel: 'Switch live Skye orb state',
       orbInteractHint: 'Move pointer to refract 3D silk ribbons, or click the orb for a voice pulse',
@@ -904,7 +904,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       copiedLabel: 'Build commands copied',
     },
     footer: {
-      tagline: 'Native open-source AI desktop companion for Windows',
+      tagline: 'Native open-source AI desktop companion for Windows · Antigravity & DeepSeek',
       github: 'GitHub',
       releases: 'Releases',
       license: 'MIT License',

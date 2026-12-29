@@ -28,13 +28,13 @@
   <a href="#从源码构建"><strong>从源码构建</strong></a>
 </p>
 
-<sub>Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; 免管理员一键安装 &nbsp;&middot;&nbsp; MIT 开源协议</sub>
+<sub>支持 Antigravity & DeepSeek &nbsp;&middot;&nbsp; Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; 免管理员一键安装 &nbsp;&middot;&nbsp; MIT 开源协议</sub>
 
 </div>
 
 ---
 
-大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.62 MB** 的 Windows 一键安装包里。
+大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路，同时原生支持 **Antigravity** 与 **DeepSeek** 用户：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.62 MB** 的 Windows 一键安装包里。
 
 ## 为什么 Skye 用起来又快又稳
 
@@ -47,6 +47,7 @@
 | **快且准的屏幕定位** | **智能免截图** + **UIA / SoM 双层感知** | 纯指令智能跳过冗余抓屏；复杂界面融合 **80 ms 有界 Windows UIA 控件树**与高 DPI **Set-of-Mark（`[1] [2] [3]`）** 视觉坐标，落点清晰不漂移。 |
 | **顺滑调度 · 热会话接力** | **`1.5 ms`** 定时精度 · **`31 ms`** 热会话复用 | 控鼠期间按需启用 Windows 1ms 高精度计时，贝塞尔轨迹如丝般顺滑；每 8 轮看图自动进程内 31ms 无感刷新热会话，彻底告别 10 秒冷重启卡顿。 |
 | **人类绝对优先风控** | **约 `1 ms`** 物理急停 · **本地高危强拦截** | 轻轻一动鼠标或双击 `Esc`，底层 Win32 钩子毫秒级清零动作队列；转账、删文件、改密码与系统安全操作强制本机弹窗把关。 |
+| **双大脑开箱即用** | **支持 Antigravity & DeepSeek** | Antigravity 用户零密钥自动直连；未安装反重力的用户也可在设置中一键切到 **DeepSeek（`deepseek-flash`）** 填密钥即用，畅享同款语音与控电脑体验。 |
 | **轻如无物的原生底座** | **`4.62 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
 
 ---
