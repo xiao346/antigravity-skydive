@@ -15,7 +15,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/latest"><strong>下载 Windows 一键安装包 (v1.0.0)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://skye.skye-website.workers.dev"><strong>官方网站</strong></a>
+  <a href="https://skyewoker.skye-website.workers.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#系统架构"><strong>系统架构</strong></a>
   &nbsp;&middot;&nbsp;

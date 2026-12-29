@@ -31,18 +31,18 @@ export function ArchitectureStack({ diagramLabel, layers }: ArchitectureStackPro
   return (
     <div
       ref={containerRef}
-      className="arch-stack-stage glass-panel"
+      className="arch-stack-stage"
       role="img"
       aria-label={diagramLabel}
       onPointerMove={handlePointerMove}
       onPointerLeave={handlePointerLeave}
     >
-      <div className="arch-stack-glow" aria-hidden="true" />
+      <div className="arch-stack-prism" aria-hidden="true" />
       <div className="arch-stack-layers">
         {layers.map((layer, index) => (
           <div
             key={layer.title}
-            className="arch-plane"
+            className="arch-plane glass-panel"
             style={{
               '--plane-depth': `${index}`,
             } as React.CSSProperties}

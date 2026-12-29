@@ -23,7 +23,7 @@ export function App() {
   const [motionPaused, setMotionPaused] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [orbSize, setOrbSize] = useState<number>(() =>
-    typeof window !== 'undefined' && window.innerWidth < 640 ? 184 : 212,
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 192 : 228,
   );
   const [copied, setCopied] = useState(false);
 
@@ -52,7 +52,7 @@ export function App() {
 
   useEffect(() => {
     const onResize = () => {
-      setOrbSize(window.innerWidth < 640 ? 184 : 212);
+      setOrbSize(window.innerWidth < 640 ? 192 : 228);
     };
     window.addEventListener('resize', onResize, { passive: true });
     return () => window.removeEventListener('resize', onResize);
@@ -215,7 +215,14 @@ export function App() {
       </header>
 
       <main id="main-content" tabIndex={-1}>
-        <section className="hero-section">
+        <section
+          ref={orbStageRef}
+          className={`hero-section${
+            orbState === 'awaiting_confirm' ? ' is-shield-state' : ''
+          }`}
+          onPointerMove={handleHeroStagePointerMove}
+          onPointerLeave={handleHeroStagePointerLeave}
+        >
           <div className="container hero-inner">
             <div className="hero-copy">
               <h1 className={`hero-title${lang === 'en' ? ' is-en' : ''}`}>{copy.hero.title}</h1>
@@ -244,37 +251,31 @@ export function App() {
             </div>
 
             <div
-              ref={orbStageRef}
-              className={`hero-orb-stage glass-panel${
-                orbState === 'awaiting_confirm' ? ' is-shield-state' : ''
-              }`}
+              className="hero-orb-stage"
               aria-label={copy.hero.orbStageLabel}
-              onPointerMove={handleHeroStagePointerMove}
-              onPointerLeave={handleHeroStagePointerLeave}
             >
-              <div className="orb-stage-sheen" aria-hidden="true" />
-              <div className="orb-stage-content">
-                <div className="orb-pedestal">
-                  <div
-                    className={`orb-caustic-floor orb-caustic-floor--${orbState}`}
-                    aria-hidden="true"
+              <div className="orb-pedestal">
+                <div
+                  className={`orb-caustic-floor orb-caustic-floor--${orbState}`}
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  className="orb-interactive-button"
+                  aria-label={copy.hero.orbInteractHint}
+                  onClick={triggerOrbPulse}
+                >
+                  <GlassOrb
+                    size={orbSize}
+                    state={orbState}
+                    mouseOffsetRef={mouseOffsetRef}
+                    voiceLevelRef={voiceLevelRef}
+                    paused={motionPaused}
                   />
-                  <button
-                    type="button"
-                    className="orb-interactive-button"
-                    aria-label={copy.hero.orbInteractHint}
-                    onClick={triggerOrbPulse}
-                  >
-                    <GlassOrb
-                      size={orbSize}
-                      state={orbState}
-                      mouseOffsetRef={mouseOffsetRef}
-                      voiceLevelRef={voiceLevelRef}
-                      paused={motionPaused}
-                    />
-                  </button>
-                </div>
+                </button>
+              </div>
 
+              <div className="orb-glass-dock glass-panel">
                 <div className="orb-status-readout" aria-live="polite">
                   <p className="orb-status-headline">{activeOrbMeta.headline}</p>
                   <p className="orb-status-detail">{activeOrbMeta.detail}</p>

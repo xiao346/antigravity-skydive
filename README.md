@@ -15,7 +15,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/latest"><strong>Download Windows Installer (v1.0.0)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://skye.skye-website.workers.dev"><strong>Official Website</strong></a>
+  <a href="https://skyewoker.skye-website.workers.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a>
   &nbsp;&middot;&nbsp;

@@ -1,7 +1,7 @@
 {
   // Cloudflare Workers Static Assets configuration for Skye (凌空) Official Website
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
-  "name": "skye",
+  "name": "skyewoker",
   "compatibility_date": "2026-12-29",
   "workers_dev": true,
   "assets": {

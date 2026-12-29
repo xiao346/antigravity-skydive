@@ -258,8 +258,8 @@ export function CapabilityWorkbench({ copy }: CapabilityWorkbenchProps) {
                       >
                         <defs>
                           <linearGradient id={`${baseId}-curve`} x1="0%" y1="100%" x2="100%" y2="0%">
-                            <stop offset="0%" stopColor="rgba(86, 210, 255, 0.15)" />
-                            <stop offset="100%" stopColor="rgba(165, 240, 255, 0.92)" />
+                            <stop offset="0%" stopColor="rgba(15, 23, 42, 0.14)" />
+                            <stop offset="100%" stopColor="rgba(24, 85, 244, 0.85)" />
                           </linearGradient>
                         </defs>
                         <path
