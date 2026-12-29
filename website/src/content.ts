@@ -169,7 +169,7 @@ export interface CopyBundle {
 export const COPY: Record<Lang, CopyBundle> = {
   zh: {
     htmlLang: 'zh-CN',
-    pageTitle: '凌空 Skye | Windows 原生开源 AI 桌面伙伴',
+    pageTitle: 'Skye | Windows 原生开源 AI 桌面伙伴',
     skipToContent: '跳到主要内容',
     navAriaLabel: '主导航',
     brandSub: '凌空',
@@ -184,11 +184,11 @@ export const COPY: Record<Lang, CopyBundle> = {
     hero: {
       title: '开口即达，桌面随心而动',
       subtitle:
-        '喊一声 sky 开口说话，凌空（Skye）就能看懂屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。',
+        '喊一声 sky 开口说话，Skye 就能看懂屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。',
       cta: '下载 Windows 安装包',
       metaLine: `Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT 开源`,
-      orbStageLabel: '凌空实时 WebGL2 流体光球交互预览',
-      orbStateGroupLabel: '切换凌空光球运行状态',
+      orbStageLabel: 'Skye 实时 WebGL2 流体光球交互预览',
+      orbStateGroupLabel: '切换 Skye 光球运行状态',
       orbInteractHint: '移动指针可折射三维光丝，点击光球可触发声波共振',
       pauseMotion: '暂停动画',
       resumeMotion: '恢复动画',
@@ -385,7 +385,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           {
             name: 'skydive_get_status',
             summary: '读取当前运行状态、工作模式、麦克风状态与权限提权信息。',
-            effect: '让外部智能体准确感知凌空是否就绪或正处于急停状态。',
+            effect: '让外部智能体准确感知 Skye 是否就绪或正处于急停状态。',
           },
           {
             name: 'skydive_observe_screen',
@@ -436,7 +436,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           body: '安装包内置桌面端与 skydive-mcp.exe，配合 MIT 开源仓库与完整插件配置，你可以自由审查每一行风控规则或接入自己的工作流。',
         },
       ],
-      diagramLabel: '凌空 Windows 原生分层架构示意',
+      diagramLabel: 'Skye Windows 原生分层架构示意',
       layers: [
         {
           title: '交互表现层',
@@ -457,7 +457,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       ],
     },
     download: {
-      heading: '一分钟装好凌空，直接开始对话',
+      heading: '一分钟装好 Skye，直接开始对话',
       subtitle: '面向所有 Windows 10 / 11 Antigravity 用户，下载安装包双击即可启用。',
       primaryCta: `下载 ${RELEASE_INFO.installerName}`,
       allReleasesLink: '查看 GitHub Releases 全部版本与校验和',
@@ -478,7 +478,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       github: 'GitHub 仓库',
       releases: '版本发布',
       license: 'MIT 开源协议',
-      copyright: '© 2026 凌空 Skye · Antigravity Skydive',
+      copyright: '© 2026 Skye · Antigravity Skydive',
     },
   },
   en: {
@@ -792,7 +792,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       github: 'GitHub',
       releases: 'Releases',
       license: 'MIT License',
-      copyright: '© 2026 Skye (凌空) · Antigravity Skydive',
+      copyright: '© 2026 Skye · Antigravity Skydive',
     },
   },
 };

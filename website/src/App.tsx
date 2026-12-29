@@ -438,7 +438,7 @@ export function App() {
       <footer className="site-footer">
         <div className="container footer-inner">
           <div className="footer-brand">
-            <span className="footer-wordmark">Skye {copy.brandSub}</span>
+            <span className="footer-wordmark">Skye</span>
             <p className="footer-tagline">{copy.footer.tagline}</p>
           </div>
 
