@@ -143,7 +143,7 @@ skye/
 │   ├── skydive-voice/            # Microphone capture, VAD, WASAPI AEC, wake tracker, SenseVoice ONNX & TTS
 │   └── skydive-mcp/              # Spec-compliant JSON-RPC 2.0 MCP stdio bridge over localhost IPC
 ├── plugin/                       # Antigravity plugin manifest, portable mcp_config.json & skill guide
-├── website/                      # Bilingual Liquid Glass official site (Cloudflare Workers & Cloud Run)
+├── website/                      # Bilingual Liquid Glass official site (Cloudflare Pages)
 └── docs/assets/                  # Dark/light SVG hero banners and architecture diagrams
 ```
 

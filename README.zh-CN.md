@@ -143,7 +143,7 @@ skye/
 │   ├── skydive-voice/            # 麦克风采集、VAD、WASAPI 回声消除、唤醒追踪、SenseVoice ONNX 与 TTS
 │   └── skydive-mcp/              # 标准 JSON-RPC 2.0 MCP stdio 桥接服务
 ├── plugin/                       # Antigravity 插件清单、便携 mcp_config.json 与技能说明
-├── website/                      # 中英双语液态玻璃产品官网（Cloudflare Workers / Cloud Run）
+├── website/                      # 中英双语液态玻璃产品官网（Cloudflare Pages）
 └── docs/assets/                  # 深浅双主题 SVG 品牌头图与系统架构图
 ```
 
