@@ -151,23 +151,14 @@ export function App() {
         </a>
         <div className="container header-inner">
           <a href="#top" className="brand-wordmark">
-            <svg
+            <img
               className="brand-mark-svg"
-              viewBox="0 0 32 32"
-              width="26"
-              height="26"
+              src="/skye-icon.png"
+              width={28}
+              height={28}
+              alt=""
               aria-hidden="true"
-            >
-              <defs>
-                <radialGradient id="brandOrbGrad" cx="36%" cy="30%" r="68%">
-                  <stop offset="0%" stopColor="#effbff" />
-                  <stop offset="32%" stopColor="#42d6ff" />
-                  <stop offset="68%" stopColor="#5d42f5" />
-                  <stop offset="100%" stopColor="#ee60b4" stopOpacity="0.85" />
-                </radialGradient>
-              </defs>
-              <circle cx="16" cy="16" r="13" fill="url(#brandOrbGrad)" />
-            </svg>
+            />
             <span className="brand-name-en">Skye</span>
             <span className="brand-name-zh">{copy.brandSub}</span>
           </a>

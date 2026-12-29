@@ -17,7 +17,7 @@
 **English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
 
 <p>
-  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.11 MB)</strong></a>
+  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.18 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://skyewoker.skye-website.workers.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up to eliminate every one of those bottlenecks — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.11 MB** Windows installer.
+Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up to eliminate every one of those bottlenecks — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.18 MB** Windows installer.
 
 ## Why Skye Feels Instant
 
@@ -47,7 +47,7 @@ Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or
 | **Fast, Accurate Grounding** | **Smart screenshot skip** + **UIA & High-DPI SoM** | Skips redundant image captures on pure commands; blends bounded **80 ms Windows UI Automation** trees with DPI-accurate **Set-of-Mark (`[1] [2] [3]`)** annotations on custom UIs. |
 | **Silky Motion & Warm Engine** | **`1.5 ms`** Windows timing · **`31 ms`** warm recycling | Scoped Win32 `timeBeginPeriod(1)` turns choppy 15ms timer ticks into fluid Bezier cursor motion; in-process warm `agy acp` session rotation every 8 visual turns eliminates 10-second cold respawn stalls. |
 | **Human-First Safety** | **`~1 ms`** physical stop · **Local risk gate** | Nudging the mouse or double-tapping `Esc` halts everything at the Win32 hook layer in ~1ms; financial, destructive, account, and security actions pause behind a mandatory local confirmation card. |
-| **Featherweight Native Footprint** | **`4.11 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
+| **Featherweight Native Footprint** | **`4.18 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
 
 ---
 
@@ -55,7 +55,7 @@ Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or
 
 Skye installs per-user with **no Administrator UAC prompt** and connects automatically to any Windows Antigravity installation.
 
-1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.11 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest).
+1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.18 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest).
 2. **Double-click to install** — bundles `Skye.exe`, `skydive-mcp.exe`, and the Antigravity plugin automatically. On first launch, Skye auto-discovers your local `agy` CLI across `PATH`, standard Windows directories, and the Windows Registry, and provisions the offline SenseVoice-Small INT8 voice model in the background without blocking startup.
 3. **Just speak** — say **`"sky"`** hands-free (with automatic 15-second continuous follow-up) or tap/hold **Right `Alt`** (live-rebindable in Settings) to command your PC immediately.
 
@@ -65,7 +65,7 @@ Skye installs per-user with **no Administrator UAC prompt** and connects automat
 
 | Artifact | Platform | Install Mode | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.11 MB` (`4,108,588` bytes) | `7d8259c474682f956d69c11eac424359558cd78040c8c298cb407c4963c67f1e` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.18 MB` (`4,182,536` bytes) | `e16b732c3a63f7ea2ef0841789d570b2036f1bacec057aba784b34be1d8551cc` |
 
 ---
 

@@ -10,8 +10,8 @@ export type OrbDemoState =
 export const RELEASE_INFO = {
   version: '1.0.0',
   installerName: 'Skye_1.0.0_x64-setup.exe',
-  installerSize: '4.11 MB',
-  sha256: '7d8259c474682f956d69c11eac424359558cd78040c8c298cb407c4963c67f1e',
+  installerSize: '4.18 MB',
+  sha256: 'e16b732c3a63f7ea2ef0841789d570b2036f1bacec057aba784b34be1d8551cc',
   downloadUrl:
     'https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
   releasesUrl: 'https://github.com/xiao346/antigravity-skydive/releases/latest',
@@ -309,7 +309,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: '无需冷重启进程即可秒级刷新对话上下文，彻底告别越用越慢和长等待卡顿。',
             },
             {
-              metric: '4.11 MB 一键安装 · 核显低功耗',
+              metric: '4.18 MB 一键安装 · 核显低功耗',
               detail: '原生 Rust 极小体积，双显卡笔记本锁定核显驱动无框光球，待机自动降帧不醒独显。',
             },
             {
@@ -679,7 +679,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: 'Refreshes multi-turn visual context in-process with zero 10-second cold respawn stalls.',
             },
             {
-              metric: '4.11 MB installer · Low-power iGPU',
+              metric: '4.18 MB installer · Low-power iGPU',
               detail: 'Lightweight native Rust core with adaptive orb frame pacing that keeps discrete GPUs asleep.',
             },
             {

@@ -17,7 +17,7 @@
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
 <p>
-  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.11 MB)</strong></a>
+  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.18 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://skyewoker.skye-website.workers.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.11 MB** 的 Windows 一键安装包里。
+大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.18 MB** 的 Windows 一键安装包里。
 
 ## 为什么 Skye 用起来又快又稳
 
@@ -47,7 +47,7 @@
 | **快且准的屏幕定位** | **智能免截图** + **UIA / SoM 双层感知** | 纯指令智能跳过冗余抓屏；复杂界面融合 **80 ms 有界 Windows UIA 控件树**与高 DPI **Set-of-Mark（`[1] [2] [3]`）** 视觉坐标，落点清晰不漂移。 |
 | **顺滑调度 · 热会话接力** | **`1.5 ms`** 定时精度 · **`31 ms`** 热会话复用 | 控鼠期间按需启用 Windows 1ms 高精度计时，贝塞尔轨迹如丝般顺滑；每 8 轮看图自动进程内 31ms 无感刷新热会话，彻底告别 10 秒冷重启卡顿。 |
 | **人类绝对优先风控** | **约 `1 ms`** 物理急停 · **本地高危强拦截** | 轻轻一动鼠标或双击 `Esc`，底层 Win32 钩子毫秒级清零动作队列；转账、删文件、改密码与系统安全操作强制本机弹窗把关。 |
-| **轻如无物的原生底座** | **`4.11 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
+| **轻如无物的原生底座** | **`4.18 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
 
 ---
 
@@ -55,7 +55,7 @@
 
 安装包采用当前用户级 NSIS 封装，全程**无需管理员权限弹窗（无 UAC）**，装好即自动对接本机 Windows Antigravity 环境。
 
-1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.11 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest)。
+1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.18 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest)。
 2. **双击一键安装** — 内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件清单。首次启动自动通过 `PATH`、常见安装目录与 Windows 注册表识别本地 `agy` 命令行，并在后台静默下载离线 SenseVoice-Small INT8 语音模型，不阻塞正常启动。
 3. **开口直接操控** — 远场喊一声 **`"sky"`** 免提唤醒（自动进入 15 秒连续追问窗口），或单击/按住 **右 `Alt`**（支持设置内热改键）随时下达指令。
 
@@ -65,7 +65,7 @@
 
 | 安装包文件 | 适用系统 | 安装方式 | 文件大小 | SHA-256 校验值 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.11 MB`（`4,108,588` 字节） | `7d8259c474682f956d69c11eac424359558cd78040c8c298cb407c4963c67f1e` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.18 MB`（`4,182,536` 字节） | `e16b732c3a63f7ea2ef0841789d570b2036f1bacec057aba784b34be1d8551cc` |
 
 ---
 
