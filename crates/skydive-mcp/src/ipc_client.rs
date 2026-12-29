@@ -206,41 +206,84 @@ impl LocalIpcClient {
             }
         }
 
-        let app_name = if cfg!(windows) {
-            "antigravity-skydive-app.exe"
-        } else {
-            "antigravity-skydive-app"
-        };
-
-        if let Ok(cur_exe) = std::env::current_exe() {
-            if let Some(dir) = cur_exe.parent() {
-                let candidates = [
-                    dir.join(app_name),
-                    dir.join("..").join("..").join("target").join("release").join(app_name),
-                    dir.join("..").join("..").join("target").join("debug").join(app_name),
-                ];
-                for cand in candidates {
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-
-        if let Ok(cwd) = std::env::current_dir() {
-            for rel in [
-                Path::new("target/release").join(app_name),
-                Path::new("target/debug").join(app_name),
-            ] {
-                let p = cwd.join(rel);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-
-        None
+        let cur_exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let cwd = std::env::current_dir().ok();
+        resolve_app_executable_from(cur_exe_dir.as_deref(), cwd.as_deref())
     }
+}
+
+fn app_executable_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["Skye.exe", "antigravity-skydive-app.exe"]
+    } else {
+        &["Skye", "antigravity-skydive-app"]
+    }
+}
+
+pub(crate) fn resolve_app_executable_from(
+    cur_exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let names = app_executable_names();
+
+    if let Some(dir) = cur_exe_dir {
+        let search_dirs = [
+            dir.to_path_buf(),
+            dir.join(".."),
+            dir.join("..").join(".."),
+            dir.join("..").join("..").join("target").join("release"),
+            dir.join("..").join("..").join("target").join("debug"),
+        ];
+        for base in &search_dirs {
+            for &name in names {
+                let cand = base.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    // Standard NSIS per-user and per-machine install directories on Windows
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        for install_dir in [
+            base.join("Skye"),
+            base.join("Programs").join("Skye"),
+            base.join("Antigravity Skydive"),
+        ] {
+            for &name in names {
+                let cand = install_dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let install_dir = PathBuf::from(pf).join("Skye");
+        for &name in names {
+            let cand = install_dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    if let Some(cwd) = cwd {
+        for rel in [Path::new("target/release"), Path::new("target/debug")] {
+            for &name in names {
+                let cand = cwd.join(rel).join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 pub async fn send_once(
@@ -381,5 +424,28 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolves_installed_skye_exe_from_plugin_bin_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "skydive-mcp-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin_bin = root.join("plugin").join("bin");
+        std::fs::create_dir_all(&plugin_bin).unwrap();
+
+        let skye_exe = root.join(if cfg!(windows) { "Skye.exe" } else { "Skye" });
+        std::fs::write(&skye_exe, b"MZ").unwrap();
+
+        let found = resolve_app_executable_from(Some(&plugin_bin), None)
+            .expect("should discover Skye.exe two levels above plugin/bin");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&skye_exe).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

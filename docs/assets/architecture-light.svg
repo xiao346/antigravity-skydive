@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Skye System Architecture Diagram">
+  <defs>
+    <linearGradient id="archBgLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAFCFF"/>
+      <stop offset="100%" stop-color="#F1F5FC"/>
+    </linearGradient>
+    <linearGradient id="coreLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#F5F3FF"/>
+    </linearGradient>
+    <linearGradient id="accentCyanL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="accentRoseL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#EC4899"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <marker id="arrowCyanL" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrowVioletL" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#7C3AED"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="539" rx="18" fill="url(#archBgLight)" stroke="#CBD5E1"/>
+
+  <!-- Header -->
+  <g font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace" font-size="12" letter-spacing="1.4">
+    <text x="36" y="42" fill="#0369A1" font-weight="600">SKYE · SINGLE-ENGINE WINDOWS ARCHITECTURE</text>
+    <text x="1164" y="42" fill="#64748B" text-anchor="end">RUST WORKSPACE · TAURI V2 · REACT 19</text>
+  </g>
+  <line x1="36" y1="56" x2="1164" y2="56" stroke="#CBD5E1" stroke-width="1"/>
+
+  <!-- TIER 1: UI & CLIENT INTERFACES -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="36" y="78" width="356" height="98" rx="14" fill="#FFFFFF" stroke="#BAE6FD"/>
+    <rect x="52" y="78.5" width="324" height="2" rx="1" fill="url(#accentCyanL)"/>
+    <text x="56" y="108" font-size="16" font-weight="600" fill="#0F172A">Living Fluid Orb &amp; Capsule</text>
+    <text x="56" y="130" font-size="12.5" fill="#475569">WebGL2 3-layer Snell liquid-silk aurora orb,</text>
+    <text x="56" y="148" font-size="12.5" fill="#475569">live captions &amp; local confirmation gate</text>
+    <text x="56" y="166" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#0284C7">app/src/GlassOrb.tsx · CapsuleBar.tsx</text>
+
+    <rect x="422" y="78" width="356" height="98" rx="14" fill="#FFFFFF" stroke="#C7D2FE"/>
+    <rect x="438" y="78.5" width="324" height="2" rx="1" fill="url(#accentCyanL)"/>
+    <text x="442" y="108" font-size="16" font-weight="600" fill="#0F172A">144Hz Capture-Protected Overlay</text>
+    <text x="442" y="130" font-size="12.5" fill="#475569">Click-through Win32 WDA_EXCLUDEFROMCAPTURE</text>
+    <text x="442" y="148" font-size="12.5" fill="#475569">highlight boxes, arrows, callouts &amp; AI cursor trail</text>
+    <text x="442" y="166" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#4F46E5">app/src/OverlayCanvas.tsx · win_overlay.rs</text>
+
+    <rect x="808" y="78" width="356" height="98" rx="14" fill="#FFFFFF" stroke="#E9D5FF"/>
+    <rect x="824" y="78.5" width="324" height="2" rx="1" fill="#9333EA"/>
+    <text x="828" y="108" font-size="16" font-weight="600" fill="#0F172A">MCP Bridge &amp; Antigravity Plugin</text>
+    <text x="828" y="130" font-size="12.5" fill="#475569">JSON-RPC 2.0 stdio exposing 6 desktop tools</text>
+    <text x="828" y="148" font-size="12.5" fill="#475569">over token-authenticated localhost TCP IPC</text>
+    <text x="828" y="166" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#7E22CE">crates/skydive-mcp · plugin/</text>
+  </g>
+
+  <!-- Connectors Tier 1 <-> Tier 2 -->
+  <g stroke="#0284C7" stroke-width="1.6" fill="none" stroke-opacity="0.72">
+    <line x1="214" y1="180" x2="214" y2="218" marker-end="url(#arrowCyanL)" marker-start="url(#arrowCyanL)"/>
+    <line x1="600" y1="222" x2="600" y2="180" marker-end="url(#arrowCyanL)"/>
+  </g>
+  <g stroke="#7C3AED" stroke-width="1.6" fill="none" stroke-opacity="0.78">
+    <line x1="986" y1="180" x2="986" y2="218" marker-end="url(#arrowVioletL)" marker-start="url(#arrowVioletL)"/>
+  </g>
+
+  <!-- TIER 2: SINGLE DESKTOP ENGINE & MULTIMODAL BRAIN -->
+  <rect x="36" y="222" width="1128" height="116" rx="16" fill="url(#coreLight)" stroke="#93C5FD"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="54" y="238" width="490" height="84" rx="12" fill="#FFFFFF" stroke="#BFDBFE"/>
+    <text x="74" y="264" font-size="15.5" font-weight="600" fill="#0F172A">Single-Instance Desktop Engine</text>
+    <text x="74" y="286" font-size="12.5" fill="#475569">Tauri v2 runtime, state machine, authenticated localhost IPC</text>
+    <text x="74" y="308" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#0369A1">app/src-tauri/src/engine.rs · crates/skydive-protocol</text>
+
+    <line x1="548" y1="280" x2="594" y2="280" stroke="#0284C7" stroke-width="1.8" marker-end="url(#arrowCyanL)" marker-start="url(#arrowCyanL)"/>
+
+    <rect x="598" y="238" width="548" height="84" rx="12" fill="#FFFFFF" stroke="#DDD6FE"/>
+    <text x="618" y="264" font-size="15.5" font-weight="600" fill="#0F172A">Fast-Path &amp; Multimodal Brain</text>
+    <text x="618" y="286" font-size="12.5" fill="#475569">Antigravity ACP (gemini-4-hydrogen-low), streaming execution &amp; fast-path</text>
+    <text x="618" y="308" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#6D28D9">crates/skydive-brain · warm sessions · Gemini Live · Domestic Realtime</text>
+  </g>
+
+  <!-- Connectors Tier 2 <-> Tier 3 -->
+  <g stroke="#0284C7" stroke-width="1.6" fill="none" stroke-opacity="0.72">
+    <line x1="214" y1="338" x2="214" y2="380" marker-end="url(#arrowCyanL)" marker-start="url(#arrowCyanL)"/>
+    <line x1="600" y1="338" x2="600" y2="380" marker-end="url(#arrowCyanL)" marker-start="url(#arrowCyanL)"/>
+    <line x1="986" y1="338" x2="986" y2="380" marker-end="url(#arrowCyanL)" marker-start="url(#arrowCyanL)"/>
+  </g>
+
+  <!-- TIER 3: NATIVE WINDOWS PRIMITIVES -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="36" y="384" width="356" height="122" rx="14" fill="#FFFFFF" stroke="#BAE6FD"/>
+    <text x="56" y="414" font-size="16" font-weight="600" fill="#0F172A">Dual-Layer Screen Vision</text>
+    <text x="56" y="438" font-size="12.5" fill="#475569">• Hybrid-GPU WGC capture + frame-diff skip</text>
+    <text x="56" y="458" font-size="12.5" fill="#475569">• Hard-80ms Windows UI Automation tree</text>
+    <text x="56" y="478" font-size="12.5" fill="#475569">• DPI-aware Set-of-Mark [1..N] grounding</text>
+    <text x="56" y="496" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#0284C7">crates/skydive-vision</text>
+
+    <rect x="422" y="384" width="356" height="122" rx="14" fill="#FFFFFF" stroke="#DDD6FE"/>
+    <text x="442" y="414" font-size="16" font-weight="600" fill="#0F172A">Local Voice &amp; Wake Pipeline</text>
+    <text x="442" y="438" font-size="12.5" fill="#475569">• "sky" wake word + 15s follow-up + Right Alt</text>
+    <text x="442" y="458" font-size="12.5" fill="#475569">• Local SenseVoice-Small INT8 ONNX ASR</text>
+    <text x="442" y="478" font-size="12.5" fill="#475569">• WASAPI NLMS AEC + &lt;5ms barge-in TTS</text>
+    <text x="442" y="496" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#6D28D9">crates/skydive-voice</text>
+
+    <rect x="808" y="384" width="356" height="122" rx="14" fill="#FFFFFF" stroke="#FBCFE8"/>
+    <rect x="824" y="384.5" width="324" height="2" rx="1" fill="url(#accentRoseL)"/>
+    <text x="828" y="414" font-size="16" font-weight="600" fill="#0F172A">1ms Emergency Stop &amp; Safe Input</text>
+    <text x="828" y="438" font-size="12.5" fill="#475569">• Win32 LL hook: mouse move / double-Esc</text>
+    <text x="828" y="458" font-size="12.5" fill="#475569">• Local risk gate + UIPI / game / password shield</text>
+    <text x="828" y="478" font-size="12.5" fill="#475569">• Bezier SendInput + lossless Unicode typing</text>
+    <text x="828" y="496" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#BE185D">crates/skydive-input</text>
+  </g>
+</svg>

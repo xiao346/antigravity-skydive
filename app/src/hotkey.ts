@@ -339,6 +339,12 @@ export function formatVoiceEngineStatus(raw: string | null | undefined): string 
   if (!text) return '';
 
   const lower = text.toLowerCase();
+  if (lower === 'downloading') {
+    return '离线语音模型后台下载中…';
+  }
+  if (lower === 'unavailable') {
+    return '离线语音待下载（联网自动就绪）';
+  }
   if (lower.includes('sensevoice') || lower.includes('sherpa') || lower.includes('onnx')) {
     return '本地离线听写（高精度）';
   }

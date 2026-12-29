@@ -157,9 +157,7 @@ impl BrainManager {
                         let input = BrainTurnInput::text(prompt).with_screen(screen_snapshot);
                         if let Err(e) = acp_clone.send_turn_with_route(input, route).await {
                             warn!("Delegated Antigravity ACP task failed: {e}");
-                            let _ = ev_tx.send(BrainEvent::Error(format!(
-                                "委派给本机反重力执行失败：{e}"
-                            )));
+                            let _ = ev_tx.send(BrainEvent::Error(e.friendly_zh_message()));
                             let _ = ev_tx.send(BrainEvent::Status(AgentState::Idle));
                         }
                     });

@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "antigravity-skydive-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3195,7 +3195,7 @@ checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "skydive-brain"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3210,11 +3210,12 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]
 name = "skydive-input"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "skydive-protocol",
@@ -3225,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "skydive-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3238,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "skydive-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3246,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "skydive-vision"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -3259,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "skydive-voice"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "libloading 0.9.1",

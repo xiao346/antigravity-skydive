@@ -1,7 +1,7 @@
 {
   "name": "antigravity-skydive",
-  "displayName": "Antigravity Skydive",
-  "version": "0.1.0",
+  "displayName": "Skye (Antigravity Skydive)",
+  "version": "1.0.0",
   "description": "Real-time desktop assistant bridge for Antigravity on Windows 11: inspect live UI trees and SoM screenshots, draw capture-protected 144Hz visual guides, and safely automate desktop apps with 1ms physical emergency stop.",
   "author": {
     "name": "Antigravity Skydive"

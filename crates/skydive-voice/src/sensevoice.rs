@@ -329,6 +329,21 @@ fn configure_hidden_command(cmd: &mut std::process::Command) {
 #[cfg(not(windows))]
 fn configure_hidden_command(_cmd: &mut std::process::Command) {}
 
+/// Resolves built-in Windows `System32` tools (`curl.exe`, `tar.exe`) first so MSYS2 / Git Bash
+/// shims earlier in `PATH` never misinterpret Windows drive-letter paths (`C:\...`).
+pub(crate) fn windows_system32_tool(exe_name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+            let candidate = PathBuf::from(sys_root).join("System32").join(exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
 fn atomic_replace_file(src_part: &Path, dst: &Path) -> Result<(), VoiceError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -377,7 +392,7 @@ fn download_file_atomic(
         let _ = fs::remove_file(&part_path);
         info!(url, dest = %dest.display(), "Downloading SenseVoice ASR artifact");
 
-        let mut cmd = std::process::Command::new("curl.exe");
+        let mut cmd = std::process::Command::new(windows_system32_tool("curl.exe"));
         configure_hidden_command(&mut cmd);
         cmd.args([
             "--fail",
@@ -466,7 +481,7 @@ fn extract_tar_bz2(archive: &Path, staging_dir: &Path) -> Result<(), VoiceError>
         ))
     })?;
 
-    let mut cmd = std::process::Command::new("tar.exe");
+    let mut cmd = std::process::Command::new(windows_system32_tool("tar.exe"));
     configure_hidden_command(&mut cmd);
     cmd.arg("-xjf").arg(archive).arg("-C").arg(staging_dir);
 

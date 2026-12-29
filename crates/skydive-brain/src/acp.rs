@@ -1,14 +1,18 @@
 //! Zero-key local `agy acp` brain backend (`AntigravityAcpBrain`).
 //!
 //! Speaks JSON-RPC 2.0 over stdio to a persistent hidden `agy acp` child process:
-//! - Auto-discovers `agy.exe` (`SKYDIVE_AGY_PATH` -> `PATH` -> `D:\AntigravityCLI\agy.exe` -> standard dirs)
+//! - Auto-discovers `agy` across ALL Windows install locations (`SKYDIVE_AGY_PATH` -> `PATH` ->
+//!   standard `%LOCALAPPDATA%` / `%APPDATA%` / `%ProgramFiles%` / `%USERPROFILE%` dirs ->
+//!   Windows Registry App Paths, Uninstall keys & Registry Environment PATH)
 //! - Spawns with `CREATE_NO_WINDOW` on Windows (never flashes a black terminal)
 //! - Keeps session warm across turns with 3ms `session/set_model` hot-switching
 //! - Streams `session/update` (`agent_message_chunk`) notifications into live `TextDelta` captions
 //! - Supports native inline `image/jpeg` (SoM) and `audio/wav` prompt blocks
 //! - Supports lock-free instant `session/cancel` for 1ms emergency stop / barge-in
 
-use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput, CaptionScaleDirective};
+use crate::events::{
+    is_auth_error_text, BrainError, BrainEvent, BrainSession, BrainTurnInput, CaptionScaleDirective,
+};
 use crate::memory::MemoryStore;
 use crate::parser::{
     build_acp_turn_text, is_action_high_risk, parse_structured_response,
@@ -34,9 +38,6 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::{debug, info, warn};
 
-/// Default verified installation path for `agy.exe` on Windows.
-pub const DEFAULT_AGY_FALLBACK_PATH: &str = r"D:\AntigravityCLI\agy.exe";
-
 /// Bounded post-cancel grace window before dropping/recycling a stale `agy acp` connection
 /// so a slow-unwinding cancelled `session/prompt` never blocks the user's next turn.
 pub(crate) const POST_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -55,44 +56,430 @@ const SESSION_MODEL_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// killing the child process.
 pub(crate) const VISUAL_TURNS_ROTATION_THRESHOLD: u32 = 8;
 
-/// Discovers the local `agy` executable path.
-pub fn discover_agy_binary() -> Option<PathBuf> {
-    // 1. Explicit environment override
-    if let Ok(custom) = std::env::var("SKYDIVE_AGY_PATH") {
-        let p = PathBuf::from(custom.trim());
-        if p.is_file() {
-            return Some(p);
+/// Subdirectories relative to an Antigravity install root where `agy` may reside.
+const AGY_INSTALL_SUBDIRS: &[&str] = &["", "bin", "cli", "resources\\bin", "resources\\app\\bin"];
+
+/// Candidate filenames for `agy`, ordered so native `.exe` always wins over `.cmd`/`.bat` shims.
+#[cfg(windows)]
+const AGY_BIN_CANDIDATES: &[&str] = &["agy.exe", "agy.cmd", "agy.bat", "agy"];
+
+#[cfg(not(windows))]
+const AGY_BIN_CANDIDATES: &[&str] = &["agy"];
+
+/// Probes a list of candidate directories for an `agy` executable, preferring native `agy.exe`
+/// over `.cmd`/`.bat` shims across the search list.
+pub(crate) fn probe_agy_in_dirs<I, P>(dirs: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut shim_fallback: Option<PathBuf> = None;
+    for dir in dirs {
+        let dir = dir.as_ref();
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for &bin in AGY_BIN_CANDIDATES {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                if bin.eq_ignore_ascii_case("agy.exe") || !cfg!(windows) {
+                    return Some(candidate);
+                }
+                if shim_fallback.is_none() {
+                    shim_fallback = Some(candidate);
+                }
+            }
+        }
+    }
+    shim_fallback
+}
+
+/// Pushes an Antigravity root directory plus its standard CLI subdirectories (`bin`, `cli`,
+/// `resources\bin`, `resources\app\bin`) into `out`.
+pub(crate) fn push_install_root_candidates(out: &mut Vec<PathBuf>, root: &Path) {
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    for sub in AGY_INSTALL_SUBDIRS {
+        if sub.is_empty() {
+            out.push(root.to_path_buf());
+        } else {
+            out.push(root.join(sub));
+        }
+    }
+}
+
+/// Expands common `%VAR%` Windows environment references found inside Registry `REG_EXPAND_SZ`
+/// values (such as `%LOCALAPPDATA%\Programs\Antigravity`).
+pub(crate) fn expand_windows_env_vars(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    result.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            result.push('%');
+            result.push_str(var_name);
+            result.push('%');
+            rest = &after[end + 1..];
+        } else {
+            result.push_str(&rest[start..]);
+            return result;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Extracts the parent install directory from Windows Registry values such as:
+/// - `InstallLocation`: `C:\Users\Alice\AppData\Local\Programs\Antigravity`
+/// - `DisplayIcon`: `C:\Users\Alice\AppData\Local\Programs\antigravity\Antigravity.exe,0`
+/// - `UninstallString`: `"C:\Users\Alice\AppData\Local\Programs\antigravity\Uninstall Antigravity.exe" /currentuser`
+pub(crate) fn extract_install_dir_from_registry_value(raw: &str) -> Option<PathBuf> {
+    let expanded = expand_windows_env_vars(raw.trim());
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path_str = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        after_quote.split('"').next().unwrap_or("").trim()
+    } else {
+        // Strip trailing icon index (e.g. `,0`) first, then any CLI arguments after `.exe`
+        let no_icon = match trimmed.rfind(',') {
+            Some(idx) if trimmed[idx + 1..].trim().chars().all(|c| c.is_ascii_digit() || c == '-') => {
+                trimmed[..idx].trim()
+            }
+            _ => trimmed,
+        };
+        let lower = no_icon.to_ascii_lowercase();
+        if let Some(exe_pos) = lower.find(".exe") {
+            &no_icon[..exe_pos + 4]
+        } else {
+            no_icon
+        }
+    };
+
+    let clean = path_str.trim().trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+
+    let p = PathBuf::from(clean);
+    let lower = clean.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".ico") {
+        p.parent().map(Path::to_path_buf)
+    } else {
+        Some(p)
+    }
+}
+
+#[cfg(windows)]
+mod win_reg_discovery {
+    use super::{
+        expand_windows_env_vars, extract_install_dir_from_registry_value,
+        push_install_root_candidates,
+    };
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
         }
     }
 
-    // 2. Search system PATH
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let candidates: &[&str] = if cfg!(windows) {
-            &["agy.exe", "agy.cmd", "agy"]
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn open_key(root: HKEY, subkey: &str) -> Option<RegKeyGuard> {
+        let wide = to_wide_nul(subkey);
+        let mut hkey = HKEY::default();
+        let status = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) };
+        if status == ERROR_SUCCESS {
+            Some(RegKeyGuard(hkey))
         } else {
-            &["agy"]
+            None
+        }
+    }
+
+    fn query_string_value(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+        let wide_name = value_name.map(to_wide_nul);
+        let name_ptr = match &wide_name {
+            Some(v) => PCWSTR(v.as_ptr()),
+            None => PCWSTR::null(),
         };
-        for dir in std::env::split_paths(&path_var) {
-            for bin in candidates {
-                let candidate = dir.join(bin);
-                if candidate.is_file() {
-                    return Some(candidate);
+
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if status != ERROR_SUCCESS || byte_len == 0 {
+            return None;
+        }
+        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+            return None;
+        }
+
+        let mut buf = vec![0u8; byte_len as usize];
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut byte_len),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+
+        let (pairs, _) = buf.as_chunks::<2>();
+        let mut wide: Vec<u16> = pairs
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        let s = OsString::from_wide(&wide).to_string_lossy().into_owned();
+        if reg_type == REG_EXPAND_SZ {
+            Some(expand_windows_env_vars(&s))
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Collects candidate directories (and direct `App Paths` files) from Windows Registry:
+    /// 1) `App Paths\agy.exe` & `App Paths\Antigravity.exe` (HKCU & HKLM)
+    /// 2) `Uninstall` entries matching `Antigravity` (HKCU, HKLM, WOW6432Node)
+    /// 3) Registry `Environment\Path` (HKCU & HKLM) for newly installed CLIs not yet in process PATH
+    pub fn collect_registry_candidates() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut direct_files = Vec::new();
+        let mut dirs = Vec::new();
+
+        // 1) App Paths
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for app in ["agy.exe", "Antigravity.exe"] {
+                let subkey = format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\App Paths\{app}"
+                );
+                if let Some(key) = open_key(root, &subkey) {
+                    if let Some(default_val) = query_string_value(key.0, None) {
+                        let clean = expand_windows_env_vars(default_val.trim().trim_matches('"'));
+                        let p = PathBuf::from(&clean);
+                        if app.eq_ignore_ascii_case("agy.exe") {
+                            direct_files.push(p.clone());
+                        }
+                        if let Some(parent) = p.parent() {
+                            push_install_root_candidates(&mut dirs, parent);
+                        }
+                    }
+                    if let Some(path_val) = query_string_value(key.0, Some("Path")) {
+                        for entry in std::env::split_paths(&expand_windows_env_vars(&path_val)) {
+                            push_install_root_candidates(&mut dirs, &entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Uninstall registry keys (HKCU + HKLM + WOW6432Node)
+        let uninstall_roots = [
+            (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+        ];
+        for (hive, subkey_path) in uninstall_roots {
+            let Some(parent_key) = open_key(hive, subkey_path) else {
+                continue;
+            };
+            let mut idx: u32 = 0;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let status = unsafe {
+                    RegEnumKeyExW(
+                        parent_key.0,
+                        idx,
+                        PWSTR(name_buf.as_mut_ptr()),
+                        &mut name_len,
+                        None,
+                        PWSTR::null(),
+                        None,
+                        None,
+                    )
+                };
+                if status == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                idx += 1;
+                if status != ERROR_SUCCESS || name_len == 0 {
+                    continue;
+                }
+                let child_name = OsString::from_wide(&name_buf[..name_len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                let full_child = format!(r"{subkey_path}\{child_name}");
+                let Some(child_key) = open_key(hive, &full_child) else {
+                    continue;
+                };
+                let display_name = query_string_value(child_key.0, Some("DisplayName"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !display_name.contains("antigravity") {
+                    continue;
+                }
+                for field in ["InstallLocation", "DisplayIcon", "UninstallString"] {
+                    if let Some(val) = query_string_value(child_key.0, Some(field)) {
+                        if let Some(dir) = extract_install_dir_from_registry_value(&val) {
+                            push_install_root_candidates(&mut dirs, &dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) User & System Registry PATH (catches CLI installed without Explorer restart)
+        for (hive, subkey) in [
+            (HKEY_CURRENT_USER, "Environment"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        ] {
+            if let Some(key) = open_key(hive, subkey) {
+                if let Some(path_val) = query_string_value(key.0, Some("Path")) {
+                    for entry in std::env::split_paths(&expand_windows_env_vars(&path_val)) {
+                        dirs.push(entry);
+                    }
+                }
+            }
+        }
+
+        (direct_files, dirs)
+    }
+}
+
+/// Discovers the local `agy` executable path across all Windows / Unix install locations.
+///
+/// Search priority:
+/// 1. `SKYDIVE_AGY_PATH` environment variable (direct binary file or directory containing `agy`)
+/// 2. Current process `PATH` (preferring native `agy.exe` over `.cmd`/`.bat` shims)
+/// 3. Standard user & system Antigravity install directories (`%LOCALAPPDATA%`, `%APPDATA%`,
+///    `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%USERPROFILE%`, `%ProgramData%`)
+/// 4. Windows Registry (`App Paths`, `Uninstall` keys, and User/Machine `Environment\Path`)
+pub fn discover_agy_binary() -> Option<PathBuf> {
+    // 1. Explicit environment override (file path or directory)
+    if let Ok(custom) = std::env::var("SKYDIVE_AGY_PATH") {
+        let trimmed = custom.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = probe_agy_in_dirs([&p]) {
+                    return Some(found);
                 }
             }
         }
     }
 
-    // 3. Verified Windows fallback & common user install locations
-    let mut fallbacks = vec![PathBuf::from(DEFAULT_AGY_FALLBACK_PATH)];
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        fallbacks.push(Path::new(&local_app_data).join("Programs").join("Antigravity").join("agy.exe"));
-        fallbacks.push(Path::new(&local_app_data).join("AntigravityCLI").join("agy.exe"));
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        fallbacks.push(Path::new(&profile).join(".antigravity").join("bin").join("agy.exe"));
+    // 2. Search current process PATH
+    if let Some(path_var) = std::env::var_os("PATH") {
+        if let Some(found) = probe_agy_in_dirs(std::env::split_paths(&path_var)) {
+            return Some(found);
+        }
     }
 
-    fallbacks.into_iter().find(|p| p.is_file())
+    // 3. Standard Windows user & system installation directories (zero hardcoded user/drive paths)
+    let mut standard_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        push_install_root_candidates(&mut standard_dirs, &base.join("Programs").join("Antigravity"));
+        push_install_root_candidates(
+            &mut standard_dirs,
+            &base.join("Programs").join("AntigravityCLI"),
+        );
+        push_install_root_candidates(&mut standard_dirs, &base.join("Antigravity"));
+        push_install_root_candidates(&mut standard_dirs, &base.join("AntigravityCLI"));
+    }
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        let base = PathBuf::from(app_data);
+        push_install_root_candidates(&mut standard_dirs, &base.join("Antigravity"));
+        standard_dirs.push(base.join("npm"));
+    }
+    for pf_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(pf_var) {
+            let base = PathBuf::from(pf);
+            push_install_root_candidates(&mut standard_dirs, &base.join("Antigravity"));
+            push_install_root_candidates(&mut standard_dirs, &base.join("AntigravityCLI"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let base = PathBuf::from(profile);
+        standard_dirs.push(base.join(".gemini").join("antigravity").join("bin"));
+        standard_dirs.push(base.join(".antigravity").join("bin"));
+        standard_dirs.push(base.join(".antigravity"));
+        standard_dirs.push(base.join(".local").join("bin"));
+        standard_dirs.push(base.join("scoop").join("shims"));
+    }
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        standard_dirs.push(PathBuf::from(program_data).join("chocolatey").join("bin"));
+    }
+    if let Some(found) = probe_agy_in_dirs(&standard_dirs) {
+        return Some(found);
+    }
+
+    // 4. Windows Registry App Paths, Uninstall keys, and Registry Environment PATH
+    #[cfg(windows)]
+    {
+        let (direct_files, reg_dirs) = win_reg_discovery::collect_registry_candidates();
+        if let Some(found) = direct_files.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+        if let Some(found) = probe_agy_in_dirs(&reg_dirs) {
+            return Some(found);
+        }
+    }
+
+    None
 }
 
 /// Builds JSON-RPC 2.0 `initialize` request for `agy acp`.
@@ -718,8 +1105,11 @@ impl AntigravityAcpBrain {
             alive_w.store(false, Ordering::Relaxed);
         });
 
-        // Stderr drain task (prevents OS pipe buffer from stalling child)
+        // Stderr drain task (prevents OS pipe buffer from stalling child AND records recent stderr
+        // so sign-in / auth failures produce clear Chinese onboarding guidance instead of generic EOF).
+        let recent_stderr = Arc::new(StdMutex::new(String::new()));
         if let Some(stderr) = child_stderr {
+            let stderr_buf = Arc::clone(&recent_stderr);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
@@ -727,7 +1117,24 @@ impl AntigravityAcpBrain {
                     if n == 0 {
                         break;
                     }
-                    debug!(target: "agy_acp_stderr", "{}", line.trim_end());
+                    let trimmed = line.trim_end();
+                    debug!(target: "agy_acp_stderr", "{}", trimmed);
+                    if !trimmed.is_empty() {
+                        let mut guard = stderr_buf.lock().unwrap();
+                        if guard.len() > 3072 {
+                            let cut = guard.len() - 1536;
+                            let safe_cut = guard
+                                .char_indices()
+                                .find(|(idx, _)| *idx >= cut)
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(guard.len());
+                            guard.drain(..safe_cut);
+                        }
+                        if !guard.is_empty() {
+                            guard.push('\n');
+                        }
+                        guard.push_str(trimmed);
+                    }
                     line.clear();
                 }
             });
@@ -739,6 +1146,7 @@ impl AntigravityAcpBrain {
         let alive_r = Arc::clone(&alive);
         let events_r = self.events_tx.clone();
         let stdin_reply_tx = stdin_tx.clone();
+        let stderr_for_eof = Arc::clone(&recent_stderr);
 
         tokio::spawn(async move {
             let mut reader = BufReader::new(child_stdout);
@@ -785,7 +1193,12 @@ impl AntigravityAcpBrain {
                                             .and_then(Value::as_str)
                                             .unwrap_or("unknown JSON-RPC error")
                                             .to_string();
-                                        let _ = tx.send(Err(BrainError::Protocol(err_msg)));
+                                        let brain_err = if is_auth_error_text(&err_msg) {
+                                            BrainError::AgyNotSignedIn(err_msg)
+                                        } else {
+                                            BrainError::Protocol(err_msg)
+                                        };
+                                        let _ = tx.send(Err(brain_err));
                                     } else {
                                         let result =
                                             msg.get("result").cloned().unwrap_or(Value::Null);
@@ -905,12 +1318,16 @@ impl AntigravityAcpBrain {
             }
 
             alive_r.store(false, Ordering::Relaxed);
-            // Fail any in-flight waiters cleanly so callers never hang.
+            // Fail any in-flight waiters cleanly so callers never hang; classify sign-in stderr clearly.
+            let stderr_snapshot = stderr_for_eof.lock().unwrap().clone();
             let drained: Vec<_> = pending_r.lock().unwrap().drain().collect();
             for (_, tx) in drained {
-                let _ = tx.send(Err(BrainError::ProcessIo(
-                    "agy acp process terminated unexpectedly".into(),
-                )));
+                let err = if is_auth_error_text(&stderr_snapshot) {
+                    BrainError::AgyNotSignedIn(stderr_snapshot.clone())
+                } else {
+                    BrainError::ProcessIo("agy acp process terminated unexpectedly".into())
+                };
+                let _ = tx.send(Err(err));
             }
         });
 
@@ -1229,7 +1646,7 @@ impl AntigravityAcpBrain {
                         });
                     }
                 }
-                self.emit(BrainEvent::Error(format!("反重力引擎调用失败：{e}")));
+                self.emit(BrainEvent::Error(e.friendly_zh_message()));
                 self.emit(BrainEvent::Status(AgentState::Idle));
                 return Err(e);
             }

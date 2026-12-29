@@ -29,8 +29,8 @@ pub use acp::{
 };
 pub use domestic::DomesticRealtimeBrain;
 pub use events::{
-    validate_brain_config, BrainError, BrainEvent, BrainSession, BrainTurnInput,
-    CaptionScaleDirective,
+    is_auth_error_text, validate_brain_config, BrainError, BrainEvent, BrainSession,
+    BrainTurnInput, CaptionScaleDirective,
 };
 pub use fast_path::{
     generate_instant_ack, is_exact_fast_voice_command, try_fast_local_command,
@@ -67,8 +67,9 @@ mod tests {
     use crate::acp::{
         build_acp_prompt_blocks, build_cancel_notification, build_initialize_request,
         build_prompt_request, build_session_close_request, build_session_new_request,
-        build_set_model_request, dispatch_plan_events, extract_acp_message_chunk,
-        is_continuation_or_verify_prompt, session_new_models_empty,
+        build_set_model_request, dispatch_plan_events, expand_windows_env_vars,
+        extract_acp_message_chunk, extract_install_dir_from_registry_value,
+        is_continuation_or_verify_prompt, probe_agy_in_dirs, session_new_models_empty,
     };
     use crate::domestic::{
         build_domestic_audio_append, build_domestic_cancel, build_domestic_image_append,
@@ -2158,6 +2159,68 @@ mod tests {
             }
             other => panic!("expected cooperative cancelled Response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn universal_agy_discovery_helpers_and_friendly_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "skydive-agy-discover-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir_shim = root.join("shim");
+        let dir_native = root.join("native");
+        std::fs::create_dir_all(&dir_shim).unwrap();
+        std::fs::create_dir_all(&dir_native).unwrap();
+
+        let shim_file = dir_shim.join("agy.cmd");
+        std::fs::write(&shim_file, "@echo off\r\n").unwrap();
+        assert_eq!(probe_agy_in_dirs([&dir_shim]).as_deref(), Some(shim_file.as_path()));
+
+        // Native agy.exe must win over earlier agy.cmd shim on Windows
+        let native_file = dir_native.join("agy.exe");
+        std::fs::write(&native_file, b"MZ").unwrap();
+        let resolved = probe_agy_in_dirs([&dir_shim, &dir_native]);
+        assert_eq!(resolved.as_deref(), Some(native_file.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Registry value parsing: DisplayIcon, UninstallString, InstallLocation
+        let icon_dir = extract_install_dir_from_registry_value(
+            r"C:\Users\Alice\AppData\Local\Programs\antigravity\Antigravity.exe,0",
+        )
+        .expect("DisplayIcon dir");
+        assert_eq!(
+            icon_dir,
+            std::path::PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\antigravity")
+        );
+
+        let uninst_dir = extract_install_dir_from_registry_value(
+            r#""C:\Program Files\Antigravity\Uninstall Antigravity.exe" /currentuser"#,
+        )
+        .expect("UninstallString dir");
+        assert_eq!(
+            uninst_dir,
+            std::path::PathBuf::from(r"C:\Program Files\Antigravity")
+        );
+
+        let loc_dir = extract_install_dir_from_registry_value(r"C:\Tools\Antigravity")
+            .expect("InstallLocation dir");
+        assert_eq!(loc_dir, std::path::PathBuf::from(r"C:\Tools\Antigravity"));
+
+        // Env var expansion leaves unknown tokens untouched and expands real vars
+        let expanded = expand_windows_env_vars("%LOCALAPPDATA%\\Programs\\Antigravity");
+        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+            assert!(expanded.starts_with(&lad));
+        }
+
+        // Auth error classification and friendly Chinese onboarding copy
+        assert!(is_auth_error_text("Error: User is not logged in. Please run agy login."));
+        assert!(is_auth_error_text("401 Unauthorized: token expired"));
+        assert!(!is_auth_error_text("normal network glitch"));
+
+        let not_found_zh = BrainError::AgyNotFound.friendly_zh_message();
+        assert!(not_found_zh.contains("Antigravity") && not_found_zh.contains("PATH"));
+        let not_signed_zh = BrainError::AgyNotSignedIn("unauthenticated".into()).friendly_zh_message();
+        assert!(not_signed_zh.contains("登录") && not_signed_zh.contains("agy login"));
     }
 
     /// Optional live smoke test against the local `agy acp` binary.

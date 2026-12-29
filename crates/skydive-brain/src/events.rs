@@ -17,6 +17,8 @@ pub enum BrainError {
     MissingConfig(String),
     #[error("local `agy` binary not found; install Antigravity CLI or check PATH")]
     AgyNotFound,
+    #[error("Antigravity CLI is not signed in or session expired: {0}")]
+    AgyNotSignedIn(String),
     #[error("process I/O error: {0}")]
     ProcessIo(String),
     #[error("protocol error: {0}")]
@@ -27,6 +29,67 @@ pub enum BrainError {
     Cancelled,
     #[error("operation timed out: {0}")]
     Timeout(String),
+}
+
+/// Returns `true` if `text` indicates that the local Antigravity (`agy`) CLI is not signed in
+/// or its authentication token has expired.
+pub fn is_auth_error_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const AUTH_MARKERS: &[&str] = &[
+        "not logged in",
+        "not signed in",
+        "unauthenticated",
+        "unauthorized",
+        "please login",
+        "please log in",
+        "please sign in",
+        "agy login",
+        "agy auth",
+        "auth required",
+        "authentication required",
+        "login required",
+        "sign in required",
+        "no active account",
+        "no credentials",
+        "missing credentials",
+        "invalid credentials",
+        "token expired",
+        "session expired",
+        "oauth",
+        "未登录",
+        "请先登录",
+        "登录已过期",
+    ];
+    AUTH_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+impl BrainError {
+    /// Returns a clear, jargon-free Chinese message suitable for live caption display and first-run onboarding.
+    pub fn friendly_zh_message(&self) -> String {
+        match self {
+            Self::AgyNotFound => "未检测到本机 Antigravity（agy）命令行。请先安装 Antigravity 并完成登录，或检查 PATH / SKYDIVE_AGY_PATH；也可右键托盘图标打开设置切换其他大脑。".to_string(),
+            Self::AgyNotSignedIn(_) => "检测到本机 Antigravity 尚未登录或登录已过期。请先打开 Antigravity 完成账号登录（或在终端运行 agy login），完成后即可直接对话。".to_string(),
+            Self::MissingConfig(msg) => msg.clone(),
+            Self::Timeout(_) => "本机反重力引擎响应超时，请确认网络畅通且 Antigravity 已登录后重试。".to_string(),
+            Self::ProcessIo(detail) => {
+                if is_auth_error_text(detail) {
+                    Self::AgyNotSignedIn(detail.clone()).friendly_zh_message()
+                } else {
+                    format!("本机反重力引擎连接异常，请确认 Antigravity 已正常安装并登录（{detail}）")
+                }
+            }
+            Self::Protocol(detail) => {
+                if is_auth_error_text(detail) {
+                    Self::AgyNotSignedIn(detail.clone()).friendly_zh_message()
+                } else {
+                    format!("反重力引擎调用失败：{detail}")
+                }
+            }
+            Self::WebSocket(detail) => format!("实时语音服务连接失败：{detail}"),
+            Self::NotConnected(_) => "大脑连接尚未就绪，请稍后再试。".to_string(),
+            Self::Cancelled => "已取消当前操作。".to_string(),
+        }
+    }
 }
 
 /// Directive controlling the floating liquid-glass caption size beneath the Siri orb.

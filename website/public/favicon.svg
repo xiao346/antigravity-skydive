@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="orbCore" cx="38%" cy="32%" r="64%">
+      <stop offset="0%" stop-color="#e8fbff" />
+      <stop offset="28%" stop-color="#35d4ff" />
+      <stop offset="62%" stop-color="#5a3df0" />
+      <stop offset="86%" stop-color="#ec5fb1" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#0b1f54" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="orbGlint" cx="34%" cy="28%" r="28%">
+      <stop offset="0%" stop-color="#fff4d6" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#fff4d6" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="#050a14" />
+  <circle cx="32" cy="32" r="24" fill="url(#orbCore)" />
+  <circle cx="26" cy="24" r="10" fill="url(#orbGlint)" />
+</svg>

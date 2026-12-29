@@ -2,11 +2,16 @@
 app/src-tauri/target
 **/node_modules
 app/dist
+website/dist
 app/src-tauri/gen
+app/src-tauri/binaries
 *.exe
 *.dll
 *.pdb
+*.msi
 *.onnx
+*.part
+*.tar.bz2
 *.log
 .env
 .env.local

@@ -40,4 +40,4 @@ Antigravity Skydive connects Antigravity to the single running Skydive desktop e
 3. **Respect Safety & User Control**
    - **Never** attempt to bypass high-risk confirmations (payments, transfers, checkout, deleting files, passwords, system security changes). When `skydive_execute_batch` reports a high-risk stop, explain the blocked action clearly and let the user approve or cancel on the floating card below the orb.
    - If the user moves the mouse or double-taps `Esc` during a batch, execution stops within 1ms—acknowledge the handoff and wait for the user's next instruction.
-   - For packaged plugin distribution outside the dev workspace, place `skydive-mcp.exe` and `antigravity-skydive-app.exe` in `${PLUGIN_ROOT}/bin/` and update `mcp_config.json` accordingly.
+   - Official Windows installations bundle `skydive-mcp.exe` and `plugin/` automatically (including `${PLUGIN_ROOT}/bin/skydive-mcp.exe`); `skydive-mcp.exe` auto-discovers `Skye.exe` or `antigravity-skydive-app.exe` in sibling, parent, and standard Windows install directories.

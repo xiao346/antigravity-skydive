@@ -3997,4 +3997,42 @@ mod tests {
             other => panic!("expected WakeWithCommand from far-field {text:?}, got {other:?}"),
         }
     }
+
+    #[test]
+    fn fresh_profile_sensevoice_paths_and_system_tools_behave_cleanly() {
+        let fresh_root = std::env::temp_dir().join(format!(
+            "skydive-fresh-asr-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fresh_root);
+        let paths = SenseVoicePaths::from_root(fresh_root.clone());
+        assert!(!paths.is_runtime_ready());
+        assert!(!paths.is_model_ready());
+        assert!(!paths.is_all_ready());
+
+        // Creating a hook with auto_provision=false on an empty profile must never panic
+        // and must gracefully report "unavailable" (without touching real user files).
+        let hook = SenseVoiceAsrHook::with_paths(paths, false);
+        assert!(!hook.is_loaded());
+        assert!(!hook.is_available());
+        assert_eq!(hook.engine_status(), ASR_STATUS_UNAVAILABLE);
+
+        #[cfg(windows)]
+        {
+            let curl = crate::sensevoice::windows_system32_tool("curl.exe");
+            let tar = crate::sensevoice::windows_system32_tool("tar.exe");
+            assert!(
+                curl.to_string_lossy().to_ascii_lowercase().ends_with("curl.exe"),
+                "expected curl.exe path, got {}",
+                curl.display()
+            );
+            assert!(
+                tar.to_string_lossy().to_ascii_lowercase().ends_with("tar.exe"),
+                "expected tar.exe path, got {}",
+                tar.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&fresh_root);
+    }
 }

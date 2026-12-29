@@ -19,8 +19,8 @@ use engine::{
     POST_ACTION_SETTLE_MS,
 };
 use skydive_brain::{
-    detect_memory_command, generate_instant_ack, is_pure_caption_scale_request, BrainEvent,
-    BrainManager, CaptionScaleDirective, MemoryCommand,
+    detect_memory_command, generate_instant_ack, is_pure_caption_scale_request, BrainError,
+    BrainEvent, BrainManager, CaptionScaleDirective, MemoryCommand,
 };
 use skydive_input::{
     foreground_elevation, inspect_foreground_protection, make_stop_event, GlobalHookHandle,
@@ -299,18 +299,18 @@ fn sync_tray_for_config(app: &AppHandle, state: &AppState, cfg: &SkydiveConfig) 
     if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
         let tooltip = if hands_free {
             if muted {
-                "Antigravity Skydive · 已临时闭麦".to_string()
+                "Skye 凌空 · 已临时闭麦".to_string()
             } else if cfg.wake_word_enabled {
                 format!(
-                    "Antigravity Skydive · 喊「{}」唤醒",
+                    "Skye 凌空 · 喊「{}」唤醒",
                     cfg.effective_wake_word()
                 )
             } else {
-                "Antigravity Skydive · 自由开口".to_string()
+                "Skye 凌空 · 自由开口".to_string()
             }
         } else {
             format!(
-                "Antigravity Skydive · 按住 {} 说话",
+                "Skye 凌空 · 按住 {} 说话",
                 cfg.ptt_hotkey.canonical_label()
             )
         };
@@ -663,8 +663,8 @@ fn schedule_continuation_turn(
             if !state.safety.is_aborted()
                 && state.turn_generation.load(Ordering::Acquire) == turn_gen
             {
-                let msg = format!("后续步骤执行失败：{e}");
-                warn!("{msg}");
+                let msg = e.friendly_zh_message();
+                warn!("Continuation turn failed ({e}): {msg}");
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
                 *state.subtitle.lock().unwrap() = msg.clone();
                 emit_caption_delta(&app, msg, true, true);
@@ -742,8 +742,8 @@ fn schedule_verification_retry_turn(
             if !state.safety.is_aborted()
                 && state.turn_generation.load(Ordering::Acquire) == turn_gen
             {
-                let msg = format!("画面核验重试失败：{e}");
-                warn!("{msg}");
+                let msg = e.friendly_zh_message();
+                warn!("Verification retry turn failed ({e}): {msg}");
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
                 *state.subtitle.lock().unwrap() = msg.clone();
                 emit_caption_delta(&app, msg, true, true);
@@ -1921,8 +1921,8 @@ fn dispatch_user_text_command_with_prefetched_ui(
         st.active_brain_turn_gen.store(turn_gen, Ordering::Release);
         if let Err(e) = st.brain.submit_text(trimmed, screen_opt).await {
             if !st.safety.is_aborted() && st.turn_generation.load(Ordering::Acquire) == turn_gen {
-                let msg = format!("大脑调用失败：{e}");
-                warn!("{msg}");
+                let msg = e.friendly_zh_message();
+                warn!("Text turn brain call failed ({e}): {msg}");
                 *st.agent_state.lock().unwrap() = AgentState::Idle;
                 *st.subtitle.lock().unwrap() = msg.clone();
                 emit_caption_delta(&app_cloned, msg, true, true);
@@ -2287,6 +2287,16 @@ fn main() {
                     }
                     Err(e) => {
                         warn!(?provider, "Background brain pre-warm warning: {e}");
+                        if provider == BrainProvider::AntigravityAcp
+                            && matches!(e, BrainError::AgyNotFound | BrainError::AgyNotSignedIn(_))
+                            && prewarm_state.turn_generation.load(Ordering::Acquire) == 0
+                            && *prewarm_state.agent_state.lock().unwrap() == AgentState::Idle
+                        {
+                            let guide = e.friendly_zh_message();
+                            *prewarm_state.subtitle.lock().unwrap() = guide.clone();
+                            emit_caption_delta(&prewarm_handle, guide, true, true);
+                            emit_state(&prewarm_handle, &prewarm_state);
+                        }
                     }
                 }
             });
@@ -2296,7 +2306,7 @@ fn main() {
             let asr_state = Arc::clone(&shared_state);
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
-                for _ in 0..180u32 {
+                for _ in 0..600u32 {
                     ticker.tick().await;
                     let status = sync_asr_engine_status(&asr_handle, &asr_state);
                     if asr_state.voice.is_asr_loaded() || status == "sensevoice-small-int8" {
@@ -2395,7 +2405,7 @@ fn main() {
             )?;
             let clear_i = MenuItem::with_id(app, "clear", "清空画板与字幕", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出 Skydive", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 Skye", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -2415,7 +2425,7 @@ fn main() {
             let tray_state = Arc::clone(&shared_state);
             let _tray = TrayIconBuilder::with_id(TRAY_ICON_ID)
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Antigravity Skydive")
+                .tooltip("Skye 凌空")
                 .menu(&menu)
                 .on_menu_event(move |app_h, event| match event.id.as_ref() {
                     "settings" => {
@@ -3152,8 +3162,8 @@ fn main() {
                                         && s_turn.turn_generation.load(Ordering::Acquire)
                                             == turn_gen
                                     {
-                                        let msg = format!("语音理解失败：{e}");
-                                        warn!("{msg}");
+                                        let msg = e.friendly_zh_message();
+                                        warn!("Voice WAV brain call failed ({e}): {msg}");
                                         *s_turn.agent_state.lock().unwrap() = AgentState::Idle;
                                         *s_turn.subtitle.lock().unwrap() = msg.clone();
                                         emit_caption_delta(&h_turn, msg, true, true);
