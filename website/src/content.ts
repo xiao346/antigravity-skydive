@@ -67,6 +67,10 @@ export interface CopyBundle {
       label: string;
       heading: string;
       description: string;
+      highlights: {
+        metric: string;
+        detail: string;
+      }[];
     }[];
     voiceDemo: {
       modeGroupLabel: string;
@@ -226,37 +230,93 @@ export const COPY: Record<Lang, CopyBundle> = {
       ],
     },
     workbench: {
-      heading: '为真实桌面操控而生的核心能力',
-      subtitle: '每一项交互都直接运行在 Windows 原生层，兼顾速度、视野清晰度与可控边界。',
+      heading: '快、准、稳，把语音控电脑做到真正好用',
+      subtitle: '围绕低延迟、高识别率、流式执行与硬件级安全反复打磨，说完立刻看到电脑动起来。',
       tablistLabel: '核心能力切换',
       tabs: [
         {
           id: 'voice',
-          label: '远场语音与连续对话',
-          heading: '脱手唤醒，连续发令',
+          label: '高准确语音与纠偏',
+          heading: '听得清、叫得醒、错字自动纠偏',
           description:
-            '本地运行 SenseVoice Small INT8 语音识别，支持 "sky" 远场唤醒与多语种近似音容错，唤醒后自动保持 15 秒连续追问窗口；也可自定义快捷键按住或单击说话。',
+            '本地运行 SenseVoice Small INT8 语音引擎，远场喊 "sky" 配合百余组谐音容错轻松唤醒，说完自动结合当前屏幕纠正同音误听，不传录音也不拖慢速度。',
+          highlights: [
+            {
+              metric: '50–115 ms 本地极速转写',
+              detail: '离线完成中英混说识别，比传统大模型快数倍，敲键盘与杂音不误触。',
+            },
+            {
+              metric: '100+ 谐音唤醒 · 三级防误触',
+              detail: '远一点或带口音都能叫醒，平时聊天提到“开始、思考、skype 会议”不误醒。',
+            },
+            {
+              metric: '0 ms 同音字屏幕自动纠偏',
+              detail: '把“置顶”听成“自顶”或软件名听歪，直接对照屏幕控件与联系人秒级修正。',
+            },
+          ],
         },
         {
           id: 'vision',
-          label: '双层感知与精准操控',
-          heading: '看懂界面结构，落点清晰可见',
+          label: '低延迟极速操控',
+          heading: '边想边做，毫秒级看懂屏幕直接上手',
           description:
-            '渐进式融合 Windows UI Automation 控件树与高 DPI 视觉标注（Set-of-Mark），配合贝塞尔曲线指针移动与 144Hz 防录屏透明引导叠层，每一步操作都直观透明。',
+            '打破“等模型全说完才开始点”的迟钝等待：安全动作支持流式逐条即刻执行，配合渐进式 UIA 控件树扫描与智能免截图路由，指令落地又快又准。',
+          highlights: [
+            {
+              metric: '流式逐动作，边想边执行',
+              detail: '大脑刚规划出第一步安全操作就立刻移动鼠标并执行，大幅压缩等待体感。',
+            },
+            {
+              metric: '智能跳过冗余截图 · 双层精准定位',
+              detail: '纯操作指令免截图直达；复杂界面融合 UIA 控件树与高 DPI SoM 标注，落点零漂移。',
+            },
+            {
+              metric: '1.5 ms 精准调度 · 144Hz 防录屏引导',
+              detail: '系统级高精度定时让贝塞尔控鼠顺滑跟手，高亮光轨自带防截屏保护不干扰下步识图。',
+            },
+          ],
         },
         {
           id: 'safety',
-          label: '物理急停与本地风控',
-          heading: '随时可打断，敏感操作本地把关',
+          label: '1 毫秒急停与风控',
+          heading: '人类绝对优先，高危操作本地死守底线',
           description:
-            '底层 Win32 钩子实时监听鼠标微动与双击 Esc，1 毫秒内物理终止一切自动化；涉及资金转账、文件删除、账号权限或系统安全的动作必须经过本地弹窗确认。',
+            '自动化再快，控制权也永远攥在你手里。底层硬件钩子实时监护每一次点击与输入，任何敏感动作都必须经过你本机亲自点头放行。',
+          highlights: [
+            {
+              metric: '约 1 ms 物理急停熔断',
+              detail: '轻轻一动鼠标或双击 Esc，Win32 底层钩子毫秒级清零动作队列，随时立刻接管。',
+            },
+            {
+              metric: '本地高危风控强拦截',
+              detail: '涉及转账、付款、删文件、账号密码与系统安全时本地弹窗把关，拒绝即零执行。',
+            },
+            {
+              metric: '敏感窗口自动静默避让',
+              detail: '识别到全屏游戏、银行密码框或管理员提权窗口时自动退让提示，绝不乱抢焦点。',
+            },
+          ],
         },
         {
           id: 'engine',
-          label: '原生引擎与 MCP 生态',
-          heading: 'Rust 轻量底座，开放桌面协议',
+          label: '热会话引擎与低耗底座',
+          heading: '热会话无缝接力，轻如无物的原生引擎',
           description:
-            '以 Rust 与 Tauri v2 构建单进程桌面引擎，默认直连 Antigravity ACP 热会话通道，同时内置本地鉴权 MCP 服务，将 6 项桌面观测与操控工具开放给任意外部智能体。',
+            '用 Rust 与 Tauri v2 打造极简原生底座，默认搭载实测又快又聪明的快速大脑与热会话轮换机制，长时间连续使唤依然轻快不卡顿。',
+          highlights: [
+            {
+              metric: '31 ms 热会话复用 · 并行启动预热',
+              detail: '无需冷重启进程即可秒级刷新对话上下文，彻底告别越用越慢和长等待卡顿。',
+            },
+            {
+              metric: '4.11 MB 一键安装 · 核显低功耗',
+              detail: '原生 Rust 极小体积，双显卡笔记本锁定核显驱动无框光球，待机自动降帧不醒独显。',
+            },
+            {
+              metric: '内置本地鉴权 MCP 桌面桥接',
+              detail: '原生开放 6 项桌面观测、叠层引导与安全操控工具，轻松接入外部智能体工作流。',
+            },
+          ],
         },
       ],
       voiceDemo: {
@@ -267,30 +327,30 @@ export const COPY: Record<Lang, CopyBundle> = {
             label: '远场唤醒',
             triggerText: '“sky，帮我把当前窗口整理到左侧”',
             heardText: 'sky 帮我把当前窗口整理到左侧',
-            resolvedText: '命中唤醒词 · 开启 15 秒免唤醒连续对话窗口',
-            caption: '内置三级防误唤醒过滤，远离麦克风或存在背景声时依然稳定识别。',
-            metricLabel: '连续追问窗口',
-            metricValue: '15 秒自动保持',
+            resolvedText: '命中唤醒词 · 自动保持 15 秒连续追问，不用再喊唤醒词',
+            caption: '百余组中英日韩近似读音容错 + 三级防误唤醒过滤，远距离喊醒稳且不乱醒。',
+            metricLabel: '本地识别耗时',
+            metricValue: '50–115 ms · 15 秒连续对话',
           },
           {
             id: 'ptt',
             label: '快捷键说话',
-            triggerText: '单击或按住右 Alt，说完自动收音',
+            triggerText: '单击或按住右 Alt，说完自然停顿即发令',
             heardText: '给这个表格补充一列季度合计',
-            resolvedText: '1.4 秒尾静音自动停录 · 立即转入动作执行',
-            caption: '默认绑定右 Alt，支持在设置面板中自由重绑任意组合键。',
-            metricLabel: '尾静音判定',
-            metricValue: '1.4 秒精准收束',
+            resolvedText: '1.4 秒尾静音精准收束 · 立即转入流式执行',
+            caption: '默认绑定右 Alt，支持自定义任意快捷键，不抢话、敲键盘不误触。',
+            metricLabel: '收音停顿判定',
+            metricValue: '1.4 秒自然停顿自动发送',
           },
           {
             id: 'correct',
             label: '同音语境纠偏',
-            triggerText: '口语识别出现同音词时，零延迟对照当前屏幕纠偏',
-            heardText: '打开桌面上的卫信然后发给李明',
-            resolvedText: '结合前台窗口语义自动修正为：打开微信，联系李明',
-            caption: '直接结合当前窗口标题与可见控件列表修正专有名词，无需额外网络往返。',
-            metricLabel: '额外网络延迟',
-            metricValue: '0 ms 本地修正',
+            triggerText: '口语把“置顶”听成“自顶”时，零延迟按屏幕脑补纠偏',
+            heardText: '把工作群自顶一下再发给李明',
+            resolvedText: '对照当前屏幕按钮与联系人自动修正：置顶工作群并发送给李明',
+            caption: '不传录音、不加词典延迟，大脑直接结合当前屏幕可见文字与控件辨出真意。',
+            metricLabel: '额外纠偏延迟',
+            metricValue: '0 ms · 无需上传音频',
           },
         ],
         heardLabel: '本地语音转写',
@@ -540,37 +600,93 @@ export const COPY: Record<Lang, CopyBundle> = {
       ],
     },
     workbench: {
-      heading: 'Four core capabilities engineered for real desktop control',
-      subtitle: 'Built directly on Windows native primitives for low latency, clear visual feedback, and firm safety boundaries.',
+      heading: 'Fast, accurate, and built for real voice control',
+      subtitle: 'Engineered around low latency, sharp local speech accuracy, streaming execution, and hardware-level safety so every spoken command acts immediately.',
       tablistLabel: 'Core capability switcher',
       tabs: [
         {
           id: 'voice',
-          label: 'Far-field voice & flow',
-          heading: 'Hands-free wake and continuous follow-up',
+          label: 'Sharp local voice',
+          heading: 'Hears clearly, wakes reliably, fixes misheard words',
           description:
-            'Runs SenseVoice Small INT8 locally with "sky" far-field wake, phonetic alias tolerance, and a 15-second continuous follow-up window, alongside customizable push-to-talk hotkeys.',
+            'Local SenseVoice Small INT8 pairs far-field "sky" wake detection and 100+ phonetic aliases with zero-latency screen-context correction, keeping every voice command sharp without uploading audio.',
+          highlights: [
+            {
+              metric: '50–115 ms local transcription',
+              detail: 'Fast bilingual on-device speech recognition with keyboard and ambient noise rejection.',
+            },
+            {
+              metric: '100+ phonetic aliases · 3-tier guard',
+              detail: 'Wakes reliably from across the desk while blocking everyday false triggers.',
+            },
+            {
+              metric: '0 ms screen-aware self-correction',
+              detail: 'Resolves homophones and app names against live on-screen labels with zero added latency.',
+            },
+          ],
         },
         {
           id: 'vision',
-          label: 'Dual-layer vision & control',
-          heading: 'See every control clearly before acting',
+          label: 'Low-latency execution',
+          heading: 'Starts moving before the reply finishes',
           description:
-            'Combines progressive Windows UI Automation trees with DPI-aware Set-of-Mark visual grounding, paired with smooth Bezier pointer trajectories and a 144Hz capture-protected guidance overlay.',
+            'Safe desktop actions stream and execute step by step the moment they are planned, backed by progressive Windows UIA inspection, smart screenshot skipping, and high-DPI visual grounding.',
+          highlights: [
+            {
+              metric: 'Streaming step-by-step execution',
+              detail: 'Executes verified safe actions immediately as they arrive instead of waiting for full replies.',
+            },
+            {
+              metric: 'Smart screenshot skip · Dual grounding',
+              detail: 'Skips unnecessary captures on pure commands and blends UIA trees with Set-of-Mark on custom UIs.',
+            },
+            {
+              metric: '1.5 ms timer precision · 144Hz overlay',
+              detail: 'High-resolution Windows timing keeps Bezier motion fluid beneath a capture-protected guide layer.',
+            },
+          ],
         },
         {
           id: 'safety',
-          label: '1ms stop & local safety',
-          heading: 'Interrupt anytime with hardware priority',
+          label: '1ms hardware safety',
+          heading: 'Human override first, local gate on every risk',
           description:
-            'A low-level Win32 hook cancels automation in roughly 1 millisecond whenever you nudge the mouse or double-tap Esc. Financial, destructive, account, and security actions require local confirmation.',
+            'Speed never outruns control. A low-level Win32 hook supervises every click and keystroke, and any sensitive action pauses behind a mandatory local confirmation dialog.',
+          highlights: [
+            {
+              metric: '~1 ms physical emergency stop',
+              detail: 'Move the mouse or double-tap Esc to cancel active batches and flush queued steps immediately.',
+            },
+            {
+              metric: 'Local high-risk confirmation gate',
+              detail: 'Transfers, deletions, account edits, and security actions require explicit local approval.',
+            },
+            {
+              metric: 'Protected-window auto yield',
+              detail: 'Steps back calmly on fullscreen games, password prompts, and elevated admin windows.',
+            },
+          ],
         },
         {
           id: 'engine',
-          label: 'Native Rust & MCP bridge',
-          heading: 'Lightweight native core with open tools',
+          label: 'Warm engine & MCP',
+          heading: 'Warm session speed in a tiny native footprint',
           description:
-            'Built in Rust and Tauri v2 with warm Antigravity ACP sessions and a localhost-authenticated MCP server exposing six desktop perception, overlay, and automation tools.',
+            'Built in Rust and Tauri v2 with warm Antigravity ACP session recycling and an authenticated local MCP server so Skye stays responsive all day without waking discrete laptop GPUs.',
+          highlights: [
+            {
+              metric: '31 ms warm session recycling',
+              detail: 'Refreshes multi-turn visual context in-process with zero 10-second cold respawn stalls.',
+            },
+            {
+              metric: '4.11 MB installer · Low-power iGPU',
+              detail: 'Lightweight native Rust core with adaptive orb frame pacing that keeps discrete GPUs asleep.',
+            },
+            {
+              metric: '6 authenticated MCP desktop tools',
+              detail: 'Exposes perception, guidance overlay, safe execution, and emergency stop over localhost IPC.',
+            },
+          ],
         },
       ],
       voiceDemo: {
@@ -582,19 +698,19 @@ export const COPY: Record<Lang, CopyBundle> = {
             triggerText: '"sky, snap this window to the left half"',
             heardText: 'sky snap this window to the left half',
             resolvedText: 'Wake word matched · 15s hands-free follow-up window open',
-            caption: 'Three-tier false-wake filtering keeps activation calm around background voices and speakers.',
-            metricLabel: 'Follow-up window',
-            metricValue: '15s hands-free',
+            caption: '100+ multi-language phonetic aliases with three-tier false-wake guards keep activation accurate and calm.',
+            metricLabel: 'Local recognition',
+            metricValue: '50–115 ms · 15s follow-up',
           },
           {
             id: 'ptt',
             label: 'Push-to-talk',
             triggerText: 'Tap or hold Right Alt, stop speaking to dispatch',
             heardText: 'Add a quarterly total column to this sheet',
-            resolvedText: '1.4s trailing silence detected · Dispatched immediately',
-            caption: 'Bound to Right Alt out of the box and rebindable to any modifier combination in settings.',
+            resolvedText: '1.4s trailing silence detected · Streaming execution started',
+            caption: 'Bound to Right Alt out of the box and rebindable in settings without cutting you off mid-sentence.',
             metricLabel: 'Silence stop',
-            metricValue: '1.4s auto-release',
+            metricValue: '1.4s natural auto-release',
           },
           {
             id: 'correct',
@@ -602,9 +718,9 @@ export const COPY: Record<Lang, CopyBundle> = {
             triggerText: 'Resolves spoken homophones against live on-screen labels',
             heardText: 'Open WeSin on desktop and message Alex',
             resolvedText: 'Matched against active UIA labels: Open WeChat and message Alex',
-            caption: 'Uses visible window titles and UI elements to fix misheard app names with zero extra round trips.',
-            metricLabel: 'Added network latency',
-            metricValue: '0 ms local fix',
+            caption: 'Uses visible window titles and UI elements to fix misheard app names with zero extra audio upload.',
+            metricLabel: 'Added latency',
+            metricValue: '0 ms · zero audio upload',
           },
         ],
         heardLabel: 'Local transcript',

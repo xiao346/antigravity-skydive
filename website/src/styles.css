@@ -816,7 +816,7 @@ button {
 }
 
 .workbench-panels {
-  padding: 36px 34px;
+  padding: 28px 34px 30px;
 }
 
 .workbench-panel-grid {
@@ -830,14 +830,14 @@ button {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 28px;
+  gap: 22px;
   min-width: 0;
 }
 
 .workbench-copy-head {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .workbench-copy h3 {
@@ -853,6 +853,40 @@ button {
   font-size: var(--text-body);
   color: var(--text-secondary);
   max-width: 54ch;
+}
+
+.workbench-highlights {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--glass-divider);
+}
+
+.workbench-highlight-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--glass-divider);
+}
+
+.workbench-highlight-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.workbench-highlight-row dt {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.workbench-highlight-row dd {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
 }
 
 .workbench-controls-block {

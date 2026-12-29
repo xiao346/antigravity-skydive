@@ -110,6 +110,15 @@ export function CapabilityWorkbench({ copy }: CapabilityWorkbenchProps) {
                   <p>{tabMeta.description}</p>
                 </div>
 
+                <dl className="workbench-highlights">
+                  {tabMeta.highlights.map((item) => (
+                    <div key={item.metric} className="workbench-highlight-row">
+                      <dt className="tabular">{item.metric}</dt>
+                      <dd>{item.detail}</dd>
+                    </div>
+                  ))}
+                </dl>
+
                 {activeTab === 'voice' && (
                   <div className="workbench-controls-block">
                     <div
