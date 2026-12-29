@@ -3,42 +3,63 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-zh-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-zh-light.svg">
-  <img alt="凌空 Skye — Windows 原生 AI 桌面伙伴" src="docs/assets/hero-zh-dark.svg" width="100%">
+  <img alt="Skye · 凌空 — 语音直控 Windows 的原生 AI 桌面伙伴" src="docs/assets/hero-zh-dark.svg" width="100%">
 </picture>
 
 # Skye · 凌空
 
-**看得见屏幕、本地听得懂语音、1 毫秒物理接管护航的 Windows 原生 AI 桌面伙伴。**
+**开口即达，桌面随心而动。**
+
+<sub>喊一声 <code>"sky"</code> 开口说话，Skye 就能看懂 Windows 屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。</sub>
+
+<br>
 
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
 <p>
-  <a href="https://github.com/xiao346/antigravity-skydive/releases/latest"><strong>下载 Windows 一键安装包 (v1.0.0)</strong></a>
+  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.11 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://skyewoker.skye-website.workers.dev"><strong>官方网站</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#为什么-skye-用起来又快又稳"><strong>核心优势</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#系统架构"><strong>系统架构</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#从源码构建"><strong>从源码构建</strong></a>
 </p>
 
-<sub>Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; MIT 开源协议</sub>
+<sub>Windows 10 / 11 (x64) &nbsp;&middot;&nbsp; Rust + Tauri v2 + React 19 + WebGL2 &nbsp;&middot;&nbsp; 免管理员一键安装 &nbsp;&middot;&nbsp; MIT 开源协议</sub>
 
 </div>
 
 ---
 
-**凌空（Skye）**（开源仓库 `antigravity-skydive`）是一款基于 Rust 与 Tauri v2 打造的轻量级 Windows 原生 AI 桌面伙伴。它以一颗无边界 WebGL2 流体极光球静驻屏幕顶部，在单一桌面引擎内融合了双层屏幕感知、本地离线 SenseVoice 语音识别、144Hz 防录屏透明视觉引导层、平滑贝塞尔桌面操控以及 1 毫秒物理急停保护。
+大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.11 MB** 的 Windows 一键安装包里。
+
+## 为什么 Skye 用起来又快又稳
+
+| 核心维度 | 实测体验优势 | 底层关键机制 |
+| --- | --- | --- |
+| **极速本地语音转写** | **`50–115 ms`** 离线转文字 | 本地运行 **SenseVoice-Small INT8**（ONNX Runtime），全程不上传原始录音；双路高通滤波滤掉敲键盘与环境杂音，配合 WASAPI 回声消除。 |
+| **远场唤醒 · 绝不乱醒** | **`100+`** 谐音容错 · **三级**防误触 | 远距离喊 `"sky"` 支持中/英/日/韩相近读音与拖长音轻松唤醒，同时严格屏蔽“开始、思考、skype 会议、The sky is blue”等日常聊天误触；唤醒后自动保活 **15 秒**连续追问。 |
+| **零延迟同音字纠偏** | **`0 ms`** 屏幕语境自动纠错 | 口语把“置顶”听成“自顶”或软件/联系人听歪时，大脑直接结合当前屏幕标题与可见控件秒级脑补纠偏，不传录音、不增加任何等待延迟。 |
+| **边想边做，不等整句** | **流式逐动作**即刻执行 | 大脑刚规划出第一步安全操作就立刻开动鼠标与键盘，告别“苦等整段文字吐完才点第一下”的笨重感。 |
+| **快且准的屏幕定位** | **智能免截图** + **UIA / SoM 双层感知** | 纯指令智能跳过冗余抓屏；复杂界面融合 **80 ms 有界 Windows UIA 控件树**与高 DPI **Set-of-Mark（`[1] [2] [3]`）** 视觉坐标，落点清晰不漂移。 |
+| **顺滑调度 · 热会话接力** | **`1.5 ms`** 定时精度 · **`31 ms`** 热会话复用 | 控鼠期间按需启用 Windows 1ms 高精度计时，贝塞尔轨迹如丝般顺滑；每 8 轮看图自动进程内 31ms 无感刷新热会话，彻底告别 10 秒冷重启卡顿。 |
+| **人类绝对优先风控** | **约 `1 ms`** 物理急停 · **本地高危强拦截** | 轻轻一动鼠标或双击 `Esc`，底层 Win32 钩子毫秒级清零动作队列；转账、删文件、改密码与系统安全操作强制本机弹窗把关。 |
+| **轻如无物的原生底座** | **`4.11 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
+
+---
 
 ## Windows Antigravity 用户一键安装
 
-安装包采用当前用户级 NSIS 封装，全程无需管理员权限弹窗（无 UAC），安装后自动对接本地 Windows Antigravity 环境。
+安装包采用当前用户级 NSIS 封装，全程**无需管理员权限弹窗（无 UAC）**，装好即自动对接本机 Windows Antigravity 环境。
 
-1. **下载安装包** — 前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest) 直接下载 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.11 MB`）。
-2. **双击一键安装** — 无需管理员权限，安装包已内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件资源。首次启动时，凌空会通过 `PATH`、常见安装目录与 Windows 注册表自动查找本地 `agy` 命令行，并在后台静默拉取离线语音模型（SenseVoice-Small INT8），不阻塞启动与使用。
-3. **开口即用** — 直接喊一声 **`"sky"`** 免提唤醒（唤醒后支持 15 秒连续自然追问），或按住 **右 `Alt`** 键（可在设置中自由改键）随时说话。
+1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.11 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest)。
+2. **双击一键安装** — 内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件清单。首次启动自动通过 `PATH`、常见安装目录与 Windows 注册表识别本地 `agy` 命令行，并在后台静默下载离线 SenseVoice-Small INT8 语音模型，不阻塞正常启动。
+3. **开口直接操控** — 远场喊一声 **`"sky"`** 免提唤醒（自动进入 15 秒连续追问窗口），或单击/按住 **右 `Alt`**（支持设置内热改键）随时下达指令。
 
-> **使用前提：** 默认零密钥模式（**Antigravity ACP**）只需本机已安装并登录 Windows 版 Antigravity。你也可以在设置面板中按需切换 Google Gemini Live 或国内实时语音模型（阿里云百炼 Qwen-Omni-Realtime / 智谱 GLM-Realtime）。
+> **使用前提：** 默认零密钥模式（**Antigravity ACP**，`gemini-4-hydrogen-low`）只需本机已安装并登录 Windows 版 Antigravity。也可以在设置中自由切换 **Google Gemini Live** 或国内实时语音模型（**Qwen-Omni-Realtime** / **GLM-Realtime**）。
 
 ### 发布包信息
 
@@ -48,45 +69,37 @@
 
 ---
 
-## 核心特性
+## 核心工程亮点
 
-### 无边界流体极光球（`app/src/GlassOrb.tsx`）
-实时 WebGL2 体积着色器渲染三层斯涅尔折射（`IOR = 1.52`）流体丝绸极光，具备自然呼吸轮廓、无生硬外框、连续相位积分（切换状态零跳变）、50Hz 实时人声共振律动，以及静置/静音自动降帧省电调度。
+### 1. 高准确本地语音与零延迟屏幕纠偏（`crates/skydive-voice`, `crates/skydive-brain`）
+- **50–115 ms 本地离线双语识别**：基于 `sherpa-onnx` 本地运行 **SenseVoice-Small INT8**（自动缓存至 `%LOCALAPPDATA%\antigravity-skydive\asr\`），结合纯 Rust 自适应 VAD、双路高通滤噪（有效过滤敲键盘与桌面震动）、WASAPI 环回 NLMS 回声消除，以及 `<5 ms` 随时打断的本地语音播报。
+- **100+ 谐音唤醒 + 三级防误触**：覆盖英/中/日/韩相近读音与远场拖长音，并按句首锚定、独立/标点词、纯单呼词三档分级过滤，远距离喊醒灵敏、日常聊天绝不误触发。
+- **15 秒免唤醒连续对话 & 自然收音停顿**：唤醒后默认保持 `15 秒`（5–60 秒可调）免重复呼唤连续追问，思考、执行或播报期间自动暂停倒计时；单击说话保留 `1.4 秒`自然停顿判定，不抢话也不截断句子。
+- **0 ms 同音字与专有名词屏幕纠偏**：直接依托前台窗口标题与可见 UI 控件列表在模型理解阶段自动修正同音错字（如“自顶 → 置顶”及各类软件/人名），无需上传音频、零额外延迟。
 
-### 远场语音唤醒与全本地离线语音（`crates/skydive-voice`）
-- **免提 `"sky"` 远场唤醒**：内置中/英/日/韩多语种同音近音容错与三级防误唤醒机制（句首锚定词表、独立/标点词表、纯单呼词表），日常聊天提到相近词汇也不会误触发。
-- **反繁琐连续对话窗口**：唤醒后默认保持 `15 秒`（可在 5–60 秒间调节）免重复唤醒连续对话；凌空思考、执行或播报期间自动暂停倒计时，说完 `"好了"` / `"没事了"` / `"退下"` 立即回归待命。
-- **热切换按键说话 & 单击说话**：默认 **右 `Alt`** 触发，支持在设置中免重启热改绑为任意键盘按键、组合键或鼠标侧键（`XButton1` / `XButton2`）。
-- **离线双语识别与回声消除**：基于 `sherpa-onnx` v2.0.4 CPU 运行时本地运行 **SenseVoice-Small INT8**（自动校验下载至 `%LOCALAPPDATA%\antigravity-skydive\asr\`），结合纯 Rust 自适应 VAD、WASAPI 环回 NLMS 回声消除与 `<5ms` 随时打断的 Windows 原生语音播报。
+### 2. 低延迟流式执行与双层屏幕感知（`crates/skydive-brain`, `crates/skydive-vision`, `crates/skydive-input`）
+- **流式逐动作，边想边执行**：通过 `IncrementalPlanActionScanner` 在模型流式输出阶段即刻校验并执行安全动作，显著缩短“说完到看见电脑动起来”的真实体感耗时。
+- **31 ms 热会话复用引擎**：通过隐藏窗口常驻的 `agy acp` JSON-RPC 2.0 通道运行，默认搭载经 108 轮实测延迟与准确率胜出的 **Gemini Hydrogen Low（`gemini-4-hydrogen-low`）**，启动并行预热、每 8 轮看图对话自动 31ms 进程内热换新会话，彻底告别越用越慢与冷重启卡顿。
+- **双层精准屏幕感知**：融合混合显卡 Windows Graphics Capture（WGC，支持 GDI 自动回退与纯指令智能免截图）、硬限定 80ms 的 **Windows UI Automation（UIA）** 渐进控件树扫描，以及适配多屏/高分屏的 **Set-of-Mark（`[1] [2] [3]`）** 视觉坐标标注。
+- **1.5 ms 精准控鼠与无损中文输入**：仅在指针移动期间通过 RAII 临时启用 `timeBeginPeriod(1)`（消除 Windows 默认 15ms 定时器抖动），配合距离自适应贝塞尔轨迹、多点连续拖拽/绘图、SMTC 媒体控制、单步窗口焦点校验与无损中文/Unicode 剪贴板输入。
 
-### 零延迟屏幕上下文自纠错与极速大脑（`crates/skydive-brain`）
-- **原生 Antigravity ACP 接入**：通过隐藏窗口（`CREATE_NO_WINDOW`）的常驻 `agy acp` JSON-RPC 2.0 通道运行，默认使用 **Gemini Hydrogen Low（`gemini-4-hydrogen-low`）**，支持快/深双档模型热切换，每累计 8 轮看图对话自动轮换热会话保持轻量。
-- **毫秒级本地直通与流式增量执行**：常见桌面快捷指令走本地极速通道（`fast_path.rs`）免等待直出；复杂操作通过 `IncrementalPlanActionScanner` 边生成边执行。
-- **同音错词零延迟纠偏**：结合当前屏幕标题与可见控件列表，直接还原语音转写中的同音错别字与中英混读词，不额外增加网络往返。
-- **多引擎可插拔架构**：除默认的零密钥 **Antigravity ACP** 外，同时内置 **Google Gemini Live** 与 **国内实时语音大脑**（阿里云百炼 `Qwen-Omni-Realtime`、智谱 `GLM-Realtime`）。
-
-### 双层屏幕感知（`crates/skydive-vision`）
-融合混合显卡 Windows Graphics Capture（WGC，含 GDI 自动回退与轻量级静止帧跳过）、硬限定 80ms 超时的 **Windows UI Automation（UIA）** 控件树提取，以及适配多屏与高分屏 DPI 的 **Set-of-Mark（`[1] [2] [3]`）** 视觉坐标标注。
-
-### 144Hz 防录屏透明引导层（`app/src/OverlayCanvas.tsx`）
-全屏鼠标穿透（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`）且开启 `WDA_EXCLUDEFROMCAPTURE` 防捕获保护的 Win32 顶层画布。支持高亮框、指向箭头、分步教学气泡、平滑 AI 光标轨迹与急停边框闪烁，既不抢占当前窗口焦点，也不会污染截图与录屏画面。
-
-### 平滑桌面操控与无损中文输入（`crates/skydive-input`）
-支持距离自适应贝塞尔平滑鼠标移动（仅在移动期间通过 RAII 临时启用 1ms `timeBeginPeriod(1)`，闲置零功耗影响）、多点连续拖拽/绘图路径、定向 SMTC 媒体播放控制、每步窗口焦点校验以及基于剪贴板的无损中文与 Unicode 文本输入。
+### 3. 无框灵动流体光球与 144Hz 防录屏透明引导（`app/`）
+- **无框流体极光球（`app/src/GlassOrb.tsx`）**：实时 WebGL2 体积着色器渲染三层斯涅尔折射（`IOR = 1.52`）流体丝绸极光，彻底去除外周硬框、呈现自然呼吸轮廓，支持连续相位积分（状态切换零跳变）、50Hz 人声共振与低功耗核显帧率调度（`60 / 30 / 18 FPS`）。
+- **144Hz 防录屏透明引导层（`app/src/OverlayCanvas.tsx`）**：全屏鼠标穿透（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`）且启用 `WDA_EXCLUDEFROMCAPTURE` 防捕获保护的 Win32 顶层画布，绘制高亮框、指引箭头、步骤气泡与平滑光轨，既不抢占焦点，也不会污染后续识图截图。
 
 ---
 
 ## 安全与风控体系
 
-凌空从操作系统底层输入钩子出发，确保用户始终掌握最高物理接管权。
+Skye 从操作系统底层输入钩子出发，确保用户始终掌握最高物理接管权。
 
 | 安全防线 | 实现机制 | 实际保护效果 |
 | --- | --- | --- |
-| **1 毫秒物理急停** | 原生 Win32 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子校验 `LLMHF_INJECTED` 与 `SKYDIVE_MAGIC_TAG` | 只要用户物理晃动鼠标或连按两下 `Esc`，约 1 毫秒内彻底中断自动执行；AI 自身模拟移动零误触发。 |
-| **本地高危风控拦截** | 微秒级本地规则引擎（`crates/skydive-input/src/safety.rs`）实时检查意图、窗口标题与输入文本 | 自动拦截支付/转账/下单、永久删除/格式化/`rm -rf`/`git push --force`/卸载、注销账号、修改密码/关机/重启/注册表等操作，并在悬浮卡片等待手动确认；普通发消息与日常导航顺畅放行。 |
-| **前台保护自动避让** | `<0.5ms` 前台信号识别（`crates/skydive-input/src/protection.rs`），综合 `SHQueryUserNotificationState`、`GetGUIThreadInfo` 与 UIPI | 进入全屏独占 D3D 游戏时自动避让；遇到银行/密码安全控件（`ES_PASSWORD`）禁止代点；识别管理员提权窗口并给出明确提示。 |
-| **单步焦点安全校验** | 执行每个动作前核对前台目标窗口 | 执行过程中如果焦点意外切换，立即安全中止，防止误点其他软件。 |
-| **防捕获视觉覆盖** | Win32 `WDA_EXCLUDEFROMCAPTURE`（`set_content_protected(true)`） | 教学高亮与箭头仅用户肉眼可见，不进入系统截图、屏幕共享或 AI 视觉回看帧。 |
+| **约 1 毫秒物理急停** | 原生 Win32 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子校验 `LLMHF_INJECTED` 与 `SKYDIVE_MAGIC_TAG` | 只要用户物理晃动鼠标或连按两下 `Esc`，约 1 毫秒内彻底中断自动执行并清空队列；AI 自身模拟移动零误触发。 |
+| **本地高危风控强拦截** | 微秒级本地规则引擎（`crates/skydive-input/src/safety.rs`）实时检查意图、窗口标题与输入文本 | 自动拦截支付/转账/下单、永久删除/格式化/`rm -rf`/`git push --force`/卸载、注销账号、修改密码/关机/重启/注册表等操作，在悬浮卡片等待手动放行；日常导航与发消息顺畅不打扰。 |
+| **前台保护自动避让** | `<0.5 ms` 前台信号识别（`crates/skydive-input/src/protection.rs`），综合 `SHQueryUserNotificationState`、`GetGUIThreadInfo` 与 UIPI | 进入全屏独占 D3D 游戏时自动避让；遇到银行/密码安全控件（`ES_PASSWORD`）禁止代点；识别管理员提权窗口并给出温和清晰的提示。 |
+| **单步焦点安全校验** | 执行每个动作前核对前台目标窗口 | 执行过程中如果窗口焦点意外切换，立即安全中止，防止误点到其他软件。 |
+| **防捕获视觉覆盖** | Win32 `WDA_EXCLUDEFROMCAPTURE`（`set_content_protected(true)`） | 高亮框与引导箭头仅用户肉眼可见，不进入系统截图、屏幕共享或 AI 回看帧。 |
 | **本地鉴权 IPC** | 每次启动生成随机令牌写入 `%LOCALAPPDATA%\AntigravitySkydive\ipc.json`，仅监听 `127.0.0.1` | 防止未授权网页或外部进程调用本机桌面操控引擎。 |
 
 ---
@@ -96,7 +109,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="凌空 Skye 单引擎 Windows 系统架构图" src="docs/assets/architecture-dark.svg" width="100%">
+  <img alt="Skye 单引擎 Windows 系统架构图" src="docs/assets/architecture-dark.svg" width="100%">
 </picture>
 
 ### 代码仓库结构
@@ -104,17 +117,17 @@
 ```text
 antigravity-skydive/
 ├── app/                          # Tauri v2 + React 19 + TypeScript 桌面界面
-│   ├── src/                      # GlassOrb (WebGL2 流体球)、CapsuleBar、OverlayCanvas、设置面板
+│   ├── src/                      # GlassOrb (WebGL2 无框光球)、CapsuleBar、OverlayCanvas、设置面板
 │   └── src-tauri/                # 单实例桌面主引擎、Win32 透明层加固、本地鉴权 IPC 服务
 ├── crates/
 │   ├── skydive-protocol/         # 共享 IPC 协议、动作结构、覆盖层指令与配置定义
 │   ├── skydive-vision/           # WGC 混合显卡抓屏、80ms UIA 控件树与 Set-of-Mark 标注渲染
 │   ├── skydive-input/            # Win32 SendInput、贝塞尔移动、1ms 底层钩子、风控与前台保护
-│   ├── skydive-brain/            # Antigravity ACP、Gemini Live、国内实时语音、极速直通与解析器
+│   ├── skydive-brain/            # Antigravity ACP、Gemini Live、国内实时语音、流式规划解析器
 │   ├── skydive-voice/            # 麦克风采集、VAD、WASAPI 回声消除、唤醒追踪、SenseVoice ONNX 与 TTS
 │   └── skydive-mcp/              # 标准 JSON-RPC 2.0 MCP stdio 桥接服务
 ├── plugin/                       # Antigravity 插件清单、便携 mcp_config.json 与技能说明
-├── website/                      # 中英双语产品官网（Cloudflare Workers / Cloud Run 部署配置）
+├── website/                      # 中英双语液态玻璃产品官网（Cloudflare Workers / Cloud Run）
 └── docs/assets/                  # 深浅双主题 SVG 品牌头图与系统架构图
 ```
 
