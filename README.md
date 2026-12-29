@@ -15,8 +15,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/latest"><strong>Download Windows Installer (v1.0.0)</strong></a>
   &nbsp;&middot;&nbsp;
-  <!-- Update with the deployed Google Cloud Run URL once live -->
-  <a href="https://skye.run.app"><strong>Official Website</strong></a>
+  <a href="https://skye.skye-website.workers.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a>
   &nbsp;&middot;&nbsp;
@@ -115,7 +114,7 @@ antigravity-skydive/
 │   ├── skydive-voice/            # Microphone capture, VAD, WASAPI AEC, wake tracker, SenseVoice ONNX & TTS
 │   └── skydive-mcp/              # Spec-compliant JSON-RPC 2.0 MCP stdio bridge over localhost IPC
 ├── plugin/                       # Antigravity plugin manifest, portable mcp_config.json & skill guide
-├── website/                      # Bilingual official product site & Google Cloud Run packaging
+├── website/                      # Bilingual official product site (Cloudflare Workers & Cloud Run)
 └── docs/assets/                  # Dark/light SVG hero banners and architecture diagrams
 ```
 

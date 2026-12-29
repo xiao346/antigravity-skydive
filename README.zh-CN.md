@@ -15,8 +15,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/latest"><strong>下载 Windows 一键安装包 (v1.0.0)</strong></a>
   &nbsp;&middot;&nbsp;
-  <!-- 官网部署至 Google Cloud Run 后替换为实际访问地址 -->
-  <a href="https://skye.run.app"><strong>官方网站</strong></a>
+  <a href="https://skye.skye-website.workers.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#系统架构"><strong>系统架构</strong></a>
   &nbsp;&middot;&nbsp;
@@ -115,7 +114,7 @@ antigravity-skydive/
 │   ├── skydive-voice/            # 麦克风采集、VAD、WASAPI 回声消除、唤醒追踪、SenseVoice ONNX 与 TTS
 │   └── skydive-mcp/              # 标准 JSON-RPC 2.0 MCP stdio 桥接服务
 ├── plugin/                       # Antigravity 插件清单、便携 mcp_config.json 与技能说明
-├── website/                      # 中英双语产品官网与 Google Cloud Run 容器部署配置
+├── website/                      # 中英双语产品官网（Cloudflare Workers / Cloud Run 部署配置）
 └── docs/assets/                  # 深浅双主题 SVG 品牌头图与系统架构图
 ```
 
