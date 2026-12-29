@@ -13,10 +13,10 @@ export const RELEASE_INFO = {
   installerSize: '4.62 MB',
   sha256: '3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2',
   downloadUrl:
-    'https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
-  releasesUrl: 'https://github.com/xiao346/antigravity-skydive/releases/latest',
-  repoUrl: 'https://github.com/xiao346/antigravity-skydive',
-  licenseUrl: 'https://github.com/xiao346/antigravity-skydive/blob/main/LICENSE',
+    'https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
+  releasesUrl: 'https://github.com/xiao346/skye/releases/latest',
+  repoUrl: 'https://github.com/xiao346/skye',
+  licenseUrl: 'https://github.com/xiao346/skye/blob/main/LICENSE',
 };
 
 export interface OrbStateMeta {
@@ -585,7 +585,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       github: 'GitHub 仓库',
       releases: '版本发布',
       license: 'MIT 开源协议',
-      copyright: '© 2026 Skye · Antigravity Skydive',
+      copyright: '© 2026 Skye',
     },
   },
   en: {
@@ -991,12 +991,12 @@ export const COPY: Record<Lang, CopyBundle> = {
       github: 'GitHub',
       releases: 'Releases',
       license: 'MIT License',
-      copyright: '© 2026 Skye · Antigravity Skydive',
+      copyright: '© 2026 Skye',
     },
   },
 };
 
-export const BUILD_COMMANDS = `git clone https://github.com/xiao346/antigravity-skydive.git
-cd antigravity-skydive
+export const BUILD_COMMANDS = `git clone https://github.com/xiao346/skye.git
+cd skye
 pnpm --dir app install && pnpm --dir app build
 cargo build --release --workspace`;

@@ -17,7 +17,7 @@
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
 <p>
-  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.62 MB)</strong></a>
+  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.62 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://getskye.pages.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-大多数桌面 AI 助手反应迟钝、语音经常听歪软件名、聊天动不动误唤醒，或者非要等大模型整段说完才开始动鼠标。**Skye**（仓库 `antigravity-skydive`）基于原生 Rust 与 Tauri v2 从底层打磨每一段链路，同时原生支持 **Antigravity** 与 **DeepSeek** 用户：把离线毫秒级语音识别、流式边想边执行、热会话引擎、无框流体光球和 1 毫秒硬件级急停，全部装进一个仅 **4.62 MB** 的 Windows 一键安装包里。
+**Skye（凌空）**是面向 Windows 的原生开源 **Skydive 完美平替**，支持 **Antigravity**、**DeepSeek** 等多种大脑自由切换。基于原生 Rust 与 Tauri v2 从底层打磨：把 50–115 ms 本地离线语音唤醒、跨应用流式边想边执行、热会话引擎、无框流体光球和 1 毫秒物理急停，全部装进一个仅 **4.62 MB** 的免提权一键安装包里。
 
 ## 一句话，像真人一样替你操控电脑
 
@@ -68,7 +68,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 
 安装包采用当前用户级 NSIS 封装，全程**无需管理员权限弹窗（无 UAC）**，装好即同时支持 **Antigravity 零密钥直连** 与 **DeepSeek 独立直连**。
 
-1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.62 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest)。
+1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.62 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest)。
 2. **双击一键安装** — 内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件清单。后台静默下载离线 SenseVoice-Small INT8 语音模型，不阻塞正常启动。
 3. **选择你的大脑直接开口**：
    - **Antigravity 用户（零密钥默认）**：首次启动自动通过 `PATH`、常见安装目录与注册表识别本地 `agy` 命令行，登录后即可直接用。
@@ -81,7 +81,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 
 | 安装包文件 | 适用系统 | 安装方式 | 文件大小 | SHA-256 校验值 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.62 MB`（`4,621,874` 字节） | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.62 MB`（`4,621,874` 字节） | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
 
 ---
 
@@ -131,7 +131,7 @@ Skye 从操作系统底层输入钩子出发，确保用户始终掌握最高物
 ### 代码仓库结构
 
 ```text
-antigravity-skydive/
+skye/
 ├── app/                          # Tauri v2 + React 19 + TypeScript 桌面界面
 │   ├── src/                      # GlassOrb (WebGL2 无框光球)、CapsuleBar、OverlayCanvas、设置面板
 │   └── src-tauri/                # 单实例桌面主引擎、Win32 透明层加固、本地鉴权 IPC 服务

@@ -17,7 +17,7 @@
 **English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
 
 <p>
-  <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.62 MB)</strong></a>
+  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.62 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://getskye.pages.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up and natively supports both **Antigravity** and **DeepSeek** users — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.62 MB** Windows installer.
+**Skye (凌空)** is a native open-source **Skydive alternative for Windows**, supporting **Antigravity**, **DeepSeek**, and more out of the box. Engineered in native Rust + Tauri v2 from the ground up, it packs 50–115 ms local voice wake, streaming multi-app desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms physical emergency stop into a **4.62 MB** zero-UAC installer.
 
 ## Real Skydive-Grade Desktop Control
 
@@ -68,7 +68,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 
 Skye installs per-user with **no Administrator UAC prompt** and works out of the box for both **Antigravity** and **DeepSeek** users.
 
-1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.62 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/antigravity-skydive/releases/latest).
+1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.62 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest).
 2. **Double-click to install** — bundles `Skye.exe`, `skydive-mcp.exe`, and the Antigravity plugin automatically, and provisions the offline SenseVoice-Small INT8 voice model in the background without blocking startup.
 3. **Pick your brain and go**:
    - **Antigravity Users (Zero API Key)**: Auto-discovers your local `agy` CLI across `PATH`, standard Windows directories, and the Windows Registry — ready immediately once signed in.
@@ -81,7 +81,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 
 | Artifact | Platform | Install Mode | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.62 MB` (`4,621,874` bytes) | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.62 MB` (`4,621,874` bytes) | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
 
 ---
 
@@ -131,7 +131,7 @@ Skye is engineered so the human always holds absolute physical override authorit
 ### Workspace Layout
 
 ```text
-antigravity-skydive/
+skye/
 ├── app/                          # Tauri v2 + React 19 + TypeScript desktop UI
 │   ├── src/                      # GlassOrb (WebGL2), CapsuleBar, OverlayCanvas, SettingsDrawer
 │   └── src-tauri/                # Single-instance desktop engine, Win32 overlay hardening, IPC server
