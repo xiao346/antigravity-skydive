@@ -1785,6 +1785,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn system_instruction_and_warm_header_include_lean_homophone_screen_correction() {
+        let rule_line = SKYDIVE_SYSTEM_INSTRUCTION
+            .lines()
+            .find(|line| line.contains("语音转写纠偏"))
+            .expect("SKYDIVE_SYSTEM_INSTRUCTION missing homophone self-correction rule line");
+        for required in ["同音", "自顶→置顶", "读音", "屏幕", "勿照字面"] {
+            assert!(
+                rule_line.contains(required),
+                "homophone self-correction line missing '{required}': {rule_line}"
+            );
+        }
+        assert!(
+            rule_line.chars().count() <= 65,
+            "homophone self-correction line too long ({} chars): {rule_line}",
+            rule_line.chars().count()
+        );
+        let sys_chars = SKYDIVE_SYSTEM_INSTRUCTION.chars().count();
+        assert!(
+            sys_chars <= 2700,
+            "SKYDIVE_SYSTEM_INSTRUCTION bloated to {sys_chars} chars (must stay <= 2700)"
+        );
+
+        let cfg = SkydiveConfig::default();
+        let route = route_turn(&BrainTurnInput::text("打开微信给自顶联系人发你好"), &cfg);
+        let warm_prompt = crate::parser::build_acp_turn_text(
+            Some("打开微信给自顶联系人发你好"),
+            None,
+            &route,
+            false,
+            false,
+            None,
+        );
+        let header_line = warm_prompt
+            .lines()
+            .next()
+            .expect("warm prompt should start with [Skydive] header");
+        assert!(header_line.starts_with("[Skydive]"));
+        assert!(header_line.contains("同音误听按屏幕纠偏"));
+        assert!(
+            header_line.chars().count() <= 140,
+            "warm [Skydive] header bloated to {} chars",
+            header_line.chars().count()
+        );
+    }
+
     #[tokio::test]
     async fn brain_manager_prewarm_for_non_acp_is_silent_noop() {
         let cfg = SkydiveConfig {

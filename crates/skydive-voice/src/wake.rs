@@ -49,50 +49,137 @@ pub enum WakeDecision {
 }
 
 const GREETING_PREFIXES: &[&str] = &[
-    "hello", "okay", "hey", "hi", "ok", "yo", "哈喽", "你好", "嗨", "嘿", "喂", "小",
+    "hello", "okay", "hey", "hi", "ok", "yo", "哈喽", "哈罗", "你好", "嗨", "嘿", "喂", "小",
 ];
 
-/// Longest-first prefix/standalone alias list when the configured wake word is `"sky"`.
+/// Longest-first unambiguous prefix/standalone alias list when the configured wake word is `"sky"`.
 ///
-/// Covers SenseVoice's empirically verified multilingual outputs for Chinese-accent `"sky"`
-/// (English, Japanese katakana, Korean Hangul, and Chinese phonetic transliterations),
-/// always strictly anchored to utterance start or standalone so mid-sentence mentions like
-/// `"下载 skype"` NEVER falsely wake Skydive.
+/// Covers SenseVoice-Small (`zh`/`en`/`ja`/`ko`/`yue`) empirically observed outputs for
+/// Chinese/English-accent `"sky"` that almost never start an everyday desktop command, so they
+/// can safely match BOTH bare `"<alias>"` AND one-breath `"<alias>，打开浏览器"` / `"<alias>打开浏览器"`.
+/// Always anchored to utterance start (or after an optional greeting prefix) with ASCII word-boundary
+/// enforcement so mid-sentence mentions (`"下载 skype"`) and English words (`"skyscraper"`,
+/// `"skyline"`, `"diskette"`) NEVER falsely wake.
 const SKY_ALIASES_LONGEST_FIRST: &[&str] = &[
+    // English / Romaji / spacing / STT slip variants (longest first within each prefix family)
     "skydive",
-    "skype",
+    "skaiy",
     "sakai",
+    "sky's",
+    "sky’s",
+    "s-kai",
+    "s kai",
+    "s-ky",
+    "s ky",
     "skye",
     "skyi",
     "skai",
+    "skay",
+    "skey",
     "scai",
+    "scay",
+    "sgai",
+    "esky",
+    "isky",
     "sky",
+    // Japanese / Korean unambiguous katakana, hiragana & hangul variants
     "スカーイ",
+    "スカーィ",
     "スカイ",
+    "すかい",
+    "スカィ",
+    "スガイ",
     "使カい",
     "스카이",
+    "스까이",
+    // Unambiguous 3-char Chinese phonetic transliterations (MUST precede 2-char prefixes!)
+    "斯凯伊",
+    "斯凯艾",
+    "斯盖伊",
+    "思凯伊",
+    "史凯伊",
+    // Unambiguous 2-char Chinese phonetic transliterations (`*凯`, `*盖`, `*改`, `*开`, `*该`, `*嘎`, `*噶`, `*加`, `*卡`, `*客`)
     "斯凯",
     "思凯",
+    "史凯",
     "丝凯",
     "司凯",
-    "史凯",
+    "诗凯",
     "世凯",
     "士凯",
+    "死凯",
+    "四凯",
+    "苏凯",
+    "赛凯",
+    "萨凯",
+    "瑟凯",
+    "西凯",
+    "锡凯",
+    "希凯",
     "斯盖",
     "思盖",
+    "史盖",
+    "丝盖",
+    "司盖",
+    "斯改",
+    "思改",
+    "斯开",
+    "思开",
+    "斯该",
+    "丝该",
+    "斯嘎",
+    "斯噶",
+    "斯加",
     "斯卡",
+    "思卡",
+    "丝卡",
+    "史卡",
+    "斯客",
 ];
 
-/// Additional short phonetic near-misses that ONLY match when spoken standalone or followed by
-/// an explicit pause/punctuation (never triggering mid-word on normal Chinese/English phrases).
+/// Shorter or slightly riskier phonetic slips that ONLY match when spoken standalone OR
+/// immediately followed by punctuation/whitespace — NEVER glued directly onto normal words
+/// (e.g. `"四开本画纸"`, `"时开时关"`, `"石凯的歌"`, `"skype会议"`, `"スカート"`, `"스카프"`, `"s key键坏了"`).
 const SKY_STANDALONE_OR_PUNCT_ALIASES: &[&str] = &[
+    "shi kai",
+    "si kai",
+    "si gai",
+    "skype",
+    "s-key",
+    "s key",
     "s guy",
-    "sky's",
     "スカ",
     "스카",
+    "스까",
+    "丝开",
     "死开",
     "四开",
+    "时开",
+    "使开",
+    "试开",
+    "死该",
+    "死盖",
+    "四盖",
+    "十凯",
+    "时凯",
+    "石凯",
+    "是凯",
+    "使凯",
+    "事凯",
+    "试凯",
+    "市凯",
+    "适凯",
+    "识凯",
+    "实凯",
+    "斯科",
+    "斯可",
 ];
+
+/// Bare-utterance-only English article/plural slips that SenseVoice occasionally emits for an
+/// isolated `"sky"` call (`"The sky."`, `"A sky."`, `"Skies."`), strictly restricted to
+/// `WakeMatch::BareWake` so everyday English sentences (`"The sky is blue"`, `"A sky full of stars"`,
+/// `"Skies are clear"`) can NEVER falsely wake.
+const SKY_BARE_ONLY_ALIASES: &[&str] = &["the sky", "a sky", "skies"];
 
 const DISMISSAL_PHRASES: &[&str] = &[
     "好了",
@@ -161,10 +248,8 @@ fn has_meaningful_content(s: &str) -> bool {
     s.chars().any(|c| !is_separator_or_punct(c))
 }
 
-/// Attempts a case-insensitive prefix match of `needle` against `haystack`, enforcing an ASCII
-/// word boundary when `needle` ends with an ASCII alphanumeric character so `"sky"` never matches
-/// `"skyline"` or `"skill"` while still cleanly matching `"sky帮我放首歌"` and `"sky，打开浏览器"`.
-fn strip_prefix_word_ci<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+/// Raw case-insensitive prefix match without enforcing trailing word boundaries.
+fn strip_prefix_raw_ci<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
     if needle.is_empty() {
         return None;
     }
@@ -179,20 +264,120 @@ fn strip_prefix_word_ci<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> 
         last_end += h_ch.len_utf8();
     }
 
-    let rest = &haystack[last_end..];
+    Some(&haystack[last_end..])
+}
+
+#[inline]
+fn is_ascii_word_boundary(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(ch) if ch.is_ascii_alphanumeric() => false,
+        // Treat English apostrophe contractions/possessives (e.g. `"sky's"`, `"sky'll"`) as part
+        // of the same token so `"sky"` never partially strips into `"s"` or `"ll"`.
+        Some('\'' | '’') => !chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        Some(_) => true,
+    }
+}
+
+/// Attempts a case-insensitive prefix match of `needle` against `haystack`, enforcing an ASCII
+/// word boundary when `needle` ends with an ASCII alphanumeric character so `"sky"` never matches
+/// `"skyline"`, `"skyscraper"`, or `"skill"` while still cleanly matching `"sky帮我放首歌"` and
+/// `"sky，打开浏览器"`.
+fn strip_prefix_word_ci<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let rest = strip_prefix_raw_ci(haystack, needle)?;
     let needle_ends_ascii_alnum = needle
         .chars()
         .next_back()
         .is_some_and(|c| c.is_ascii_alphanumeric());
-    if needle_ends_ascii_alnum {
-        if let Some(next_ch) = rest.chars().next() {
-            if next_ch.is_ascii_alphanumeric() {
-                return None;
+    if needle_ends_ascii_alnum && !is_ascii_word_boundary(rest) {
+        return None;
+    }
+
+    Some(rest)
+}
+
+/// Matches dragged trailing vowels when users call `"sky"` from afar (e.g. `"skyy"`, `"skyyy"`,
+/// `"skyee"`, `"skyie"`, `"skaii"`, `"s kyyy"`, `"スカーーイ"`, `"スカイーー"`, `"すかいい"`,
+/// `"스카이이"`), strictly enforcing an ASCII word boundary on Latin stems so `"skype"`,
+/// `"skyscraper"`, `"skyline"`, `"skyed"`, `"skyer"` NEVER partially match.
+fn strip_dragged_sky_prefix(haystack: &str) -> Option<&str> {
+    const LATIN_DRAGGED_STEMS: &[&str] = &[
+        "s-kai", "s kai", "s-key", "s key", "s-ky", "s ky", "skai", "skay", "skey", "scai", "scay",
+        "sgai", "sky",
+    ];
+    for &stem in LATIN_DRAGGED_STEMS {
+        if let Some(after_stem) = strip_prefix_raw_ci(haystack, stem) {
+            let mut extra_bytes = 0usize;
+            for ch in after_stem.chars() {
+                if matches!(ch, 'y' | 'Y' | 'i' | 'I' | 'e' | 'E') {
+                    extra_bytes += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if extra_bytes > 0 {
+                let rest = &after_stem[extra_bytes..];
+                if is_ascii_word_boundary(rest) {
+                    return Some(rest);
+                }
             }
         }
     }
 
-    Some(rest)
+    // Dragged Japanese katakana: `"スカ"` + 0+ `'ー'` + (`'イ'` | `'ィ'`) + 0+ (`'ー'` | `'イ'` | `'ィ'`).
+    // Never matches `"スカート"` because `'ト'` is not `'イ'`/`'ィ'`.
+    if let Some(after_suka) = haystack.strip_prefix("スカ") {
+        let mut idx = 0usize;
+        let mut chars = after_suka.char_indices().peekable();
+        while let Some(&(_, 'ー')) = chars.peek() {
+            idx += 'ー'.len_utf8();
+            chars.next();
+        }
+        if let Some(&(_, ch @ ('イ' | 'ィ'))) = chars.peek() {
+            idx += ch.len_utf8();
+            chars.next();
+            while let Some(&(_, trail @ ('ー' | 'イ' | 'ィ'))) = chars.peek() {
+                idx += trail.len_utf8();
+                chars.next();
+            }
+            return Some(&after_suka[idx..]);
+        }
+    }
+
+    // Dragged Japanese hiragana: `"すかい"` + 1+ (`'い'` | `'ー'`).
+    if let Some(after_hira) = haystack.strip_prefix("すかい") {
+        let mut extra_bytes = 0usize;
+        for ch in after_hira.chars() {
+            if matches!(ch, 'い' | 'ー') {
+                extra_bytes += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if extra_bytes > 0 {
+            return Some(&after_hira[extra_bytes..]);
+        }
+    }
+
+    // Dragged Korean Hangul: `"스카이"` / `"스까이"` + 1+ `'이'`.
+    for stem in ["스카이", "스까이"] {
+        if let Some(after_ko) = haystack.strip_prefix(stem) {
+            let mut extra_bytes = 0usize;
+            for ch in after_ko.chars() {
+                if ch == '이' {
+                    extra_bytes += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if extra_bytes > 0 {
+                return Some(&after_ko[extra_bytes..]);
+            }
+        }
+    }
+
+    None
 }
 
 #[inline]
@@ -251,6 +436,9 @@ pub fn match_and_strip_wake_word(transcript: &str, wake_word: &str) -> WakeMatch
 
     for candidate in candidates.iter_mut().flatten() {
         if is_default_sky {
+            if let Some(rest) = strip_dragged_sky_prefix(candidate) {
+                return finalize_wake_remainder(rest);
+            }
             for &alias in SKY_ALIASES_LONGEST_FIRST {
                 if let Some(rest) = strip_prefix_word_ci(candidate, alias) {
                     return finalize_wake_remainder(rest);
@@ -260,6 +448,13 @@ pub fn match_and_strip_wake_word(transcript: &str, wake_word: &str) -> WakeMatch
                 if let Some(rest) = strip_prefix_word_ci(candidate, alias) {
                     if rest.is_empty() || rest.chars().next().is_some_and(is_separator_or_punct) {
                         return finalize_wake_remainder(rest);
+                    }
+                }
+            }
+            for &alias in SKY_BARE_ONLY_ALIASES {
+                if let Some(rest) = strip_prefix_word_ci(candidate, alias) {
+                    if !has_meaningful_content(rest) {
+                        return WakeMatch::BareWake;
                     }
                 }
             }
@@ -517,6 +712,337 @@ impl WakeConversationTracker {
                 self.activate(now);
                 WakeDecision::AwakenedWithCommand(cmd)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sky_alias_tables_have_no_duplicates_or_prefix_shadowing() {
+        let mut seen = HashSet::new();
+        for &alias in SKY_ALIASES_LONGEST_FIRST
+            .iter()
+            .chain(SKY_STANDALONE_OR_PUNCT_ALIASES.iter())
+            .chain(SKY_BARE_ONLY_ALIASES.iter())
+        {
+            assert!(
+                seen.insert(alias),
+                "duplicate alias found across sky alias tables: {alias:?}"
+            );
+        }
+
+        // In SKY_ALIASES_LONGEST_FIRST, no earlier alias may be a strict prefix of a later alias
+        // (would shadow longer transliterations like "斯凯伊" behind "斯凯").
+        for (i, &earlier) in SKY_ALIASES_LONGEST_FIRST.iter().enumerate() {
+            for &later in &SKY_ALIASES_LONGEST_FIRST[i + 1..] {
+                assert!(
+                    !later.starts_with(earlier),
+                    "earlier alias {earlier:?} shadows later longer alias {later:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sky_phonetic_aliases_true_positives_bare_and_with_commands() {
+        // 1) English / Romaji / spacing / hyphenated / apostrophe / dragged vowels (bare)
+        for bare in [
+            "sky",
+            "Sky.",
+            "skye",
+            "skai",
+            "skay",
+            "skey",
+            "scai",
+            "scay",
+            "skyi",
+            "sgai",
+            "sakai",
+            "skaiy",
+            "s-ky",
+            "s ky",
+            "S ky!",
+            "s-kai",
+            "s kai",
+            "s-key",
+            "s key",
+            "S key.",
+            "sky's",
+            "sky’s",
+            "esky",
+            "isky",
+            "skies",
+            "Skies.",
+            "a sky",
+            "A sky.",
+            "the sky",
+            "The sky!",
+            "si kai",
+            "si gai",
+            "shi kai",
+            "s guy",
+            "skyy",
+            "skyyy",
+            "SkYyYy!",
+            "skyee",
+            "skyie",
+            "skaii",
+            "skaiyy",
+            "s kyyy!",
+            "s-kyyy",
+            "s keyyy",
+            "hey skyyy",
+            "哈罗 sky",
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(bare, "sky"),
+                WakeMatch::BareWake,
+                "expected BareWake for English/Romaji/dragged alias {bare:?}"
+            );
+        }
+
+        // 2) Japanese & Korean SenseVoice outputs (including dragged vowels & Tier-2 standalone)
+        for bare in [
+            "スカイ",
+            "すかい",
+            "スカィ",
+            "スガイ",
+            "スカーイ",
+            "スカーィ",
+            "スカーーイ",
+            "スカイーー",
+            "すかいい！",
+            "すかいー",
+            "使カい",
+            "스카이",
+            "스까이",
+            "스카이이!",
+            "スカ。",
+            "스카!",
+            "스까。",
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(bare, "sky"),
+                WakeMatch::BareWake,
+                "expected BareWake for JA/KO alias {bare:?}"
+            );
+        }
+
+        // 3) Chinese Tier-1 unambiguous phonetic transliterations (bare)
+        for bare in [
+            "斯凯",
+            "思凯",
+            "史凯",
+            "丝凯",
+            "司凯",
+            "诗凯",
+            "世凯",
+            "士凯",
+            "死凯",
+            "四凯",
+            "斯盖",
+            "思盖",
+            "史盖",
+            "丝盖",
+            "司盖",
+            "斯改",
+            "思改",
+            "斯开",
+            "思开",
+            "斯凯伊",
+            "斯凯艾",
+            "斯盖伊",
+            "思凯伊",
+            "史凯伊",
+            "斯该",
+            "丝该",
+            "斯嘎",
+            "斯噶",
+            "斯加",
+            "斯卡",
+            "思卡",
+            "丝卡",
+            "史卡",
+            "苏凯",
+            "赛凯",
+            "萨凯",
+            "瑟凯",
+            "西凯",
+            "锡凯",
+            "希凯",
+            "斯客",
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(bare, "sky"),
+                WakeMatch::BareWake,
+                "expected BareWake for Tier-1 Chinese alias {bare:?}"
+            );
+        }
+
+        // 4) Chinese Tier-2 standalone/punctuated phonetic slips
+        for bare in [
+            "丝开",
+            "死开。",
+            "四开！",
+            "时开",
+            "使开",
+            "试开",
+            "死该",
+            "死盖",
+            "四盖",
+            "十凯",
+            "时凯",
+            "石凯",
+            "是凯",
+            "使凯",
+            "事凯",
+            "试凯",
+            "市凯",
+            "适凯",
+            "识凯",
+            "实凯",
+            "斯科。",
+            "斯可!",
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(bare, "sky"),
+                WakeMatch::BareWake,
+                "expected BareWake for Tier-2 standalone/punct alias {bare:?}"
+            );
+        }
+
+        // 5) One-breath wake + command (both punctuated and directly glued on Tier 1)
+        for (utterance, expected_cmd) in [
+            ("嘿 斯凯，打开浏览器", "打开浏览器"),
+            ("思凯帮我查天气", "帮我查天气"),
+            ("史凯，调大音量", "调大音量"),
+            ("斯盖打开记事本", "打开记事本"),
+            ("斯卡帮我放首歌", "帮我放首歌"),
+            ("斯开，查一下日程", "查一下日程"),
+            ("斯凯伊，打开微信", "打开微信"),
+            ("skai, open browser", "open browser"),
+            ("skye，打开设置", "打开设置"),
+            ("s key，打开浏览器", "打开浏览器"),
+            ("s ky帮我搜索", "帮我搜索"),
+            ("sky's，打开浏览器", "打开浏览器"),
+            ("skyyy，打开浏览器", "打开浏览器"),
+            ("skyyy帮我查天气", "帮我查天气"),
+            ("スカイ，打开浏览器", "打开浏览器"),
+            ("すかい、打开浏览器", "打开浏览器"),
+            ("スカイーー，下一首", "下一首"),
+            ("스카이，打开设置", "打开设置"),
+            ("스까이，查天气", "查天气"),
+            ("石凯，打开浏览器", "打开浏览器"),
+            ("斯科，帮我截屏", "帮我截屏"),
+            ("si kai, open terminal", "open terminal"),
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(utterance, "sky"),
+                WakeMatch::WakeWithCommand(expected_cmd.to_string()),
+                "expected WakeWithCommand({expected_cmd:?}) for {utterance:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sky_false_positive_guards_never_wake_on_everyday_speech() {
+        for non_wake in [
+            // English false-positive guards (word boundaries, partial tokens, everyday words/sentences)
+            "下载 skype",
+            "打开 skype",
+            "skype会议",
+            "skype账号",
+            "skyscraper",
+            "skyscrapers are tall",
+            "skyline",
+            "diskette",
+            "skip this",
+            "skip",
+            "skill",
+            "skill issue",
+            "skin",
+            "skin care",
+            "skirt",
+            "scar",
+            "scan",
+            "scan this",
+            "scale",
+            "scale up",
+            "skier",
+            "skyed",
+            "skyer",
+            "sky'll be fine",
+            "guy",
+            "hey guy",
+            "hi guy",
+            "ok",
+            "okay",
+            "hey",
+            "hi",
+            "hello",
+            "The sky is blue",
+            "A sky full of stars",
+            "Skies are clear today",
+            "hey, the sky is blue",
+            // Everyday Chinese sentences & forbidden common words
+            "开始工作",
+            "开始",
+            "思考一下",
+            "司机师傅",
+            "司机来了",
+            "时刻注意",
+            "世界你好",
+            "打开浏览器",
+            "打开",
+            "死机了",
+            "十块钱",
+            "试看一下",
+            "实况转播",
+            "时间到了",
+            "使用说明",
+            "市中心",
+            "过来一下",
+            "应该可以",
+            "开",
+            "来",
+            "改",
+            "买",
+            "快",
+            "该",
+            "带",
+            "太",
+            "看",
+            "好",
+            "是",
+            "四",
+            "十",
+            "卡",
+            "高",
+            // Tier-2 glued-word protection (must NOT trigger when glued onto normal words!)
+            "四开本画纸",
+            "时开时关",
+            "使开劲儿",
+            "试开一下",
+            "死开点",
+            "丝开包装",
+            "石凯的歌",
+            "斯科特是谁",
+            "斯可馨家具",
+            "s key键坏了",
+            "スカート",
+            "スカッシュ",
+            "스카프",
+            "스카웃",
+        ] {
+            assert_eq!(
+                match_and_strip_wake_word(non_wake, "sky"),
+                WakeMatch::NotMatched,
+                "FALSE WAKE GUARD FAILED: {non_wake:?} MUST NOT wake!"
+            );
         }
     }
 }
