@@ -19,7 +19,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.62 MB)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://skyewoker.skye-website.workers.dev"><strong>Official Website</strong></a>
+  <a href="https://getskye.pages.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#why-skye-feels-instant"><strong>Why Skye</strong></a>
   &nbsp;&middot;&nbsp;

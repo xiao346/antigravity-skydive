@@ -19,7 +19,7 @@
 <p>
   <a href="https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.62 MB)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://skyewoker.skye-website.workers.dev"><strong>官方网站</strong></a>
+  <a href="https://getskye.pages.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#为什么-skye-用起来又快又稳"><strong>核心优势</strong></a>
   &nbsp;&middot;&nbsp;
