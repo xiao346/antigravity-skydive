@@ -182,9 +182,9 @@ export const COPY: Record<Lang, CopyBundle> = {
     },
     langSwitchLabel: '切换界面语言',
     hero: {
-      title: '开口即达，桌面随心而动',
+      title: '动口即控，用语音直接操控电脑',
       subtitle:
-        '凌空（Skye）是面向 Windows 的原生开源 AI 桌面伙伴，集成本地语音唤醒、双层屏幕感知与 1 毫秒物理急停。',
+        '喊一声 sky 开口说话，凌空（Skye）就能看懂屏幕，替你点击、输入、切换软件并完成跨应用操作，动鼠即可 1 毫秒随时叫停。',
       cta: '下载 Windows 安装包',
       metaLine: `Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT 开源`,
       orbStageLabel: '凌空实时 WebGL2 流体光球交互预览',
@@ -496,9 +496,9 @@ export const COPY: Record<Lang, CopyBundle> = {
     },
     langSwitchLabel: 'Switch interface language',
     hero: {
-      title: 'Speak once. Your desktop moves with you.',
+      title: 'Just speak. Control your PC by voice.',
       subtitle:
-        'Skye is an open-source native Windows AI companion uniting local voice wake, dual-layer screen perception, and a 1ms physical emergency stop.',
+        'Say "sky" and speak naturally. Skye reads your Windows screen to click, type, and run apps for you, with a 1ms mouse-move stop anytime.',
       cta: 'Download for Windows',
       metaLine: `Windows 10 / 11 (x64) · v${RELEASE_INFO.version} · ${RELEASE_INFO.installerSize} · MIT open source`,
       orbStageLabel: 'Interactive live WebGL2 liquid-silk Skye orb showcase',
