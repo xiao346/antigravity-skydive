@@ -11,7 +11,7 @@ export const RELEASE_INFO = {
   version: '1.0.0',
   installerName: 'Skye_1.0.0_x64-setup.exe',
   installerSize: '4.62 MB',
-  sha256: 'c3d244f1a0e29f5b5a5607b80c4298c9cf3a0e41ef1602ff00b22051c554a851',
+  sha256: '3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2',
   downloadUrl:
     'https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
   releasesUrl: 'https://github.com/xiao346/antigravity-skydive/releases/latest',
@@ -302,7 +302,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           label: '多大脑引擎与低耗底座',
           heading: '反重力与 DeepSeek 均可用，轻如无物的原生引擎',
           description:
-            '用 Rust 与 Tauri v2 打造极简原生底座，同时原生适配 Antigravity 零密钥热会话与 DeepSeek 官方流式接口（支持 deepseek-chat / deepseek-reasoner / deepseek-flash），不装反重力也能填密钥直接用。',
+            '用 Rust 与 Tauri v2 打造极简原生底座，同时原生适配 Antigravity 零密钥热会话与 DeepSeek Flash 接口（deepseek-flash），不装反重力也能填密钥直接用。',
           highlights: [
             {
               metric: 'Antigravity + DeepSeek 原生双适配',
@@ -672,7 +672,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           label: 'Multi-brain & MCP',
           heading: 'Works for Antigravity and DeepSeek users alike',
           description:
-            'Built in Rust and Tauri v2 with both zero-key Antigravity ACP warm sessions and native DeepSeek SSE streaming (deepseek-chat, deepseek-reasoner, deepseek-flash) so Windows users without Antigravity can start right away with a DeepSeek API key.',
+            'Built in Rust and Tauri v2 with both zero-key Antigravity ACP warm sessions and native DeepSeek Flash streaming (deepseek-flash) so Windows users without Antigravity can start right away with a DeepSeek API key.',
           highlights: [
             {
               metric: 'Antigravity + DeepSeek native support',

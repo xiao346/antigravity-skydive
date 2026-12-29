@@ -59,7 +59,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 2. **Double-click to install** — bundles `Skye.exe`, `skydive-mcp.exe`, and the Antigravity plugin automatically, and provisions the offline SenseVoice-Small INT8 voice model in the background without blocking startup.
 3. **Pick your brain and go**:
    - **Antigravity Users (Zero API Key)**: Auto-discovers your local `agy` CLI across `PATH`, standard Windows directories, and the Windows Registry — ready immediately once signed in.
-   - **DeepSeek Users (No Antigravity Required)**: Click the floating orb → open Settings → switch to **`DeepSeek`** → paste your DeepSeek API Key (`sk-...`, supporting `deepseek-chat`, `deepseek-reasoner`, `deepseek-flash`, and custom base URLs) for the full local voice wake, streaming step-by-step execution, and 1ms physical stop experience.
+   - **DeepSeek Users (No Antigravity Required)**: Click the floating orb → open Settings → switch to **`DeepSeek`** → paste your DeepSeek API Key (`sk-...`, using the `deepseek-flash` endpoint with optional custom base URL) for the full local voice wake, streaming step-by-step execution, and 1ms physical stop experience.
 4. **Just speak** — say **`"sky"`** hands-free (with automatic 15-second continuous follow-up) or tap/hold **Right `Alt`** (live-rebindable in Settings) to command your PC immediately.
 
 > **More Brains:** Alongside **Antigravity ACP** (`gemini-4-hydrogen-low`) and **DeepSeek**, Skye also supports **Google Gemini Live** and realtime voice providers (**Qwen-Omni-Realtime** / **GLM-Realtime**) in Settings.
@@ -68,7 +68,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 
 | Artifact | Platform | Install Mode | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.62 MB` (`4,622,130` bytes) | `c3d244f1a0e29f5b5a5607b80c4298c9cf3a0e41ef1602ff00b22051c554a851` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.62 MB` (`4,621,874` bytes) | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
 
 ---
 

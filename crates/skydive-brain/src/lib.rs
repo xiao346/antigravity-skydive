@@ -2244,8 +2244,10 @@ mod tests {
             "https://proxy.example/v1/chat/completions"
         );
 
-        assert_eq!(resolve_deepseek_model(""), "deepseek-chat");
-        assert_eq!(resolve_deepseek_model(" deepseek-reasoner "), "deepseek-reasoner");
+        assert_eq!(resolve_deepseek_model(""), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model("deepseek-chat"), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model("deepseek-reasoner"), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model(" deepseek-flash "), "deepseek-flash");
 
         // Official text-only vs multimodal vision detection
         assert!(!deepseek_model_supports_vision("deepseek-chat"));
@@ -2334,7 +2336,7 @@ mod tests {
         assert!(validate_brain_config(&cfg).is_err());
 
         cfg.deepseek_api_key = "sk-deepseek-demo".into();
-        cfg.deepseek_model = "deepseek-chat".into();
+        cfg.deepseek_model = "deepseek-flash".into();
         assert!(validate_brain_config(&cfg).is_ok());
 
         let (mgr, mut rx) = BrainManager::new(SkydiveConfig::default());

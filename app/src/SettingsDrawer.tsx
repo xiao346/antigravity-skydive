@@ -25,7 +25,6 @@ import {
   validatePttHotkeyClient,
 } from './hotkey';
 
-const DEEPSEEK_MODELS = ['deepseek-chat', 'deepseek-reasoner', 'deepseek-flash'];
 const GEMINI_LIVE_MODELS = ['gemini-live-1', 'gemini-live-duplex-1'];
 const WAKE_FOLLOWUP_OPTIONS = [10, 15, 25] as const;
 
@@ -402,7 +401,13 @@ export function SettingsDrawer({
               role="radio"
               aria-checked={config.brain_provider === id}
               className="seg-item"
-              onClick={() => void onSaveConfig({ ...config, brain_provider: id })}
+              onClick={() =>
+                void onSaveConfig({
+                  ...config,
+                  brain_provider: id,
+                  ...(id === 'deepseek' ? { deepseek_model: 'deepseek-flash' } : {}),
+                })
+              }
             >
               {label}
             </button>
@@ -440,22 +445,8 @@ export function SettingsDrawer({
           {config.brain_provider === 'deepseek' && (
             <>
               <div className="setting-row">
-                <span className="row-label">模型</span>
-                <button
-                  type="button"
-                  className="row-cycle-btn"
-                  onClick={() => {
-                    const current = config.deepseek_model || 'deepseek-chat';
-                    const idx = DEEPSEEK_MODELS.indexOf(current);
-                    void onSaveConfig({
-                      ...config,
-                      deepseek_model: DEEPSEEK_MODELS[(idx + 1) % DEEPSEEK_MODELS.length],
-                    });
-                  }}
-                >
-                  <span>{config.deepseek_model || 'deepseek-chat'}</span>
-                  <span aria-hidden="true">›</span>
-                </button>
+                <span className="row-label">接口模型</span>
+                <span className="row-static-val">deepseek-flash</span>
               </div>
               <div className="setting-row">
                 <span className="row-label">DeepSeek 密钥</span>
@@ -466,7 +457,11 @@ export function SettingsDrawer({
                   placeholder="填入 sk-... 密钥"
                   value={config.deepseek_api_key ?? ''}
                   onChange={(e) =>
-                    void onSaveConfig({ ...config, deepseek_api_key: e.target.value })
+                    void onSaveConfig({
+                      ...config,
+                      deepseek_model: 'deepseek-flash',
+                      deepseek_api_key: e.target.value,
+                    })
                   }
                 />
               </div>
@@ -478,7 +473,11 @@ export function SettingsDrawer({
                   placeholder="默认 https://api.deepseek.com"
                   value={config.deepseek_base_url ?? ''}
                   onChange={(e) =>
-                    void onSaveConfig({ ...config, deepseek_base_url: e.target.value })
+                    void onSaveConfig({
+                      ...config,
+                      deepseek_model: 'deepseek-flash',
+                      deepseek_base_url: e.target.value,
+                    })
                   }
                 />
               </div>

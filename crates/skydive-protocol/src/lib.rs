@@ -560,7 +560,7 @@ fn default_wake_followup_secs() -> u32 {
 }
 
 fn default_deepseek_model() -> String {
-    "deepseek-chat".to_string()
+    "deepseek-flash".to_string()
 }
 
 /// Wake-word conversation window state in Hands-Free mode.
@@ -1220,7 +1220,7 @@ mod tests {
         }"#;
         let parsed: SkydiveConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.deepseek_api_key, "");
-        assert_eq!(parsed.deepseek_model, "deepseek-chat");
+        assert_eq!(parsed.deepseek_model, "deepseek-flash");
         assert_eq!(parsed.deepseek_base_url, "");
     }
 }

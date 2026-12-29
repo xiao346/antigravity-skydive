@@ -59,7 +59,7 @@
 2. **双击一键安装** — 内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件清单。后台静默下载离线 SenseVoice-Small INT8 语音模型，不阻塞正常启动。
 3. **选择你的大脑直接开口**：
    - **Antigravity 用户（零密钥默认）**：首次启动自动通过 `PATH`、常见安装目录与注册表识别本地 `agy` 命令行，登录后即可直接用。
-   - **DeepSeek 用户（无需安装 Antigravity）**：点击桌面光球 → 打开设置 → 切换到 **`DeepSeek`** → 填入你的 DeepSeek API Key（`sk-...`，支持 `deepseek-chat` / `deepseek-reasoner` / `deepseek-flash` 及自定义代理地址）即可畅享完整本地语音唤醒、流式边想边执行与 1 毫秒物理急停！
+   - **DeepSeek 用户（无需安装 Antigravity）**：点击桌面光球 → 打开设置 → 切换到 **`DeepSeek`** → 填入你的 DeepSeek API Key（`sk-...`，直连 `deepseek-flash` 接口，支持自定义接口地址）即可畅享完整本地语音唤醒、流式边想边执行与 1 毫秒物理急停！
 4. **开口直接操控** — 远场喊一声 **`"sky"`** 免提唤醒（自动进入 15 秒连续追问窗口），或单击/按住 **右 `Alt`**（支持设置内热改键）随时下达指令。
 
 > **更多大脑支持：** 除 **Antigravity ACP**（`gemini-4-hydrogen-low`）与 **DeepSeek** 外，还支持在设置中自由切换 **Google Gemini Live** 或国内实时语音模型（**Qwen-Omni-Realtime** / **GLM-Realtime**）。
@@ -68,7 +68,7 @@
 
 | 安装包文件 | 适用系统 | 安装方式 | 文件大小 | SHA-256 校验值 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.62 MB`（`4,622,130` 字节） | `c3d244f1a0e29f5b5a5607b80c4298c9cf3a0e41ef1602ff00b22051c554a851` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.62 MB`（`4,621,874` 字节） | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
 
 ---
 

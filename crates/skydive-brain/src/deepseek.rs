@@ -34,8 +34,8 @@ use tracing::{debug, info, warn};
 
 /// Official DeepSeek API base URL.
 pub const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
-/// Default fast DeepSeek chat model.
-pub const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-chat";
+/// Default (and sole built-in) DeepSeek multimodal Flash model.
+pub const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 
 const MAX_HISTORY_TURNS: usize = 6;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -54,10 +54,14 @@ pub fn resolve_deepseek_endpoint(base_url: &str) -> String {
     }
 }
 
-/// Resolves the active DeepSeek model name, falling back to `deepseek-chat`.
+/// Resolves the active DeepSeek model name, migrating removed `deepseek-chat`/`deepseek-reasoner`
+/// values or blank strings to `deepseek-flash`.
 pub fn resolve_deepseek_model(model: &str) -> String {
     let trimmed = model.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("deepseek-chat")
+        || trimmed.eq_ignore_ascii_case("deepseek-reasoner")
+    {
         DEFAULT_DEEPSEEK_MODEL.to_string()
     } else {
         trimmed.to_string()
@@ -207,7 +211,7 @@ fn friendly_http_error(status: u16, body: &str) -> String {
     match status {
         401 => "DeepSeek API Key 无效或已过期，请点击光球打开设置检查密钥。".to_string(),
         402 => "DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值后重试。".to_string(),
-        404 => "DeepSeek 模型名称或接口地址无效，请在设置中确认模型名（如 deepseek-chat）。".to_string(),
+        404 => "DeepSeek 模型名称或接口地址无效，请确认账户已开通 deepseek-flash 接口权限。".to_string(),
         429 => "DeepSeek 请求过于频繁或额度受限，请稍后再试。".to_string(),
         500..=599 => format!("DeepSeek 服务暂时繁忙（HTTP {status}），请稍后再试。"),
         _ => {
