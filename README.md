@@ -36,6 +36,18 @@
 
 Most desktop AI agents feel slow, mishear spoken app names, wake up randomly, or make you wait until an entire response finishes before moving the mouse. **Skye** (`antigravity-skydive`) is engineered in native Rust + Tauri v2 from the ground up and natively supports both **Antigravity** and **DeepSeek** users — packing offline voice recognition, streaming desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms hardware safety into a **4.62 MB** Windows installer.
 
+## Real Skydive-Grade Desktop Control
+
+Skye is not a chat sidebar — it reads live Windows apps and operates your PC like a human sitting beside you:
+
+| Just Say | What Skye Actually Does | Desktop Control Capability |
+| --- | --- | --- |
+| *"sky, open WeChat and tell the pinned team chat the meeting moved to 3 PM"* | Launches or focuses the app → locates the chat & input → types lossless text and sends → verifies the screen updated | **Autonomous Multi-App Chaining + Visual Self-Check**: verifies visible screen changes after actions and self-adjusts if a click misses or a popup steals focus. |
+| *"Open Paint and sketch a smiley face in the center of the canvas"* | Glides the cursor smoothly and draws continuous multi-point strokes right on the canvas | **Human-Smooth Bezier Cursor, Drag & `DrawPath` Drawing**: 1.5 ms high-resolution Windows timing for fluid motion, dragging, scrolling, and freehand canvas drawing. |
+| *"Skip to the next track in NetEase Music and close this browser tab"* | Skips redundant screen captures, controls the exact music app, and fires clean shortcuts | **Lossless Unicode Typing, Hotkeys & Targeted Media Control (SMTC)**: immune to Chinese/English IME glitches; targets QQ Music, NetEase, or browsers individually. |
+| *"Show me where to turn off this notification so I can click it myself"* | Keeps hands off your mouse and draws highlight boxes, arrows, and numbered callouts on screen | **Act & Hands-Off Guide Modes**: 144Hz click-through, capture-protected guidance layer teaches step by step without stealing focus or polluting screenshots. |
+| *"Wait, don't send that — send it to Alex instead"* (or nudge the mouse) | Halts speech or clicks on the spot, clears queued steps, and pivots immediately to your new command | **`<5 ms` Voice Barge-In + `~1 ms` Mouse / Double-`Esc` Takeover**: absolute human override at any instant. |
+
 ## Why Skye Feels Instant
 
 | Dimension | What Skye Delivers | How It Works Under the Hood |

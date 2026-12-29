@@ -164,6 +164,7 @@ export function App() {
           </a>
 
           <nav aria-label={copy.navAriaLabel} className="site-nav">
+            <a href="#control">{copy.nav.control}</a>
             <a href="#capabilities">{copy.nav.capabilities}</a>
             <a href="#architecture">{copy.nav.architecture}</a>
             <a href="#download">{copy.nav.download}</a>
@@ -312,6 +313,32 @@ export function App() {
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="control" className="section section-control reveal-section">
+          <div className="container">
+            <div className="section-header">
+              <h2>{copy.controlShowcase.heading}</h2>
+              <p className="section-subtitle">{copy.controlShowcase.subtitle}</p>
+            </div>
+
+            <div className="control-grid glass-panel">
+              {copy.controlShowcase.items.map((item) => (
+                <article key={item.title} className="control-cell">
+                  <p className="control-prompt">{item.prompt}</p>
+                  <h3 className="control-title">{item.title}</h3>
+                  <p className="control-desc">{item.description}</p>
+                  <ol className="control-steps">
+                    {item.steps.map((step) => (
+                      <li key={step} className="control-step-item">
+                        {step}
+                      </li>
+                    ))}
+                  </ol>
+                </article>
+              ))}
             </div>
           </div>
         </section>

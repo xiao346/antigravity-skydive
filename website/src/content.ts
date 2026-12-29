@@ -39,6 +39,7 @@ export interface CopyBundle {
   navAriaLabel: string;
   brandSub: string;
   nav: {
+    control: string;
     capabilities: string;
     architecture: string;
     download: string;
@@ -57,6 +58,16 @@ export interface CopyBundle {
     pauseMotion: string;
     resumeMotion: string;
     orbStates: OrbStateMeta[];
+  };
+  controlShowcase: {
+    heading: string;
+    subtitle: string;
+    items: {
+      prompt: string;
+      title: string;
+      description: string;
+      steps: string[];
+    }[];
   };
   workbench: {
     heading: string;
@@ -178,6 +189,7 @@ export const COPY: Record<Lang, CopyBundle> = {
     navAriaLabel: '主导航',
     brandSub: '凌空',
     nav: {
+      control: '真实操控',
       capabilities: '核心能力',
       architecture: '原生架构',
       download: '下载安装',
@@ -226,6 +238,41 @@ export const COPY: Record<Lang, CopyBundle> = {
           label: '安全拦截',
           headline: '本地高危风控与物理急停',
           detail: '命中转账、删除或系统安全操作时立即弹出本地确认；动鼠或双击 Esc 1 毫秒熔断。',
+        },
+      ],
+    },
+    controlShowcase: {
+      heading: '像真人一样，替你接管整个桌面',
+      subtitle:
+        '不只是听懂对话，而是真正看懂 Windows 界面：跨软件多步连贯操作、顺滑拖拽与画图、无损中文键入、手把手屏幕指引，每一步都贴近真人手感。',
+      items: [
+        {
+          prompt: '“sky，打开微信给置顶工作群发消息，说三点开会”',
+          title: '跨应用多步连贯办完，做完自动复核',
+          description:
+            '一句话自动拆解为启动或切窗、识屏找控件、键入与发送，多步自动衔接；每步执行后自动核对画面是否生效，点偏或遇到弹窗挡路会自己微调重试。',
+          steps: ['拉起窗口', '识屏定位', '无损键入', '视觉校验'],
+        },
+        {
+          prompt: '“打开画图，在画布中间帮我画一个笑脸”',
+          title: '贝塞尔顺滑控鼠、拖拽与连续画图',
+          description:
+            '告别僵硬瞬移点击：1.5 毫秒高精度贝塞尔拟人轨迹，支持窗口文件平滑拖拽、滚轮翻页，以及在画板和白板里多点连续落笔绘出完整图形。',
+          steps: ['拟人轨迹', '平滑拖拽', '连续落笔', '焦点保护'],
+        },
+        {
+          prompt: '“把网易云切成下一首，再关掉浏览器当前标签”',
+          title: '无损中文输入、快捷键与定向媒体控制',
+          description:
+            '无视输入法中英文切换状态，直接无损写入长段中文；一句话触发组合快捷键，并可按指定软件精准控制 QQ 音乐、网易云或浏览器播放与音量。',
+          steps: ['无损中文', '组合热键', '定向播控', '极速免抓屏'],
+        },
+        {
+          prompt: '“教我怎么关掉这个通知，圈出来我自己点”',
+          title: '能直接代劳，也能不动鼠标手把手教',
+          description:
+            '想省事就边想边动鼠标直接干完；想自己操作时，就在 144Hz 防截屏透明层上画高亮框、指引箭头和步骤序号，中途随时可插嘴改口或动鼠 1 毫秒抢回控制权。',
+          steps: ['流式代劳 / 144Hz 标注', '随时插嘴打断', '1 ms 抢回鼠标'],
         },
       ],
     },
@@ -548,6 +595,7 @@ export const COPY: Record<Lang, CopyBundle> = {
     navAriaLabel: 'Primary',
     brandSub: '凌空',
     nav: {
+      control: 'Control',
       capabilities: 'Capabilities',
       architecture: 'Architecture',
       download: 'Download',
@@ -596,6 +644,41 @@ export const COPY: Record<Lang, CopyBundle> = {
           label: 'Shield',
           headline: 'Local risk gate and 1ms hardware stop',
           detail: 'Blocks financial or destructive actions behind a local dialog; mouse move or double Esc halts in 1ms.',
+        },
+      ],
+    },
+    controlShowcase: {
+      heading: 'Real desktop control that feels human',
+      subtitle:
+        'More than voice chat. Skye reads live Windows apps to chain multi-step workflows, drag and draw along smooth curves, type lossless text, and guide you on screen.',
+      items: [
+        {
+          prompt: '"sky, open WeChat and tell the pinned team chat the meeting moved to 3 PM"',
+          title: 'Autonomous multi-app flows with self-check',
+          description:
+            'Turns one spoken sentence into launching apps, locating controls, typing, and sending across windows. Verifies visual change after each step and self-corrects if a click misses or a popup appears.',
+          steps: ['Launch app', 'Ground UI', 'Type & send', 'Visual check'],
+        },
+        {
+          prompt: '"Open Paint and sketch a smiley face in the center of the canvas"',
+          title: 'Fluid Bezier cursor, drag, and canvas drawing',
+          description:
+            'No robotic teleporting clicks. Driven by 1.5 ms high-resolution Windows timing for human-smooth pointer glides, file and window dragging, scrolling, and multi-point continuous canvas strokes.',
+          steps: ['Bezier glide', 'Smooth drag', 'Multi-point draw', 'Focus guard'],
+        },
+        {
+          prompt: '"Skip to the next track in NetEase Music and close this browser tab"',
+          title: 'Lossless typing, hotkeys, and targeted media control',
+          description:
+            'Types long Chinese and English text cleanly without IME corruption, triggers instant system shortcuts without redundant screenshots, and targets specific players like QQ Music, NetEase, or browsers.',
+          steps: ['Lossless text', 'Hotkeys', 'App-level SMTC', 'Zero-capture fast path'],
+        },
+        {
+          prompt: '"Show me where to turn off this notification so I can click it myself"',
+          title: 'Acts directly, or teaches hands-off on screen',
+          description:
+            'Executes verified steps while still thinking, or keeps hands off your mouse and draws 144Hz capture-protected boxes, arrows, and numbered callouts. Interrupt mid-sentence or nudge the mouse to stop in 1 ms.',
+          steps: ['Act / 144Hz guide', 'Voice barge-in', '1 ms mouse takeover'],
         },
       ],
     },
