@@ -321,16 +321,32 @@ pub enum AgentState {
     Stopped,
 }
 
-/// Pluggable 3-brain selector (all share the exact same desktop engine).
+/// Pluggable multi-brain selector (all share the exact same desktop engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrainProvider {
     /// Default zero-key mode: local logged-in `agy acp` (native inline image/audio + 3ms model switch).
     AntigravityAcp,
+    /// Official DeepSeek API (`deepseek-chat` / `deepseek-reasoner` / `deepseek-flash`, OpenAI-compatible SSE).
+    #[serde(rename = "deepseek")]
+    DeepSeek,
     /// Domestic real-time audio+video WebSocket (Alibaba Qwen-Omni-Realtime / Zhipu GLM-Realtime).
     DomesticRealtime,
     /// Google AI Studio Gemini Live API (free tier or paid API key).
     GoogleGeminiLive,
+}
+
+impl BrainProvider {
+    /// Returns `true` for turn-based brains that use the local SenseVoice ASR + wake-word +
+    /// local TTS + `<skydive_plan>` streaming execution pipeline.
+    pub fn uses_local_voice_pipeline(self) -> bool {
+        matches!(self, Self::AntigravityAcp | Self::DeepSeek)
+    }
+
+    /// Returns `true` for full-duplex WebSocket audio+video realtime brains.
+    pub fn is_realtime_websocket(self) -> bool {
+        matches!(self, Self::DomesticRealtime | Self::GoogleGeminiLive)
+    }
 }
 
 /// Sub-provider for domestic realtime voice+video models.
@@ -543,6 +559,10 @@ fn default_wake_followup_secs() -> u32 {
     WAKE_FOLLOWUP_DEFAULT_SECS
 }
 
+fn default_deepseek_model() -> String {
+    "deepseek-chat".to_string()
+}
+
 /// Wake-word conversation window state in Hands-Free mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -582,6 +602,12 @@ pub struct SkydiveConfig {
     pub brain_provider: BrainProvider,
     pub agy_fast_model: String,
     pub agy_deep_model: String,
+    #[serde(default)]
+    pub deepseek_api_key: String,
+    #[serde(default = "default_deepseek_model")]
+    pub deepseek_model: String,
+    #[serde(default)]
+    pub deepseek_base_url: String,
     pub domestic_vendor: DomesticVendor,
     pub domestic_api_key: String,
     pub domestic_endpoint: String,
@@ -624,6 +650,9 @@ impl Default for SkydiveConfig {
             brain_provider: BrainProvider::AntigravityAcp,
             agy_fast_model: "gemini-4-hydrogen-low".to_string(),
             agy_deep_model: "gemini-4-neon-high".to_string(),
+            deepseek_api_key: String::new(),
+            deepseek_model: default_deepseek_model(),
+            deepseek_base_url: String::new(),
             domestic_vendor: DomesticVendor::QwenOmniRealtime,
             domestic_api_key: String::new(),
             domestic_endpoint: String::new(),
@@ -1156,5 +1185,42 @@ mod tests {
             ForegroundProtectionKind::ProtectedSecurityControl
         );
         assert!(!minimal_notice.blocked_action);
+    }
+
+    #[test]
+    fn deepseek_provider_serde_routing_helpers_and_legacy_config_defaults() {
+        let encoded = serde_json::to_string(&BrainProvider::DeepSeek).unwrap();
+        assert_eq!(encoded, r#""deepseek""#);
+        let decoded: BrainProvider = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, BrainProvider::DeepSeek);
+
+        assert!(BrainProvider::AntigravityAcp.uses_local_voice_pipeline());
+        assert!(BrainProvider::DeepSeek.uses_local_voice_pipeline());
+        assert!(!BrainProvider::DomesticRealtime.uses_local_voice_pipeline());
+        assert!(!BrainProvider::GoogleGeminiLive.uses_local_voice_pipeline());
+
+        assert!(!BrainProvider::AntigravityAcp.is_realtime_websocket());
+        assert!(!BrainProvider::DeepSeek.is_realtime_websocket());
+        assert!(BrainProvider::DomesticRealtime.is_realtime_websocket());
+        assert!(BrainProvider::GoogleGeminiLive.is_realtime_websocket());
+
+        // Legacy config JSON without deepseek_* fields must deserialize cleanly with defaults
+        let legacy_json = r#"{
+            "mode": "act",
+            "brain_provider": "antigravity_acp",
+            "agy_fast_model": "gemini-4-hydrogen-low",
+            "agy_deep_model": "gemini-4-neon-high",
+            "domestic_vendor": "qwen_omni_realtime",
+            "domestic_api_key": "",
+            "domestic_endpoint": "",
+            "gemini_api_key": "",
+            "gemini_live_model": "gemini-live-1",
+            "voice_trigger": "push_to_talk_right_alt",
+            "capture_protected": true
+        }"#;
+        let parsed: SkydiveConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.deepseek_api_key, "");
+        assert_eq!(parsed.deepseek_model, "deepseek-chat");
+        assert_eq!(parsed.deepseek_base_url, "");
     }
 }

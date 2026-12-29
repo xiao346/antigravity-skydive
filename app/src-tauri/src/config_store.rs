@@ -173,6 +173,17 @@ mod tests {
         assert!(!loaded.capture_protected);
 
         // Overwrite existing file cleanly on Windows
+        cfg.brain_provider = BrainProvider::DeepSeek;
+        cfg.deepseek_api_key = "sk-deepseek-key".into();
+        cfg.deepseek_model = "deepseek-reasoner".into();
+        cfg.deepseek_base_url = "https://api.deepseek.com/v1".into();
+        save_config_to(&path, &cfg).unwrap();
+        let loaded_ds = load_config_from(&path);
+        assert_eq!(loaded_ds.brain_provider, BrainProvider::DeepSeek);
+        assert_eq!(loaded_ds.deepseek_api_key, "sk-deepseek-key");
+        assert_eq!(loaded_ds.deepseek_model, "deepseek-reasoner");
+        assert_eq!(loaded_ds.deepseek_base_url, "https://api.deepseek.com/v1");
+
         cfg.brain_provider = BrainProvider::GoogleGeminiLive;
         cfg.gemini_api_key = "gemini-key".into();
         save_config_to(&path, &cfg).unwrap();

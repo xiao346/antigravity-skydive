@@ -10,8 +10,8 @@ export type OrbDemoState =
 export const RELEASE_INFO = {
   version: '1.0.0',
   installerName: 'Skye_1.0.0_x64-setup.exe',
-  installerSize: '4.18 MB',
-  sha256: 'e16b732c3a63f7ea2ef0841789d570b2036f1bacec057aba784b34be1d8551cc',
+  installerSize: '4.62 MB',
+  sha256: 'c3d244f1a0e29f5b5a5607b80c4298c9cf3a0e41ef1602ff00b22051c554a851',
   downloadUrl:
     'https://github.com/xiao346/antigravity-skydive/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
   releasesUrl: 'https://github.com/xiao346/antigravity-skydive/releases/latest',
@@ -213,7 +213,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           id: 'thinking',
           label: '思考',
           headline: '屏幕语义与规划推演',
-          detail: '通过 Antigravity ACP 接入快速大脑，即时结合前台窗口上下文规划动作。',
+          detail: '支持 Antigravity 零密钥直连与 DeepSeek 密钥直连，即时结合前台窗口上下文规划动作。',
         },
         {
           id: 'acting',
@@ -299,17 +299,17 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           id: 'engine',
-          label: '热会话引擎与低耗底座',
-          heading: '热会话无缝接力，轻如无物的原生引擎',
+          label: '多大脑引擎与低耗底座',
+          heading: '反重力与 DeepSeek 均可用，轻如无物的原生引擎',
           description:
-            '用 Rust 与 Tauri v2 打造极简原生底座，默认搭载实测又快又聪明的快速大脑与热会话轮换机制，长时间连续使唤依然轻快不卡顿。',
+            '用 Rust 与 Tauri v2 打造极简原生底座，同时原生适配 Antigravity 零密钥热会话与 DeepSeek 官方流式接口（支持 deepseek-chat / deepseek-reasoner / deepseek-flash），不装反重力也能填密钥直接用。',
           highlights: [
             {
-              metric: '31 ms 热会话复用 · 并行启动预热',
-              detail: '无需冷重启进程即可秒级刷新对话上下文，彻底告别越用越慢和长等待卡顿。',
+              metric: 'Antigravity + DeepSeek 原生双适配',
+              detail: '反重力用户零密钥直连（31 ms 热会话复用）；DeepSeek 用户填入 API Key 即可开箱语音控电脑。',
             },
             {
-              metric: '4.18 MB 一键安装 · 核显低功耗',
+              metric: '4.62 MB 一键安装 · 核显低功耗',
               detail: '原生 Rust 极小体积，双显卡笔记本锁定核显驱动无框光球，待机自动降帧不醒独显。',
             },
             {
@@ -438,7 +438,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         toolsGroupLabel: '选择 MCP 桌面工具查看说明',
         stackLabels: [
           'Tauri v2 + WebGL2 流体界面',
-          'Rust 原生核心 · Antigravity ACP',
+          'Rust 原生核心 · Antigravity / DeepSeek',
           '本地鉴权 MCP 桌面桥接服务',
         ],
         tools: [
@@ -489,7 +489,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           title: '单用户免管理员一键安装',
-          body: 'Windows NSIS 安装包直接安装至当前用户目录，全程无需 UAC 管理员弹窗；首次启动自动探测已安装的 Antigravity 环境并引导就绪。',
+          body: 'Windows NSIS 安装包直接安装至当前用户目录，全程无需 UAC 管理员弹窗；装好自动探测 Antigravity 环境，也可在设置里一键切到 DeepSeek 填密钥即用。',
         },
         {
           title: '自带 MCP 桥接与开源透明',
@@ -512,19 +512,19 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           title: '大脑与开放生态',
-          detail: 'Antigravity ACP 快速大脑 · 本地鉴权 MCP 协议（6 项桌面工具）',
+          detail: 'Antigravity ACP / DeepSeek / 实时语音大脑 · 本地鉴权 MCP 协议（6 项桌面工具）',
         },
       ],
     },
     download: {
       heading: '一分钟装好 Skye，直接开始对话',
-      subtitle: '面向所有 Windows 10 / 11 Antigravity 用户，下载安装包双击即可启用。',
+      subtitle: '面向所有 Windows 10 / 11 的 Antigravity 与 DeepSeek 用户，无需反重力也可填 DeepSeek 密钥即用。',
       primaryCta: `下载 ${RELEASE_INFO.installerName}`,
       allReleasesLink: '查看 GitHub Releases 全部版本与校验和',
       specs: [
         { label: '安装包', value: `Windows 10 / 11 (x64) · ${RELEASE_INFO.installerSize}` },
-        { label: '安装体验', value: '单用户免管理员安装，自动识别 Antigravity CLI' },
-        { label: '内置组件', value: 'Skye 桌面端、skydive-mcp.exe 与 Antigravity 插件清单' },
+        { label: '大脑引擎', value: '支持 Antigravity 零密钥直连 & DeepSeek API Key 独立运行' },
+        { label: '安装体验', value: '单用户免管理员安装，内置桌面端、MCP 与插件清单' },
         { label: 'SHA-256', value: RELEASE_INFO.sha256 },
       ],
       sourceHeading: '完全开源，也可从源码自行构建',
@@ -583,7 +583,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           id: 'thinking',
           label: 'Thinking',
           headline: 'Screen-aware action planning',
-          detail: 'Connects through Antigravity ACP to plan desktop steps directly against live window context.',
+          detail: 'Supports both zero-key Antigravity ACP and native DeepSeek streaming against live window context.',
         },
         {
           id: 'acting',
@@ -669,17 +669,17 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           id: 'engine',
-          label: 'Warm engine & MCP',
-          heading: 'Warm session speed in a tiny native footprint',
+          label: 'Multi-brain & MCP',
+          heading: 'Works for Antigravity and DeepSeek users alike',
           description:
-            'Built in Rust and Tauri v2 with warm Antigravity ACP session recycling and an authenticated local MCP server so Skye stays responsive all day without waking discrete laptop GPUs.',
+            'Built in Rust and Tauri v2 with both zero-key Antigravity ACP warm sessions and native DeepSeek SSE streaming (deepseek-chat, deepseek-reasoner, deepseek-flash) so Windows users without Antigravity can start right away with a DeepSeek API key.',
           highlights: [
             {
-              metric: '31 ms warm session recycling',
-              detail: 'Refreshes multi-turn visual context in-process with zero 10-second cold respawn stalls.',
+              metric: 'Antigravity + DeepSeek native support',
+              detail: 'Zero-key 31 ms warm sessions for Antigravity, or paste a DeepSeek API key in Settings with no CLI required.',
             },
             {
-              metric: '4.18 MB installer · Low-power iGPU',
+              metric: '4.62 MB installer · Low-power iGPU',
               detail: 'Lightweight native Rust core with adaptive orb frame pacing that keeps discrete GPUs asleep.',
             },
             {
@@ -808,7 +808,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         toolsGroupLabel: 'Inspect exposed MCP desktop tools',
         stackLabels: [
           'Tauri v2 + WebGL2 fluid orb',
-          'Native Rust core · Antigravity ACP',
+          'Native Rust core · Antigravity / DeepSeek',
           'Localhost authenticated MCP server',
         ],
         tools: [
@@ -859,7 +859,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           title: 'Zero-admin one-click setup',
-          body: 'The per-user Windows NSIS installer requires no UAC elevation prompt and automatically discovers your installed Antigravity CLI across standard Windows locations.',
+          body: 'The per-user Windows NSIS installer requires no UAC prompt. It auto-detects Antigravity when installed, or lets you switch straight to DeepSeek in Settings with your API key.',
         },
         {
           title: 'Open MCP bridge and source code',
@@ -881,20 +881,20 @@ export const COPY: Record<Lang, CopyBundle> = {
           detail: 'UI Automation · SendInput Bezier control · 1ms Win32 hook · WDA_EXCLUDEFROMCAPTURE',
         },
         {
-          title: 'Brain and MCP bridge',
-          detail: 'Antigravity ACP fast brain · Authenticated localhost MCP server (6 desktop tools)',
+          title: 'Multi-brain and MCP bridge',
+          detail: 'Antigravity ACP / DeepSeek / Realtime voice · Authenticated localhost MCP server (6 desktop tools)',
         },
       ],
     },
     download: {
       heading: 'Install Skye in a minute and start speaking',
-      subtitle: 'Ready for Windows 10 and 11 Antigravity users. Download the installer and launch with a single click.',
+      subtitle: 'Built for both Antigravity and DeepSeek users on Windows 10 and 11. Install once and start talking.',
       primaryCta: `Download ${RELEASE_INFO.installerName}`,
       allReleasesLink: 'View all GitHub Releases and checksums',
       specs: [
         { label: 'Package', value: `Windows 10 / 11 (x64) · ${RELEASE_INFO.installerSize}` },
-        { label: 'Installer', value: 'Per-user NSIS setup, no admin UAC prompt, auto-detects Antigravity CLI' },
-        { label: 'Bundled', value: 'Skye desktop app, skydive-mcp.exe, and Antigravity plugin manifest' },
+        { label: 'Brains', value: 'Zero-key Antigravity ACP & standalone DeepSeek API Key support' },
+        { label: 'Installer', value: 'Per-user NSIS (no UAC), bundling Skye app, skydive-mcp.exe & plugin' },
         { label: 'SHA-256', value: RELEASE_INFO.sha256 },
       ],
       sourceHeading: 'Fully open source and buildable from scratch',

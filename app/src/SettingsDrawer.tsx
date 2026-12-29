@@ -25,6 +25,7 @@ import {
   validatePttHotkeyClient,
 } from './hotkey';
 
+const DEEPSEEK_MODELS = ['deepseek-chat', 'deepseek-reasoner', 'deepseek-flash'];
 const GEMINI_LIVE_MODELS = ['gemini-live-1', 'gemini-live-duplex-1'];
 const WAKE_FOLLOWUP_OPTIONS = [10, 15, 25] as const;
 
@@ -390,6 +391,7 @@ export function SettingsDrawer({
           {(
             [
               ['antigravity_acp', '反重力'],
+              ['deepseek', 'DeepSeek'],
               ['domestic_realtime', '国内实时'],
               ['google_gemini_live', 'Gemini Live'],
             ] as Array<[BrainProvider, string]>
@@ -429,6 +431,54 @@ export function SettingsDrawer({
                   value={config.agy_deep_model}
                   onChange={(e) =>
                     void onSaveConfig({ ...config, agy_deep_model: e.target.value })
+                  }
+                />
+              </div>
+            </>
+          )}
+
+          {config.brain_provider === 'deepseek' && (
+            <>
+              <div className="setting-row">
+                <span className="row-label">模型</span>
+                <button
+                  type="button"
+                  className="row-cycle-btn"
+                  onClick={() => {
+                    const current = config.deepseek_model || 'deepseek-chat';
+                    const idx = DEEPSEEK_MODELS.indexOf(current);
+                    void onSaveConfig({
+                      ...config,
+                      deepseek_model: DEEPSEEK_MODELS[(idx + 1) % DEEPSEEK_MODELS.length],
+                    });
+                  }}
+                >
+                  <span>{config.deepseek_model || 'deepseek-chat'}</span>
+                  <span aria-hidden="true">›</span>
+                </button>
+              </div>
+              <div className="setting-row">
+                <span className="row-label">DeepSeek 密钥</span>
+                <input
+                  className="row-input"
+                  type="password"
+                  aria-label="DeepSeek API 密钥"
+                  placeholder="填入 sk-... 密钥"
+                  value={config.deepseek_api_key ?? ''}
+                  onChange={(e) =>
+                    void onSaveConfig({ ...config, deepseek_api_key: e.target.value })
+                  }
+                />
+              </div>
+              <div className="setting-row">
+                <span className="row-label">接口地址</span>
+                <input
+                  className="row-input"
+                  aria-label="DeepSeek 接口地址"
+                  placeholder="默认 https://api.deepseek.com"
+                  value={config.deepseek_base_url ?? ''}
+                  onChange={(e) =>
+                    void onSaveConfig({ ...config, deepseek_base_url: e.target.value })
                   }
                 />
               </div>

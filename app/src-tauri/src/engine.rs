@@ -75,18 +75,21 @@ pub fn build_minimal_pixel_free_screen_summary() -> ScreenFrameSummary {
 /// Capture a fresh screen summary using the zero-duplicate-UIA speed optimization:
 /// - If `prompt_hint` is a pure pixel-free action (`is_pixel_free_action_prompt`), skip walking
 ///   UIA completely and return minimal foreground + display metadata in <1ms!
+/// - If `allow_image_capture == false` (e.g. text-only DeepSeek models like `deepseek-chat`),
+///   skip WGC + SoM JPEG encoding completely and return the rich UIA tree directly!
 /// - If `prompt_hint` ALREADY obviously requires pixels (`needs_visual_inspection`, e.g. drawing,
 ///   visual queries, song selection), run WGC + UIA in parallel once (0ms wasted on UIA-first!).
 /// - Otherwise extract UIA once (or reuse `prefetched_ui` captured in parallel with SenseVoice!),
 ///   and if `should_attach_image` decides pixels are needed, call `attach_som_image_to_summary`
 ///   so UIA is NEVER walked twice!
-pub fn capture_screen_smart_with_prefetched_ui(
+pub fn capture_screen_smart_with_options(
     vision: &WindowsVisionBackend,
     prompt_hint: Option<&str>,
     provider: BrainProvider,
     mut prefetched_ui: Option<UiTreeSnapshot>,
+    allow_image_capture: bool,
 ) -> Option<ScreenFrameSummary> {
-    if provider == BrainProvider::AntigravityAcp {
+    if provider.uses_local_voice_pipeline() {
         if let Some(prompt) = prompt_hint {
             // Fast branch 0: pure pixel-free action (scroll, refresh, tab/window/app/edit shortcut)
             // skips BOTH UIA tree walk and screenshot upload completely (<1ms) while still running
@@ -94,7 +97,20 @@ pub fn capture_screen_smart_with_prefetched_ui(
             if is_pixel_free_action_prompt(prompt) {
                 return Some(build_minimal_pixel_free_screen_summary());
             }
+        }
 
+        // Fast branch 0b: text-only brain (e.g. `deepseek-chat` / `deepseek-reasoner`) skips
+        // WGC + SoM JPEG encoding completely and sends only the rich UIA accessibility tree.
+        if !allow_image_capture {
+            if let Some(ui) = prefetched_ui.take() {
+                if let Ok(fast_frame) = vision.assemble_from_precaptured_ui(ui, false) {
+                    return Some(fast_frame);
+                }
+            }
+            return vision.capture_snapshot(false).ok();
+        }
+
+        if let Some(prompt) = prompt_hint {
             // Fast branch 1: we already have a fresh UIA snapshot extracted in parallel with ASR!
             if let Some(ui) = prefetched_ui.take() {
                 if needs_visual_inspection(prompt) {
@@ -157,12 +173,12 @@ pub fn capture_screen_smart_with_prefetched_ui(
     }
 
     if let Some(ui) = prefetched_ui {
-        if let Ok(frame) = vision.assemble_from_precaptured_ui(ui, true) {
+        if let Ok(frame) = vision.assemble_from_precaptured_ui(ui, allow_image_capture) {
             return Some(frame);
         }
     }
 
-    match vision.capture_snapshot(true) {
+    match vision.capture_snapshot(allow_image_capture) {
         Ok(frame) => Some(frame),
         Err(e) => {
             warn!("Full vision snapshot failed ({e}); retrying UIA-only snapshot");
@@ -171,13 +187,24 @@ pub fn capture_screen_smart_with_prefetched_ui(
     }
 }
 
+/// Convenience wrapper reusing a pre-fetched UIA snapshot with image capture enabled.
+#[cfg(test)]
+pub fn capture_screen_smart_with_prefetched_ui(
+    vision: &WindowsVisionBackend,
+    prompt_hint: Option<&str>,
+    provider: BrainProvider,
+    prefetched_ui: Option<UiTreeSnapshot>,
+) -> Option<ScreenFrameSummary> {
+    capture_screen_smart_with_options(vision, prompt_hint, provider, prefetched_ui, true)
+}
+
 /// Convenience wrapper without pre-fetched UIA snapshot.
 pub fn capture_screen_smart(
     vision: &WindowsVisionBackend,
     prompt_hint: Option<&str>,
     provider: BrainProvider,
 ) -> Option<ScreenFrameSummary> {
-    capture_screen_smart_with_prefetched_ui(vision, prompt_hint, provider, None)
+    capture_screen_smart_with_options(vision, prompt_hint, provider, None, true)
 }
 
 fn bounding_rect_from_points(points: &[ScreenPoint]) -> Option<ScreenRect> {

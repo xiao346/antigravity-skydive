@@ -13,6 +13,7 @@
 //!   `START_OF_ACTIVITY_INTERRUPTS`, live audio/video streaming, and tool call/response loop.
 
 pub mod acp;
+pub mod deepseek;
 pub mod domestic;
 pub mod events;
 pub mod fast_path;
@@ -26,6 +27,11 @@ pub mod util;
 
 pub use acp::{
     build_session_close_request, discover_agy_binary, AntigravityAcpBrain, ClauseSplitter,
+};
+pub use deepseek::{
+    build_deepseek_request_body, deepseek_model_supports_vision, is_image_unsupported_error,
+    parse_deepseek_sse_line, resolve_deepseek_endpoint, resolve_deepseek_model, DeepSeekBrain,
+    DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
 };
 pub use domestic::DomesticRealtimeBrain;
 pub use events::{
@@ -2218,9 +2224,137 @@ mod tests {
         assert!(!is_auth_error_text("normal network glitch"));
 
         let not_found_zh = BrainError::AgyNotFound.friendly_zh_message();
-        assert!(not_found_zh.contains("Antigravity") && not_found_zh.contains("PATH"));
+        assert!(not_found_zh.contains("Antigravity") && not_found_zh.contains("DeepSeek"));
         let not_signed_zh = BrainError::AgyNotSignedIn("unauthenticated".into()).friendly_zh_message();
         assert!(not_signed_zh.contains("登录") && not_signed_zh.contains("agy login"));
+    }
+
+    #[test]
+    fn deepseek_endpoint_model_vision_sse_and_request_builder() {
+        assert_eq!(
+            resolve_deepseek_endpoint(""),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            resolve_deepseek_endpoint("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_deepseek_endpoint("https://proxy.example/v1/chat/completions"),
+            "https://proxy.example/v1/chat/completions"
+        );
+
+        assert_eq!(resolve_deepseek_model(""), "deepseek-chat");
+        assert_eq!(resolve_deepseek_model(" deepseek-reasoner "), "deepseek-reasoner");
+
+        // Official text-only vs multimodal vision detection
+        assert!(!deepseek_model_supports_vision("deepseek-chat"));
+        assert!(!deepseek_model_supports_vision("deepseek-reasoner"));
+        assert!(!deepseek_model_supports_vision(""));
+        assert!(deepseek_model_supports_vision("deepseek-flash"));
+        assert!(deepseek_model_supports_vision("deepseek-v4-flash"));
+
+        // Image rejection error classification
+        assert!(is_image_unsupported_error(
+            400,
+            r#"{"error":{"message":"This model does not support image input"}}"#
+        ));
+        assert!(!is_image_unsupported_error(401, "invalid api key"));
+        assert!(!is_image_unsupported_error(400, "invalid json"));
+
+        // SSE delta parser skips reasoning_content and stops cleanly at [DONE]
+        assert_eq!(
+            parse_deepseek_sse_line(
+                r#"data: {"choices":[{"delta":{"reasoning_content":"先想想"}}]}"#
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            parse_deepseek_sse_line(
+                r#"data: {"choices":[{"delta":{"content":"好的，马上打开。"}}]}"#
+            ),
+            (Some("好的，马上打开。".to_string()), false)
+        );
+        assert_eq!(parse_deepseek_sse_line("data: [DONE]"), (None, true));
+        assert_eq!(parse_deepseek_sse_line(": keep-alive"), (None, false));
+
+        // Request builder: text+UIA for deepseek-chat, omits temperature for deepseek-reasoner,
+        // and includes image_url when attach_image=true on vision models
+        let screen = sample_screen(4, true);
+        let history = vec![("你好".to_string(), "你好，有什么可以帮你？".to_string())];
+        let chat_body = build_deepseek_request_body(
+            "deepseek-chat",
+            SKYDIVE_SYSTEM_INSTRUCTION,
+            &history,
+            "打开设置",
+            Some(&screen),
+            false,
+        );
+        assert_eq!(chat_body["model"], "deepseek-chat");
+        assert_eq!(chat_body["stream"], true);
+        assert!(chat_body.get("temperature").is_some());
+        let msgs = chat_body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert!(msgs[3]["content"].is_string());
+        assert!(msgs[3]["content"].as_str().unwrap().contains("Windows 设置"));
+
+        let reasoner_body = build_deepseek_request_body(
+            "deepseek-reasoner",
+            SKYDIVE_SYSTEM_INSTRUCTION,
+            &[],
+            "帮我分析原因",
+            Some(&screen),
+            false,
+        );
+        assert!(reasoner_body.get("temperature").is_none());
+
+        let vision_body = build_deepseek_request_body(
+            "deepseek-flash",
+            SKYDIVE_SYSTEM_INSTRUCTION,
+            &[],
+            "右上角是什么图标",
+            Some(&screen),
+            true,
+        );
+        let parts = vision_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[tokio::test]
+    async fn brain_manager_supports_deepseek_config_and_hot_switch() {
+        let mut cfg = SkydiveConfig {
+            brain_provider: BrainProvider::DeepSeek,
+            ..Default::default()
+        };
+        assert!(validate_brain_config(&cfg).is_err());
+
+        cfg.deepseek_api_key = "sk-deepseek-demo".into();
+        cfg.deepseek_model = "deepseek-chat".into();
+        assert!(validate_brain_config(&cfg).is_ok());
+
+        let (mgr, mut rx) = BrainManager::new(SkydiveConfig::default());
+        mgr.update_config(cfg).await.unwrap();
+        assert_eq!(mgr.active_provider(), BrainProvider::DeepSeek);
+        assert!(mgr.is_connected().await);
+        assert!(mgr.validate_active_config().is_ok());
+
+        // Pure caption scale command resolves locally in <1ms even under DeepSeek
+        mgr.submit_text("字大一点", None).await.unwrap();
+        let ev1 = rx.recv().await.unwrap();
+        let ev2 = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev1,
+            BrainEvent::ResizeCaption(CaptionScaleDirective::Bigger)
+        ));
+        assert!(matches!(ev2, BrainEvent::FinalReply(_)));
+
+        mgr.cancel_now();
+        mgr.shutdown().await;
     }
 
     /// Optional live smoke test against the local `agy acp` binary.

@@ -70,6 +70,7 @@ export type AgentState =
 
 export type BrainProvider =
   | 'antigravity_acp'
+  | 'deepseek'
   | 'domestic_realtime'
   | 'google_gemini_live';
 
@@ -110,6 +111,9 @@ export interface SkydiveConfig {
   brain_provider: BrainProvider;
   agy_fast_model: string;
   agy_deep_model: string;
+  deepseek_api_key: string;
+  deepseek_model: string;
+  deepseek_base_url: string;
   domestic_vendor: DomesticVendor;
   domestic_api_key: string;
   domestic_endpoint: string;

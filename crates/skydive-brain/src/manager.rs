@@ -11,6 +11,7 @@
 //! if a Tokio runtime is active at construction time, or lazily on the first async call.
 
 use crate::acp::AntigravityAcpBrain;
+use crate::deepseek::DeepSeekBrain;
 use crate::domestic::DomesticRealtimeBrain;
 use crate::events::{
     validate_brain_config, BrainError, BrainEvent, BrainSession, BrainTurnInput,
@@ -36,6 +37,7 @@ struct BrainManagerInner {
     config: StdMutex<SkydiveConfig>,
     memory: MemoryStore,
     acp: Arc<AntigravityAcpBrain>,
+    deepseek: Arc<DeepSeekBrain>,
     domestic: Arc<DomesticRealtimeBrain>,
     gemini: Arc<GoogleGeminiLiveBrain>,
     latest_screen: Arc<StdMutex<Option<ScreenFrameSummary>>>,
@@ -79,6 +81,9 @@ impl BrainManager {
             AntigravityAcpBrain::new(config.clone(), default_cwd, public_tx.clone())
                 .with_memory(memory.clone()),
         );
+        let deepseek = Arc::new(
+            DeepSeekBrain::new(config.clone(), public_tx.clone()).with_memory(memory.clone()),
+        );
         let domestic = Arc::new(
             DomesticRealtimeBrain::new(config.clone(), backend_tx.clone())
                 .with_memory(memory.clone()),
@@ -92,6 +97,7 @@ impl BrainManager {
             config: StdMutex::new(config),
             memory,
             acp,
+            deepseek,
             domestic,
             gemini,
             latest_screen,
@@ -187,6 +193,7 @@ impl BrainManager {
         self.ensure_bridge_started();
         match self.active_provider() {
             BrainProvider::AntigravityAcp => self.inner.acp.is_connected().await,
+            BrainProvider::DeepSeek => self.inner.deepseek.is_connected().await,
             BrainProvider::DomesticRealtime => self.inner.domestic.is_connected().await,
             BrainProvider::GoogleGeminiLive => self.inner.gemini.is_connected().await,
         }
@@ -204,6 +211,7 @@ impl BrainManager {
 
         match cfg.brain_provider {
             BrainProvider::AntigravityAcp => self.inner.acp.send_turn(input).await,
+            BrainProvider::DeepSeek => self.inner.deepseek.send_turn(input).await,
             BrainProvider::DomesticRealtime => self.inner.domestic.send_turn(input).await,
             BrainProvider::GoogleGeminiLive => self.inner.gemini.send_turn(input).await,
         }
@@ -234,6 +242,7 @@ impl BrainManager {
         self.ensure_bridge_started();
         match self.active_provider() {
             BrainProvider::AntigravityAcp => self.inner.acp.push_audio_pcm16k(samples).await,
+            BrainProvider::DeepSeek => self.inner.deepseek.push_audio_pcm16k(samples).await,
             BrainProvider::DomesticRealtime => self.inner.domestic.push_audio_pcm16k(samples).await,
             BrainProvider::GoogleGeminiLive => self.inner.gemini.push_audio_pcm16k(samples).await,
         }
@@ -245,6 +254,7 @@ impl BrainManager {
         *self.inner.latest_screen.lock().unwrap() = Some(frame.clone());
         match self.active_provider() {
             BrainProvider::AntigravityAcp => self.inner.acp.push_screen_frame(frame).await,
+            BrainProvider::DeepSeek => self.inner.deepseek.push_screen_frame(frame).await,
             BrainProvider::DomesticRealtime => self.inner.domestic.push_screen_frame(frame).await,
             BrainProvider::GoogleGeminiLive => self.inner.gemini.push_screen_frame(frame).await,
         }
@@ -259,6 +269,7 @@ impl BrainManager {
     /// Synchronous lock-free cancellation suitable for calling directly from the 1ms Win32 hook thread!
     pub fn cancel_now(&self) {
         self.inner.acp.cancel_now();
+        self.inner.deepseek.cancel_now();
         self.inner.domestic.cancel_now();
         self.inner.gemini.cancel_now();
     }
@@ -276,6 +287,9 @@ impl BrainManager {
         if prev_provider != next.brain_provider {
             info!(from = ?prev_provider, to = ?next.brain_provider, "Hot-switching active brain provider");
             match prev_provider {
+                BrainProvider::DeepSeek => {
+                    self.inner.deepseek.cancel_now();
+                }
                 BrainProvider::DomesticRealtime => {
                     let _ = self.inner.domestic.shutdown().await;
                 }
@@ -291,6 +305,7 @@ impl BrainManager {
         }
 
         self.inner.acp.update_config(next.clone()).await?;
+        self.inner.deepseek.update_config(next.clone()).await?;
         self.inner.domestic.update_config(next.clone()).await?;
         self.inner.gemini.update_config(next).await?;
         Ok(())
@@ -299,6 +314,7 @@ impl BrainManager {
     /// Cleanly terminates persistent child processes and WebSocket sessions on app exit.
     pub async fn shutdown(&self) {
         let _ = self.inner.acp.shutdown().await;
+        let _ = self.inner.deepseek.shutdown().await;
         let _ = self.inner.domestic.shutdown().await;
         let _ = self.inner.gemini.shutdown().await;
     }
@@ -314,6 +330,7 @@ impl BrainManager {
         let cfg = self.config();
         match cfg.brain_provider {
             BrainProvider::AntigravityAcp => self.inner.acp.prewarm().await,
+            BrainProvider::DeepSeek => Ok(()),
             BrainProvider::DomesticRealtime => {
                 if is_likely_real_api_key(&cfg.domestic_api_key)
                     && !self.inner.domestic.is_connected().await
@@ -374,6 +391,7 @@ impl BrainManager {
     pub async fn reset_conversation(&self) {
         self.inner.memory.reset_conversation();
         let _ = self.inner.acp.reset_session().await;
+        let _ = self.inner.deepseek.shutdown().await;
         let _ = self.inner.domestic.shutdown().await;
         let _ = self.inner.gemini.shutdown().await;
     }

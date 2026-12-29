@@ -83,6 +83,7 @@ export function CapsuleBar() {
       wakeWordEnabled: boolean;
       hasAsrEngine: boolean;
       hotkeyExpanded: boolean;
+      isDeepSeek: boolean;
     }) => {
       const hasCaption = opts.nextCaption.trim().length > 0;
       let width = opts.isHandsFree ? HANDS_FREE_RESTING_W : RESTING_WINDOW_W;
@@ -152,7 +153,7 @@ export function CapsuleBar() {
         height += 68;
       } else if (opts.nextPanel === 'settings') {
         width = Math.max(width, 444);
-        let settingsH = 324;
+        let settingsH = 324 + (opts.isDeepSeek ? 44 : 0);
         if (opts.isHandsFree) {
           settingsH += 116 + (opts.wakeWordEnabled ? 44 : 0);
         } else {
@@ -376,6 +377,7 @@ export function CapsuleBar() {
       wakeWordEnabled,
       hasAsrEngine: Boolean(snap?.asr_engine?.trim()),
       hotkeyExpanded: settingsHotkeyExpanded,
+      isDeepSeek: config?.brain_provider === 'deepseek',
     });
   }, [
     panel,
@@ -390,6 +392,7 @@ export function CapsuleBar() {
     wakeWordEnabled,
     snap?.asr_engine,
     settingsHotkeyExpanded,
+    config?.brain_provider,
     syncWindowBounds,
   ]);
 

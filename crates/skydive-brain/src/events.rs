@@ -67,7 +67,7 @@ impl BrainError {
     /// Returns a clear, jargon-free Chinese message suitable for live caption display and first-run onboarding.
     pub fn friendly_zh_message(&self) -> String {
         match self {
-            Self::AgyNotFound => "未检测到本机 Antigravity（agy）命令行。请先安装 Antigravity 并完成登录，或检查 PATH / SKYDIVE_AGY_PATH；也可右键托盘图标打开设置切换其他大脑。".to_string(),
+            Self::AgyNotFound => "未检测到本机 Antigravity（agy）命令行。你可以点击光球打开设置切换到 DeepSeek（填入 API Key 即用），或先安装并登录 Antigravity。".to_string(),
             Self::AgyNotSignedIn(_) => "检测到本机 Antigravity 尚未登录或登录已过期。请先打开 Antigravity 完成账号登录（或在终端运行 agy login），完成后即可直接对话。".to_string(),
             Self::MissingConfig(msg) => msg.clone(),
             Self::Timeout(_) => "本机反重力引擎响应超时，请确认网络畅通且 Antigravity 已登录后重试。".to_string(),
@@ -81,8 +81,10 @@ impl BrainError {
             Self::Protocol(detail) => {
                 if is_auth_error_text(detail) {
                     Self::AgyNotSignedIn(detail.clone()).friendly_zh_message()
+                } else if detail.contains("DeepSeek") {
+                    detail.clone()
                 } else {
-                    format!("反重力引擎调用失败：{detail}")
+                    format!("大脑引擎调用失败：{detail}")
                 }
             }
             Self::WebSocket(detail) => format!("实时语音服务连接失败：{detail}"),
@@ -231,6 +233,15 @@ pub trait BrainSession: Send + Sync {
 pub fn validate_brain_config(cfg: &SkydiveConfig) -> Result<(), BrainError> {
     match cfg.brain_provider {
         BrainProvider::AntigravityAcp => Ok(()),
+        BrainProvider::DeepSeek => {
+            if cfg.deepseek_api_key.trim().is_empty() {
+                Err(BrainError::MissingConfig(
+                    "请点击光球打开设置，填写 DeepSeek API Key（sk-...）".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
         BrainProvider::DomesticRealtime => {
             if cfg.domestic_api_key.trim().is_empty() {
                 Err(BrainError::MissingConfig(

@@ -15,6 +15,7 @@ async-trait = "0.1"
 base64.workspace = true
 futures-util = "0.3"
 http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 url = "2"
 

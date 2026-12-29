@@ -9,7 +9,7 @@ use engine::{
     build_continuation_prompt, build_verification_retry_prompt, caption_scale_reply,
     caption_scale_str, capture_lightweight_checkpoint_for_point,
     capture_lightweight_checkpoint_or_cached, capture_screen_smart,
-    capture_screen_smart_with_prefetched_ui, evaluate_post_action_verification,
+    capture_screen_smart_with_options, evaluate_post_action_verification,
     execute_approved_batch, extract_primary_pointer_point, extract_target_rect,
     prepare_safety_for_approval, reconcile_approved_target_window, resolve_continuation_goal,
     should_preserve_agent_state_on_brain_status, should_run_post_action_verification,
@@ -699,12 +699,17 @@ fn schedule_verification_retry_turn(
             return;
         }
 
-        let provider = state.config.lock().unwrap().brain_provider;
+        let (provider, allow_image_capture) = {
+            let cfg = state.config.lock().unwrap();
+            let allow_img = cfg.brain_provider != BrainProvider::DeepSeek
+                || skydive_brain::deepseek_model_supports_vision(&cfg.deepseek_model);
+            (cfg.brain_provider, allow_img)
+        };
         let vision = Arc::clone(&state.vision);
-        // Always pass `prompt_hint = None` so `capture_screen_smart` captures with `include_som_image = true`
-        // (and falls back cleanly to UIA-only if capture fails).
+        // Pass `prompt_hint = None` so vision-capable brains get a fresh SoM screenshot,
+        // while text-only DeepSeek models skip JPEG capture cleanly.
         let screen_opt = tokio::task::spawn_blocking(move || {
-            capture_screen_smart(&vision, None, provider)
+            capture_screen_smart_with_options(&vision, None, provider, None, allow_image_capture)
         })
         .await
         .ok()
@@ -1880,8 +1885,13 @@ fn dispatch_user_text_command_with_prefetched_ui(
     emit_caption_delta(app, display_status, true, false);
     emit_state(app, state);
 
-    let provider = state.config.lock().unwrap().brain_provider;
-    if provider == BrainProvider::AntigravityAcp {
+    let (provider, allow_image_capture) = {
+        let cfg = state.config.lock().unwrap();
+        let allow_img = cfg.brain_provider != BrainProvider::DeepSeek
+            || skydive_brain::deepseek_model_supports_vision(&cfg.deepseek_model);
+        (cfg.brain_provider, allow_img)
+    };
+    if provider.uses_local_voice_pipeline() {
         if let Some(ack) = ack_opt {
             if let Err(e) = state.voice.speak_text(&ack) {
                 debug!("Instant ack TTS skipped: {e}");
@@ -1903,11 +1913,12 @@ fn dispatch_user_text_command_with_prefetched_ui(
         let vision = Arc::clone(&st.vision);
         let prompt_for_vision = trimmed.clone();
         let screen_opt = tokio::task::spawn_blocking(move || {
-            capture_screen_smart_with_prefetched_ui(
+            capture_screen_smart_with_options(
                 &vision,
                 Some(&prompt_for_vision),
                 provider,
                 prefetched_ui,
+                allow_image_capture,
             )
         })
         .await
@@ -2565,7 +2576,7 @@ fn main() {
                                     .current_state(true, Instant::now())
                                     .0
                                     == WakeState::Standby;
-                            if provider != BrainProvider::AntigravityAcp && !in_standby_gate {
+                            if provider.is_realtime_websocket() && !in_standby_gate {
                                 match voice_state.brain.push_audio_pcm16k(&samples).await {
                                     Ok(()) => {
                                         realtime_audio_sent_this_session = true;
@@ -2599,8 +2610,8 @@ fn main() {
                                 continue;
                             }
 
-                            if provider == BrainProvider::AntigravityAcp {
-                                // Invalidate any stale in-flight ACP turn so Hands-Free mode
+                            if provider.uses_local_voice_pipeline() {
+                                // Invalidate any stale in-flight turn so Hands-Free mode
                                 // is equally immune to late `Status(Idle)` clobbering `Listening`.
                                 voice_state.turn_generation.fetch_add(1, Ordering::AcqRel);
                                 voice_state
@@ -2618,7 +2629,7 @@ fn main() {
 
                             // Feed a fresh screen frame to realtime WS brains as the user begins speaking,
                             // and arm a fresh active turn generation so realtime replies pass the gen guard.
-                            if provider != BrainProvider::AntigravityAcp {
+                            if provider.is_realtime_websocket() {
                                 cancel_active_stream(&voice_state);
                                 voice_state.safety.reset_abort();
                                 let turn_gen = voice_state
@@ -2656,11 +2667,11 @@ fn main() {
                             let ended_session =
                                 voice_state.speech_session_id.load(Ordering::Acquire);
 
-                            // For non-ACP realtime WS providers (Qwen-Omni / GLM-Realtime / Gemini Live),
+                            // For realtime WS providers (Qwen-Omni / GLM-Realtime / Gemini Live),
                             // local VAD stops sending `PcmChunk16k` at `SpeechEnded`. Flush a short 600ms
                             // zero-PCM silence tail so server-side VAD / activity detection commits cleanly
                             // without waiting indefinitely, and transition Listening -> Thinking cleanly!
-                            if provider != BrainProvider::AntigravityAcp && had_realtime_audio {
+                            if provider.is_realtime_websocket() && had_realtime_audio {
                                 {
                                     let mut cur = voice_state.agent_state.lock().unwrap();
                                     if *cur == AgentState::Listening {
@@ -2808,7 +2819,7 @@ fn main() {
                                 && wake_enabled
                                 && wake_state_now == WakeState::Standby;
 
-                            if provider != BrainProvider::AntigravityAcp && !is_standby_gate {
+                            if provider.is_realtime_websocket() && !is_standby_gate {
                                 continue;
                             }
 
@@ -2844,7 +2855,7 @@ fn main() {
                                 //    overlaps the 20-80ms UIA walk with SenseVoice's ~60-90ms decode
                                 //    so complex LLM turns get ~0ms UIA wait, while fast local or
                                 //    pixel-free commands ignore the receiver with 0ms penalty!
-                                let prefetched_ui_rx = if provider == BrainProvider::AntigravityAcp
+                                let prefetched_ui_rx = if provider.uses_local_voice_pipeline()
                                     && (!is_standby_gate || wav_bytes.len() > 24_000)
                                 {
                                     let (ui_tx, ui_rx) = tokio::sync::oneshot::channel();
@@ -3111,20 +3122,29 @@ fn main() {
                                     return;
                                 }
 
-                                // 5) Raw WAV Fallback ONLY when SenseVoice is NOT loaded yet
-                                //    OR transcript is empty in Push-to-Talk mode!
+                                // 5) Raw WAV Fallback ONLY when using Antigravity ACP and SenseVoice
+                                //    is NOT loaded yet (or transcript is empty in Push-to-Talk mode).
+                                //    For DeepSeek before local ASR finishes loading, show a clear hint.
                                 let allow_wav_fallback =
                                     provider == BrainProvider::AntigravityAcp
                                         && (!s_turn.voice.is_asr_loaded() || !hands_free_active);
                                 if !allow_wav_fallback {
                                     *s_turn.agent_state.lock().unwrap() = AgentState::Idle;
+                                    if provider == BrainProvider::DeepSeek
+                                        && !s_turn.voice.is_asr_loaded()
                                     {
+                                        let hint =
+                                            "本地语音模型正在准备中，请稍候片刻，或先点光球打字对话。";
+                                        *s_turn.subtitle.lock().unwrap() = hint.into();
+                                        emit_caption_delta(&h_turn, hint, true, true);
+                                    } else {
                                         let mut sub = s_turn.subtitle.lock().unwrap();
                                         if sub.as_str() == "…" || sub.as_str() == "正在聆听..." {
                                             sub.clear();
                                         }
+                                        drop(sub);
+                                        emit_caption_delta(&h_turn, "", true, true);
                                     }
-                                    emit_caption_delta(&h_turn, "", true, true);
                                     emit_state(&h_turn, &s_turn);
                                     // Unpause without resetting the follow-up countdown so an empty
                                     // cough/noise never extends the active window!
@@ -3261,7 +3281,7 @@ fn main() {
                         BrainEvent::SpeakClause(clause) => {
                             let clean_clause = clause.trim();
                             let provider = brain_state.config.lock().unwrap().brain_provider;
-                            if provider == BrainProvider::AntigravityAcp
+                            if provider.uses_local_voice_pipeline()
                                 && !clean_clause.is_empty()
                                 && current_active_brain_turn(&brain_state) == Some(turn_gen_snap)
                             {
@@ -3287,7 +3307,7 @@ fn main() {
                                 emit_state(&brain_handle, &brain_state);
 
                                 let provider = brain_state.config.lock().unwrap().brain_provider;
-                                if provider == BrainProvider::AntigravityAcp
+                                if provider.uses_local_voice_pipeline()
                                     && !already_spoke
                                     && current_active_brain_turn(&brain_state)
                                         == Some(turn_gen_snap)
