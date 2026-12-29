@@ -247,7 +247,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         '不只是听懂对话，而是真正看懂 Windows 界面：跨软件多步连贯操作、顺滑拖拽与画图、无损中文键入、手把手屏幕指引，每一步都贴近真人手感。',
       items: [
         {
-          prompt: '“sky，打开微信给置顶工作群发消息，说三点开会”',
+          prompt: '“sky，给微信置顶群发消息说三点开会”',
           title: '跨应用多步连贯办完，做完自动复核',
           description:
             '一句话自动拆解为启动或切窗、识屏找控件、键入与发送，多步自动衔接；每步执行后自动核对画面是否生效，点偏或遇到弹窗挡路会自己微调重试。',
@@ -261,7 +261,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           steps: ['拟人轨迹', '平滑拖拽', '连续落笔', '焦点保护'],
         },
         {
-          prompt: '“把网易云切成下一首，再关掉浏览器当前标签”',
+          prompt: '“把网易云切下一首，关掉当前标签页”',
           title: '无损中文输入、快捷键与定向媒体控制',
           description:
             '无视输入法中英文切换状态，直接无损写入长段中文；一句话触发组合快捷键，并可按指定软件精准控制 QQ 音乐、网易云或浏览器播放与音量。',
@@ -653,28 +653,28 @@ export const COPY: Record<Lang, CopyBundle> = {
         'More than voice chat. Skye reads live Windows apps to chain multi-step workflows, drag and draw along smooth curves, type lossless text, and guide you on screen.',
       items: [
         {
-          prompt: '"sky, open WeChat and tell the pinned team chat the meeting moved to 3 PM"',
+          prompt: '"sky, message the pinned WeChat team: 3 PM"',
           title: 'Autonomous multi-app flows with self-check',
           description:
             'Turns one spoken sentence into launching apps, locating controls, typing, and sending across windows. Verifies visual change after each step and self-corrects if a click misses or a popup appears.',
           steps: ['Launch app', 'Ground UI', 'Type & send', 'Visual check'],
         },
         {
-          prompt: '"Open Paint and sketch a smiley face in the center of the canvas"',
+          prompt: '"Open Paint and sketch a smiley face"',
           title: 'Fluid Bezier cursor, drag, and canvas drawing',
           description:
             'No robotic teleporting clicks. Driven by 1.5 ms high-resolution Windows timing for human-smooth pointer glides, file and window dragging, scrolling, and multi-point continuous canvas strokes.',
           steps: ['Bezier glide', 'Smooth drag', 'Multi-point draw', 'Focus guard'],
         },
         {
-          prompt: '"Skip to the next track in NetEase Music and close this browser tab"',
+          prompt: '"Next track in NetEase and close this tab"',
           title: 'Lossless typing, hotkeys, and targeted media control',
           description:
             'Types long Chinese and English text cleanly without IME corruption, triggers instant system shortcuts without redundant screenshots, and targets specific players like QQ Music, NetEase, or browsers.',
           steps: ['Lossless text', 'Hotkeys', 'App-level SMTC', 'Zero-capture fast path'],
         },
         {
-          prompt: '"Show me where to turn off this notification so I can click it myself"',
+          prompt: '"Highlight where to turn off notifications"',
           title: 'Acts directly, or teaches hands-off on screen',
           description:
             'Executes verified steps while still thinking, or keeps hands off your mouse and draws 144Hz capture-protected boxes, arrows, and numbered callouts. Interrupt mid-sentence or nudge the mouse to stop in 1 ms.',
