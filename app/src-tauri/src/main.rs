@@ -8,15 +8,17 @@ mod win_overlay;
 
 use action_log::{summarize_actions, ActionLogEntry, ActionLogEvent};
 use engine::{
-    action_is_stream_verifiable, batch_needs_click_through, build_continuation_prompt,
+    action_is_stream_verifiable, batch_contains_submit_typing, batch_needs_click_through,
+    build_continuation_prompt,
     build_verification_retry_prompt, caption_scale_reply, caption_scale_str,
     capture_lightweight_checkpoint_for_point, capture_lightweight_checkpoint_or_cached,
     capture_screen_smart, capture_screen_smart_with_options, evaluate_post_action_verification,
     execute_approved_batch, extract_click_or_drag_point, extract_primary_pointer_point,
-    extract_target_rect, is_loading_or_placeholder_window_title, merge_or_replace_active_goal,
-    prepare_safety_for_approval, reconcile_approved_target_window, resolve_continuation_goal,
-    should_preserve_agent_state_on_brain_status, should_run_post_action_verification,
-    should_show_completion_fallback_caption, sleep_abortable_ms, take_pending_approval,
+    extract_target_rect, is_loading_or_placeholder_window_title, is_unrequested_auto_refresh,
+    merge_or_replace_active_goal, prepare_safety_for_approval, reconcile_approved_target_window,
+    resolve_continuation_goal, should_preserve_agent_state_on_brain_status,
+    should_run_post_action_verification, should_show_completion_fallback_caption,
+    should_suppress_unnecessary_continuation, sleep_abortable_ms, take_pending_approval,
     CaptionDeltaPayload, ContinuationWaitMode, PendingApprovalEntry, PostActionCheckpoint,
     VerificationOutcome, APPROVAL_FOCUS_SETTLE_MS, APPROVAL_UI_SETTLE_MS,
     CONTINUATION_RENDER_DELAY_MS, CONTINUATION_WEB_LOAD_MAX_MS, CONTINUATION_WEB_LOAD_MIN_MS,
@@ -1186,9 +1188,12 @@ fn spawn_stream_action_worker(
                     );
 
                     // Post-action visual verification for streamed multi-action batches when
-                    // `!continue_after` and at least one interactive Click/Drag/TypeText/Hotkey ran.
+                    // `!continue_after`, at least one interactive Click/Drag/TypeText/Hotkey ran,
+                    // and the batch did NOT already submit text via Enter (avoids double-pasting
+                    // `is:unread is:unread` or double-sending chat messages on slow web responses!).
                     if !continue_after
                         && ran_interactive_action
+                        && !batch_contains_submit_typing(&collected_actions)
                         && turn_gen > 0
                         && !cancelled.load(Ordering::Acquire)
                         && !state.safety.is_aborted()
@@ -1273,7 +1278,13 @@ fn spawn_stream_action_worker(
                         }
                     }
 
+                    let active_goal_snap = state.active_goal.lock().unwrap().clone();
+                    let suppress_continue = should_suppress_unnecessary_continuation(
+                        &collected_actions,
+                        active_goal_snap.as_deref(),
+                    );
                     let can_continue = continue_after
+                        && !suppress_continue
                         && step_count < MAX_CONTINUATION_STEPS
                         && !state.safety.is_aborted()
                         && turn_gen > 0
@@ -1383,6 +1394,38 @@ fn execute_batch_sync(
     batch: ActionBatch,
     opts: BatchRunOpts,
 ) -> Result<(), String> {
+    if !opts.already_approved {
+        let active_goal_snap = state.active_goal.lock().unwrap().clone();
+        if is_unrequested_auto_refresh(
+            &batch.intent,
+            &batch.actions,
+            active_goal_snap.as_deref(),
+            opts.step_count,
+        ) {
+            info!(
+                intent = %batch.intent,
+                step = opts.step_count,
+                "Blocked unrequested auto-refresh action while page is loading"
+            );
+            action_log::record(
+                ActionLogEntry::new(ActionLogEvent::ActionError)
+                    .with_turn_gen(opts.turn_gen)
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_foreground_title(foreground_elevation().foreground_title)
+                    .with_action_summary(summarize_actions(&batch.actions))
+                    .with_outcome("blocked_unrequested_refresh"),
+            );
+            state.voice.stop_speaking();
+            *state.agent_state.lock().unwrap() = AgentState::Idle;
+            let msg = "页面正在加载，稍等片刻即可。".to_string();
+            *state.subtitle.lock().unwrap() = msg.clone();
+            emit_caption_delta(app, msg, true, true);
+            emit_state(app, state);
+            maybe_finish_wake_turn(app, state);
+            return Ok(());
+        }
+    }
+
     if !opts.already_approved {
         let elev = foreground_elevation();
         let check = skydive_input::safety::evaluate_batch_risk(&batch, &elev.foreground_title);
@@ -1580,7 +1623,13 @@ fn execute_batch_sync(
                 }
             }
 
+            let active_goal_snap = state.active_goal.lock().unwrap().clone();
+            let suppress_continue = should_suppress_unnecessary_continuation(
+                &batch.actions,
+                active_goal_snap.as_deref(),
+            );
             let can_continue = batch.continue_after
+                && !suppress_continue
                 && opts.step_count < MAX_CONTINUATION_STEPS
                 && !state.safety.is_aborted()
                 && opts.turn_gen > 0
@@ -3751,6 +3800,51 @@ fn main() {
                                 risk_hint: RiskLevel::Safe,
                                 continue_after: false,
                             };
+
+                            // Block unrequested auto-refresh (e.g. blank loading page -> F5 loop).
+                            let active_goal_snap = brain_state.active_goal.lock().unwrap().clone();
+                            if is_unrequested_auto_refresh(
+                                &single_batch.intent,
+                                &single_batch.actions,
+                                active_goal_snap.as_deref(),
+                                step_count,
+                            ) {
+                                info!(
+                                    intent = %single_batch.intent,
+                                    step = step_count,
+                                    "Blocked unrequested streamed auto-refresh action"
+                                );
+                                halted_stream_batch_id = Some(batch_id.clone());
+                                if cancel_active_stream(&brain_state) {
+                                    brain_state.safety.trigger_abort();
+                                }
+                                action_log::record(
+                                    ActionLogEntry::new(ActionLogEvent::ActionError)
+                                        .with_turn_gen(turn_gen_snap)
+                                        .with_batch_id(batch_id)
+                                        .with_foreground_title(foreground_elevation().foreground_title)
+                                        .with_action_summary(summarize_actions(&single_batch.actions))
+                                        .with_outcome("blocked_unrequested_refresh"),
+                                );
+                                emit_overlay(
+                                    &brain_handle,
+                                    OverlayCommand::AiCursor {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        visible: false,
+                                        clicking: false,
+                                        label: None,
+                                    },
+                                );
+                                brain_state.voice.stop_speaking();
+                                *brain_state.agent_state.lock().unwrap() = AgentState::Idle;
+                                let msg = "页面正在加载，稍等片刻即可。".to_string();
+                                *brain_state.subtitle.lock().unwrap() = msg.clone();
+                                emit_caption_delta(&brain_handle, msg, true, true);
+                                emit_state(&brain_handle, &brain_state);
+                                maybe_finish_wake_turn(&brain_handle, &brain_state);
+                                continue;
+                            }
 
                             // Tier-1 high-risk check BEFORE enqueueing any streamed action!
                             let elev = foreground_elevation();

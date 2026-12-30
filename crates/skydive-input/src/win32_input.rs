@@ -1077,6 +1077,56 @@ pub(crate) fn validate_http_url(url: &str) -> Result<&str, InputError> {
     Ok(trimmed)
 }
 
+/// Collect `.lnk` shortcuts from prioritized `(root_dir, max_depth, per_root_budget)` specs
+/// using per-root FIFO traversal so Start Menu shortcuts are NEVER starved by large Desktop folders.
+pub(crate) fn collect_shortcuts_from_roots(roots: &[(PathBuf, u8, usize)]) -> Vec<PathBuf> {
+    use std::collections::VecDeque;
+
+    let mut shortcuts = Vec::new();
+    for (root, max_depth, budget) in roots {
+        let mut visited = 0usize;
+        let mut queue: VecDeque<(PathBuf, u8)> = VecDeque::new();
+        queue.push_back((root.clone(), 0));
+
+        while let Some((dir, depth)) = queue.pop_front() {
+            if depth > *max_depth || visited >= *budget {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited >= *budget {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if depth < *max_depth {
+                        queue.push_back((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false);
+                if is_lnk {
+                    shortcuts.push(path);
+                }
+            }
+        }
+    }
+    shortcuts
+}
+
 #[cfg(windows)]
 fn cached_start_menu_shortcuts() -> Vec<PathBuf> {
     use std::sync::{Mutex, OnceLock};
@@ -1094,64 +1144,90 @@ fn cached_start_menu_shortcuts() -> Vec<PathBuf> {
         }
     }
 
-    let mut roots = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
+    // Scan Start Menu first (depth 4, dedicated budget per root), then Desktop TOP-LEVEL ONLY
+    // (depth 0) so large user folders on Desktop never starve Start Menu apps like QQMusic!
+    let mut roots: Vec<(PathBuf, u8, usize)> = Vec::new();
     if let Ok(progdata) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+        roots.push((
+            PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            4,
+            1500,
+        ));
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        roots.push(PathBuf::from(profile).join("Desktop"));
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push((
+            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            4,
+            1500,
+        ));
     }
     if let Ok(public) = std::env::var("PUBLIC") {
-        roots.push(PathBuf::from(public).join("Desktop"));
+        roots.push((PathBuf::from(public).join("Desktop"), 0, 400));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        roots.push((PathBuf::from(profile).join("Desktop"), 0, 400));
     }
 
-    let mut shortcuts = Vec::new();
-    let mut visited = 0usize;
-    let mut stack: Vec<(PathBuf, u8)> = roots.into_iter().map(|p| (p, 0)).collect();
-
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 || visited >= 1500 {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited >= 1500 {
-                break;
-            }
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                if depth < 4 {
-                    stack.push((path, depth + 1));
-                }
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let is_lnk = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("lnk"))
-                .unwrap_or(false);
-            if is_lnk {
-                shortcuts.push(path);
-            }
-        }
-    }
+    let shortcuts = collect_shortcuts_from_roots(&roots);
 
     if let Ok(mut guard) = slot.lock() {
         *guard = Some((Instant::now(), shortcuts.clone()));
     }
     shortcuts
+}
+
+/// Checks Windows Registry (`HKEY_CLASSES_ROOT\<scheme>\URL Protocol`) before invoking a
+/// custom URI protocol (e.g. `qqmusic://`, `orpheus://`) so unregistered schemes NEVER pop up
+/// Windows' "获取打开此链接的应用 / Microsoft Store" modal dialog!
+#[cfg(windows)]
+fn is_custom_uri_scheme_registered(uri: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+    };
+
+    let Some((scheme, _)) = uri.split_once("://") else {
+        return true;
+    };
+    let lower = scheme.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "http" || lower == "https" {
+        return true;
+    }
+
+    let key_wide: Vec<u16> = std::ffi::OsStr::new(&lower)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_wide: Vec<u16> = std::ffi::OsStr::new("URL Protocol")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(key_wide.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let has_protocol = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_wide.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+        ) == ERROR_SUCCESS;
+        let _ = RegCloseKey(hkey);
+        has_protocol
+    }
 }
 
 /// Scan Windows Start Menu and Desktop shortcuts (`.lnk`) for a matching application launcher
@@ -2400,6 +2476,11 @@ mod imp {
         let mut last_err = None;
         for cand in candidates {
             let cand_str = cand.to_string_lossy().into_owned();
+            // Never hand an unregistered custom URI scheme (like `qqmusic://`) to ShellExecuteExW,
+            // which otherwise pops up Windows' "获取打开此链接的应用 / Microsoft Store" modal!
+            if cand_str.contains("://") && !is_custom_uri_scheme_registered(&cand_str) {
+                continue;
+            }
             // URI targets (ms-settings:, https://, qqmusic://) ignore CLI args cleanly.
             let pass_args: &[String] = if cand_str.contains("://") || cand_str.ends_with(':') {
                 &[]

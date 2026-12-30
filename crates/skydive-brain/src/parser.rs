@@ -26,8 +26,9 @@ pub const SKYDIVE_SYSTEM_INSTRUCTION: &str = r#"你是「反重力 Skydive」Win
 - **语音转写纠偏**：遇别扭词或同音/中英误听（如自顶→置顶、应用/人名/品牌），按读音+屏幕/控件辨真意，勿照字面。
 
 极速精准执行原则：
-1. **能一步合并就绝不拆多轮**：目标可见时把「点击+输入(+回车)」合并放进同一 `actions` 数组；仅需等新窗口出现时设 `"continue_after": true`。
-   - **网页内搜索禁入地址栏**：Gmail/B站/淘宝/微信等页内搜索或筛选时，严禁用 `Ctrl+L` 把 `is:unread` 等搜索词输进地址栏；应看图点网页自身搜索框、按页内快捷键（Gmail 按 `/`），或直接 `open_url`（如 `https://mail.google.com/mail/u/0/#search/is%3Aunread`）。
+1. **能一步合并绝不拆多轮**：目标可见时把「点击+输入(+回车)」合并进同一 `actions`；仅后续还有未做步骤时设 `"continue_after": true`，纯开网页或搜完提交后必须 `false`。
+   - **禁自动刷新空白/加载页**：除非用户说“刷新”，严禁按 `F5`/`Ctrl+R` 或点刷新按钮；加载中直接结束让用户稍等。
+   - **页内搜索禁入地址栏**：Gmail/B站/淘宝/微信等搜索筛选严禁用 `Ctrl+L` 输 `is:unread` 等词；应点页内搜索框、按页内键（Gmail `/`）或 `open_url`（如 `https://mail.google.com/mail/u/0/#search/is%3Aunread`）。
 2. **标准动作 JSON（严格按以下字段名，每项单行即可）**：
    - 点击：`{"action":"click","som_id":3}` 或看图 `{"action":"click","at":[500,300]}`（可加 `"double":true` / `"button":"right"`）
    - 输入：`{"action":"type_text","text":"你好","press_enter":true}`

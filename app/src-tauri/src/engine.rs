@@ -437,20 +437,142 @@ fn is_short_followup_nudge(new_clean: &str) -> bool {
     if looks_like_brand_new_launch_command(new_clean) {
         return false;
     }
+
+    // Explicit continuation, retry, correction, or in-place location refinement cues.
     const NUDGE_SIGNALS_ZH: &[&str] = &[
-        "啊", "呢", "吧", "嘛", "快", "再", "继续", "接着", "重试", "重新", "里面", "这里",
-        "这边", "不对", "不是", "错了", "点", "搜", "筛", "选", "找", "查", "按", "回车",
-        "确认", "提交", "那个", "这个", "上面", "下面", "左边", "右边",
+        "继续", "接着", "重试", "重新", "再来", "再试", "再点", "再搜", "再筛", "里面", "这里",
+        "这边", "不对", "不是", "错了", "快点", "还没", "还是", "那个", "这个", "上面", "下面",
+        "左边", "右边",
     ];
     if NUDGE_SIGNALS_ZH.iter().any(|sig| new_clean.contains(sig)) {
         return true;
     }
+
+    // Terse modal-particle nudges (e.g. `"筛选啊。"`, `"点一下吧"`, `"搜啊"`), <= 5 core chars.
+    let core = new_clean.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '。' | '！' | '？' | '.' | '!' | '?' | '，' | ',' | '~' | '～' | ' '
+        )
+    });
+    let core_len = core.chars().count();
+    if (2..=5).contains(&core_len)
+        && core.ends_with(['啊', '呢', '吧', '嘛', '呀', '哦'])
+    {
+        return true;
+    }
+
     let lower = new_clean.to_lowercase();
     const NUDGE_SIGNALS_EN: &[&str] = &[
-        "retry", "again", "continue", "click", "here", "inside", "faster", "go on", "search",
-        "filter",
+        "retry", "again", "continue", "here", "inside", "faster", "go on",
     ];
     NUDGE_SIGNALS_EN.iter().any(|sig| lower.contains(sig))
+}
+
+/// Returns `true` when the user's goal explicitly asked to refresh or reload a page.
+pub fn user_requested_refresh(goal: Option<&str>) -> bool {
+    let Some(g) = goal.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = g.to_lowercase();
+    const REFRESH_CUES: &[&str] = &["刷新", "重新加载", "重刷", "reload", "refresh", "f5"];
+    REFRESH_CUES
+        .iter()
+        .any(|cue| g.contains(cue) || lower.contains(cue))
+}
+
+/// Returns `true` if `keys` represents a browser page refresh shortcut (`F5`, `Ctrl+R`,
+/// `Ctrl+F5`, `Ctrl+Shift+R`, `Shift+F5`).
+pub fn is_refresh_hotkey(keys: &[String]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let norm: Vec<String> = keys.iter().map(|k| k.trim().to_lowercase()).collect();
+    let has_f5 = norm.iter().any(|k| k == "f5");
+    if has_f5
+        && norm.iter().all(|k| {
+            matches!(
+                k.as_str(),
+                "f5" | "ctrl" | "control" | "lctrl" | "rctrl" | "shift" | "lshift" | "rshift"
+            )
+        })
+    {
+        return true;
+    }
+    let has_ctrl = norm
+        .iter()
+        .any(|k| matches!(k.as_str(), "ctrl" | "control" | "lctrl" | "rctrl"));
+    let has_r = norm.iter().any(|k| k == "r");
+    has_ctrl
+        && has_r
+        && norm.iter().all(|k| {
+            matches!(
+                k.as_str(),
+                "r" | "ctrl" | "control" | "lctrl" | "rctrl" | "shift" | "lshift" | "rshift"
+            )
+        })
+}
+
+/// Programmatic anti-auto-refresh guardrail: returns `true` when the AI attempts to refresh a
+/// loading/blank web page (via `F5`/`Ctrl+R` or a refresh intent) even though the user NEVER
+/// asked to refresh. Prevents infinite blank -> F5 -> blank -> F5 loops!
+pub fn is_unrequested_auto_refresh(
+    intent: &str,
+    actions: &[DesktopAction],
+    active_goal: Option<&str>,
+    _step_count: u8,
+) -> bool {
+    if user_requested_refresh(active_goal) {
+        return false;
+    }
+
+    let intent_lower = intent.trim().to_lowercase();
+    let intent_is_refresh = ["刷新", "重新加载", "重刷", "refresh", "reload"]
+        .iter()
+        .any(|kw| intent.contains(kw) || intent_lower.contains(kw));
+    if intent_is_refresh {
+        return true;
+    }
+
+    actions.iter().any(|act| match act {
+        DesktopAction::Hotkey { keys } => is_refresh_hotkey(keys),
+        _ => false,
+    })
+}
+
+/// Returns `true` when `continue_after` should be suppressed because the batch ONLY opened a URL
+/// (e.g. `"打开谷歌邮箱。"`) and the user's goal contains no second-step in-page action.
+pub fn should_suppress_unnecessary_continuation(
+    actions: &[DesktopAction],
+    active_goal: Option<&str>,
+) -> bool {
+    let has_open_url = actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::OpenUrl { .. }));
+    let only_open_url_or_wait = has_open_url
+        && actions.iter().all(|a| {
+            matches!(
+                a,
+                DesktopAction::OpenUrl { .. }
+                    | DesktopAction::Wait { .. }
+                    | DesktopAction::Annotate { .. }
+            )
+        });
+    if !only_open_url_or_wait {
+        return false;
+    }
+    let Some(goal) = active_goal.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = goal.to_lowercase();
+    const SECOND_STEP_HINTS: &[&str] = &[
+        "搜", "筛", "过滤", "查", "找", "点", "发", "填", "写", "画", "播", "放", "听", "买",
+        "下", "看", "读", "翻译", "然后", "接着", "并且", "顺便", "里面", "并", "再",
+        "search", "filter", "click", "send", "type", "play", "find", "and ", "then ",
+    ];
+    !SECOND_STEP_HINTS
+        .iter()
+        .any(|hint| goal.contains(hint) || lower.contains(hint))
 }
 
 fn cap_chars(s: &str, max_chars: usize) -> String {
@@ -632,17 +754,38 @@ pub fn should_run_post_action_verification(
     !already_approved && turn_gen > 0 && batch_needs_visual_verification(batch)
 }
 
+/// Returns `true` when `actions` includes a submit-style `TypeText { press_enter: true }`
+/// (e.g. searching in Gmail or sending a chat message in WeChat). Post-action 95ms pixel-diff
+/// auto-retry MUST skip these batches so slow network search responses never trigger a duplicate
+/// paste (`is:unread is:unread`) or double-sent message!
+pub fn batch_contains_submit_typing(actions: &[DesktopAction]) -> bool {
+    actions.iter().any(|act| {
+        matches!(
+            act,
+            DesktopAction::TypeText {
+                press_enter: true,
+                ..
+            }
+        )
+    })
+}
+
 /// Returns `true` ONLY when `batch` is a single-step (`!continue_after`), non-high-risk batch
 /// containing a targeted pointer `Click` or `Drag` where coordinate miss detection is valuable.
 ///
 /// Explicitly skips:
 /// - `continue_after == true` batches (the continuation turn ALREADY captures a full fresh screenshot!),
+/// - batches containing `TypeText { press_enter: true }` (prevents 95ms false-positive retries
+///   from double-pasting `is:unread is:unread` or double-sending chat messages!),
 /// - `DrawPath` canvas strokes (thin anti-aliased strokes routinely fall under sparse diff grids
 ///   and must NEVER waste 10–18s on phantom "no visible change" retries!),
 /// - Pure `TypeText`, `Scroll`, `Hotkey`, `MediaControl`, `Wait`, `Annotate`, `MoveMouse`,
 ///   `LaunchApp`, `FocusWindow`, and `OpenUrl` batches!
 pub fn batch_needs_visual_verification(batch: &ActionBatch) -> bool {
-    if batch.risk_hint == RiskLevel::HighRisk || batch.continue_after {
+    if batch.risk_hint == RiskLevel::HighRisk
+        || batch.continue_after
+        || batch_contains_submit_typing(&batch.actions)
+    {
         return false;
     }
     batch
@@ -779,7 +922,9 @@ pub fn build_verification_retry_prompt(
 
 /// Build the follow-up brain prompt for a `continue_after` autonomous step.
 pub fn build_continuation_prompt(original_goal: &str) -> String {
-    format!("上一步已完成，请观察当前最新屏幕继续完成任务：{original_goal}")
+    format!(
+        "上一步已完成，请观察当前最新屏幕继续完成任务：{original_goal}（注意：若页面正在加载或暂时空白，严禁按F5或点击刷新按钮，直接简短回复稍等即可；若操作已发出或已完成请直接结束）"
+    )
 }
 
 /// Resolve the concrete multi-step continuation goal when `continue_after == true`.
@@ -1243,6 +1388,25 @@ mod tests {
         );
         cont_click.continue_after = true;
         assert!(!batch_needs_visual_verification(&cont_click));
+
+        // Click + TypeText(press_enter: true) MUST skip 95ms auto-retry so slow web search / chat
+        // submit responses NEVER cause duplicate pastes (`is:unread is:unread`) or double-sends!
+        let click_and_submit = sample_batch(
+            vec![
+                DesktopAction::Click {
+                    at: ScreenPoint { x: 672, y: 138 },
+                    button: MouseButton::Left,
+                    double: false,
+                },
+                DesktopAction::TypeText {
+                    text: "is:unread".into(),
+                    press_enter: true,
+                },
+            ],
+            RiskLevel::Safe,
+        );
+        assert!(batch_contains_submit_typing(&click_and_submit.actions));
+        assert!(!batch_needs_visual_verification(&click_and_submit));
 
         // Pure TypeText / Scroll / Hotkey batches MUST skip visual-diff auto-retry so Skydive
         // NEVER double-types text or wastes 4s retrying hotkeys on subtle screen changes!
@@ -1743,6 +1907,16 @@ mod tests {
             long_req
         );
 
+        // Standalone new verb+object task MUST replace active_goal instead of gluing onto `"打开谷歌邮箱。"`.
+        assert_eq!(
+            merge_or_replace_active_goal(Some("打开谷歌邮箱。"), t0, t0 + 16_000, "筛选未读邮件。"),
+            "筛选未读邮件。"
+        );
+        assert_eq!(
+            merge_or_replace_active_goal(Some("打开谷歌邮箱。"), t0, t0 + 16_000, "筛选未读有证。"),
+            "筛选未读有证。"
+        );
+
         // Unset prev_updated_ms (0) or missing prev_goal replaces cleanly.
         assert_eq!(
             merge_or_replace_active_goal(Some("筛选未读邮件。"), 0, t0, "筛选啊。"),
@@ -1752,6 +1926,104 @@ mod tests {
             merge_or_replace_active_goal(None, t0, t0 + 1_000, "筛选啊。"),
             "筛选啊。"
         );
+    }
+
+    #[test]
+    fn unrequested_auto_refresh_guardrail_blocks_f5_and_refresh_unless_user_asked() {
+        let f5_actions = vec![DesktopAction::Hotkey {
+            keys: vec!["F5".into()],
+        }];
+        let ctrl_r_actions = vec![DesktopAction::Hotkey {
+            keys: vec!["Ctrl".into(), "R".into()],
+        }];
+        let click_reload_actions = vec![DesktopAction::Click {
+            at: ScreenPoint { x: 70, y: 75 },
+            button: MouseButton::Left,
+            double: false,
+        }];
+
+        // Blocked when user asked to open Gmail or filter unread emails (NOT refresh).
+        assert!(is_unrequested_auto_refresh(
+            "刷新Gmail页面",
+            &f5_actions,
+            Some("打开谷歌邮箱。"),
+            1
+        ));
+        assert!(is_unrequested_auto_refresh(
+            "刷新Gmail搜索结果",
+            &ctrl_r_actions,
+            Some("筛选未读邮件。"),
+            1
+        ));
+        assert!(is_unrequested_auto_refresh(
+            "刷新Gmail未读搜索结果",
+            &click_reload_actions,
+            Some("筛选未读邮件。"),
+            2
+        ));
+        assert!(is_unrequested_auto_refresh(
+            "继续操作",
+            &f5_actions,
+            Some("筛选未读邮件。"),
+            1
+        ));
+
+        // Allowed when user EXPLICITLY requested refresh!
+        assert!(!is_unrequested_auto_refresh(
+            "刷新当前网页",
+            &f5_actions,
+            Some("刷新一下网页"),
+            0
+        ));
+        assert!(!is_unrequested_auto_refresh(
+            "Reload page",
+            &ctrl_r_actions,
+            Some("please reload this page"),
+            0
+        ));
+
+        // Non-refresh actions are never blocked.
+        let search_actions = vec![
+            DesktopAction::Click {
+                at: ScreenPoint { x: 774, y: 140 },
+                button: MouseButton::Left,
+                double: false,
+            },
+            DesktopAction::TypeText {
+                text: "is:unread".into(),
+                press_enter: true,
+            },
+        ];
+        assert!(!is_unrequested_auto_refresh(
+            "在Gmail搜索未读邮件",
+            &search_actions,
+            Some("筛选未读邮件。"),
+            0
+        ));
+    }
+
+    #[test]
+    fn suppress_unnecessary_continuation_stops_pure_open_url_and_keeps_compound_tasks() {
+        let open_only = vec![DesktopAction::OpenUrl {
+            url: "https://mail.google.com/mail/u/0/".into(),
+        }];
+        assert!(should_suppress_unnecessary_continuation(
+            &open_only,
+            Some("打开谷歌邮箱。")
+        ));
+        assert!(should_suppress_unnecessary_continuation(
+            &open_only,
+            Some("打开知乎")
+        ));
+        // Compound task MUST still continue!
+        assert!(!should_suppress_unnecessary_continuation(
+            &open_only,
+            Some("打开谷歌邮箱筛选未读邮件")
+        ));
+        assert!(!should_suppress_unnecessary_continuation(
+            &open_only,
+            Some("打开淘宝搜一下外套")
+        ));
     }
 
     #[test]
