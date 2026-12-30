@@ -1,21 +1,26 @@
 #![windows_subsystem = "windows"]
 
+mod action_log;
 mod config_store;
 mod engine;
 mod ipc;
 mod win_overlay;
 
+use action_log::{summarize_actions, ActionLogEntry, ActionLogEvent};
 use engine::{
-    build_continuation_prompt, build_verification_retry_prompt, caption_scale_reply,
-    caption_scale_str, capture_lightweight_checkpoint_for_point,
-    capture_lightweight_checkpoint_or_cached, capture_screen_smart,
-    capture_screen_smart_with_options, evaluate_post_action_verification,
-    execute_approved_batch, extract_primary_pointer_point, extract_target_rect,
+    action_is_stream_verifiable, batch_needs_click_through, build_continuation_prompt,
+    build_verification_retry_prompt, caption_scale_reply, caption_scale_str,
+    capture_lightweight_checkpoint_for_point, capture_lightweight_checkpoint_or_cached,
+    capture_screen_smart, capture_screen_smart_with_options, evaluate_post_action_verification,
+    execute_approved_batch, extract_click_or_drag_point, extract_primary_pointer_point,
+    extract_target_rect, is_loading_or_placeholder_window_title, merge_or_replace_active_goal,
     prepare_safety_for_approval, reconcile_approved_target_window, resolve_continuation_goal,
     should_preserve_agent_state_on_brain_status, should_run_post_action_verification,
-    sleep_abortable_ms, take_pending_approval, CaptionDeltaPayload, PendingApprovalEntry,
+    should_show_completion_fallback_caption, sleep_abortable_ms, take_pending_approval,
+    CaptionDeltaPayload, ContinuationWaitMode, PendingApprovalEntry, PostActionCheckpoint,
     VerificationOutcome, APPROVAL_FOCUS_SETTLE_MS, APPROVAL_UI_SETTLE_MS,
-    CONTINUATION_RENDER_DELAY_MS, MAX_CONTINUATION_STEPS, MAX_VERIFY_RETRIES,
+    CONTINUATION_RENDER_DELAY_MS, CONTINUATION_WEB_LOAD_MAX_MS, CONTINUATION_WEB_LOAD_MIN_MS,
+    CONTINUATION_WEB_LOAD_POLL_MS, MAX_CONTINUATION_STEPS, MAX_VERIFY_RETRIES,
     POST_ACTION_SETTLE_MS,
 };
 use skydive_brain::{
@@ -133,6 +138,37 @@ fn should_skip_continuation_delay(
     !launched_new_app && (post_verified_settled || launch_already_running || focus_window_only)
 }
 
+/// Classifies how long `schedule_continuation_turn` should wait before taking the next screenshot:
+/// - `WebOrColdLaunch` after `OpenUrl` or cold `LaunchApp` (smart title-poll up to 1600ms),
+/// - `AlreadySettled` when verification already settled or window focus was instant,
+/// - `Standard` (140ms) for normal in-app steps.
+fn classify_continuation_wait(
+    batch: &ActionBatch,
+    post_verified_settled: bool,
+    last_launch_already_running: bool,
+) -> ContinuationWaitMode {
+    let has_launch_app = batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::LaunchApp { .. }));
+    let has_open_url = batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesktopAction::OpenUrl { .. }));
+    let cold_launch_or_url = (has_launch_app && !last_launch_already_running) || has_open_url;
+    if cold_launch_or_url {
+        ContinuationWaitMode::WebOrColdLaunch
+    } else if should_skip_continuation_delay(
+        batch,
+        post_verified_settled,
+        last_launch_already_running,
+    ) {
+        ContinuationWaitMode::AlreadySettled
+    } else {
+        ContinuationWaitMode::Standard
+    }
+}
+
 enum StreamStep {
     Action {
         batch: ActionBatch,
@@ -166,6 +202,7 @@ struct AppState {
     pending_approval: Mutex<Option<PendingApprovalEntry>>,
     active_stream: Mutex<Option<ActiveStreamQueue>>,
     active_goal: Mutex<Option<String>>,
+    active_goal_updated_ms: AtomicU64,
     last_model_reply: Mutex<Option<String>>,
     turn_generation: AtomicU64,
     active_brain_turn_gen: AtomicU64,
@@ -592,13 +629,45 @@ fn stage_danger_confirmation(
     emit_state(app, state);
 }
 
+fn set_active_goal(state: &AppState, goal: String) {
+    *state.active_goal.lock().unwrap() = Some(goal);
+    state
+        .active_goal_updated_ms
+        .store(now_ms(), Ordering::Release);
+}
+
+fn clear_active_goal(state: &AppState) {
+    *state.active_goal.lock().unwrap() = None;
+    state.active_goal_updated_ms.store(0, Ordering::Release);
+}
+
+fn update_active_goal_for_user_turn(state: &AppState, new_text: &str) -> String {
+    let now = now_ms();
+    let prev_updated = state.active_goal_updated_ms.load(Ordering::Acquire);
+    let mut guard = state.active_goal.lock().unwrap();
+    let merged = merge_or_replace_active_goal(guard.as_deref(), prev_updated, now, new_text);
+    *guard = (!merged.is_empty()).then_some(merged.clone());
+    state.active_goal_updated_ms.store(now, Ordering::Release);
+    merged
+}
+
+fn format_verify_outcome_for_log(outcome: &VerificationOutcome) -> String {
+    match outcome {
+        VerificationOutcome::Succeeded => "succeeded".to_string(),
+        VerificationOutcome::NoVisibleChange => "no_visible_change".to_string(),
+        VerificationOutcome::ObstructedByPopup { popup_title } => {
+            format!("obstructed_by_popup:{popup_title}")
+        }
+    }
+}
+
 fn schedule_continuation_turn(
     app: AppHandle,
     state: Arc<AppState>,
     fallback_intent: String,
     turn_gen: u64,
     next_step: u8,
-    already_settled: bool,
+    wait_mode: ContinuationWaitMode,
 ) {
     state.continuation_step.store(next_step, Ordering::Release);
     state.wake_tracker.lock().unwrap().set_busy(true);
@@ -606,19 +675,58 @@ fn schedule_continuation_turn(
     emit_state(&app, &state);
 
     tauri::async_runtime::spawn(async move {
-        // When post-action settle + verification already elapsed and confirmed visual change on
-        // an interactive step, skip the duplicate continuation render delay for snappy multi-step!
-        if !already_settled {
-            let slices = (CONTINUATION_RENDER_DELAY_MS / 15).max(1);
-            for _ in 0..slices {
-                if state.safety.is_aborted()
-                    || state.turn_generation.load(Ordering::Acquire) != turn_gen
-                {
-                    return;
+        let wait_started = Instant::now();
+        match wait_mode {
+            ContinuationWaitMode::AlreadySettled => {}
+            ContinuationWaitMode::Standard => {
+                let slices = (CONTINUATION_RENDER_DELAY_MS / 15).max(1);
+                for _ in 0..slices {
+                    if state.safety.is_aborted()
+                        || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            ContinuationWaitMode::WebOrColdLaunch => {
+                // Minimum settle before polling so Edge/Chrome starts navigating past blank tab.
+                let min_slices = CONTINUATION_WEB_LOAD_MIN_MS.div_ceil(15).max(1);
+                for _ in 0..min_slices {
+                    if state.safety.is_aborted()
+                        || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+
+                // Poll foreground window title every 60ms until page title is ready or 1600ms cap.
+                let poll_slices = CONTINUATION_WEB_LOAD_POLL_MS.div_ceil(15).max(1);
+                while wait_started.elapsed() < Duration::from_millis(CONTINUATION_WEB_LOAD_MAX_MS) {
+                    if state.safety.is_aborted()
+                        || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                    {
+                        return;
+                    }
+                    let fg_title = skydive_vision::display::foreground_window_meta().title;
+                    if !is_loading_or_placeholder_window_title(&fg_title) {
+                        break;
+                    }
+                    for _ in 0..poll_slices {
+                        if state.safety.is_aborted()
+                            || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                            || wait_started.elapsed()
+                                >= Duration::from_millis(CONTINUATION_WEB_LOAD_MAX_MS)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
             }
         }
+        let waited_ms = wait_started.elapsed().as_millis() as u64;
 
         if state.safety.is_aborted() || state.turn_generation.load(Ordering::Acquire) != turn_gen {
             return;
@@ -649,14 +757,32 @@ fn schedule_continuation_turn(
             latest_reply.as_deref(),
         );
         // Retain the resolved concrete goal across subsequent continuation steps.
-        *state.active_goal.lock().unwrap() = Some(goal.clone());
+        set_active_goal(&state, goal.clone());
         let follow_up = build_continuation_prompt(&goal);
         info!(
             step = next_step,
             max_steps = MAX_CONTINUATION_STEPS,
+            wait_mode = ?wait_mode,
+            waited_ms,
             goal = %goal,
             "Dispatching multi-step autonomous continuation turn"
         );
+
+        let mut log_entry = ActionLogEntry::new(ActionLogEvent::Continuation)
+            .with_turn_gen(turn_gen)
+            .with_action_summary(goal.clone())
+            .with_outcome(format!("step={next_step}, wait={wait_mode:?}({waited_ms}ms)"));
+        if let Some(ref frame) = screen_opt {
+            log_entry = log_entry
+                .with_foreground_title(frame.foreground_title.clone())
+                .with_uia_count(frame.elements.len())
+                .with_image_attached(frame.image_base64.is_some());
+        } else {
+            log_entry = log_entry
+                .with_foreground_title(foreground_elevation().foreground_title)
+                .with_image_attached(false);
+        }
+        action_log::record(log_entry);
 
         state
             .active_brain_turn_gen
@@ -728,7 +854,7 @@ fn schedule_verification_retry_turn(
             &batch_intent,
             latest_reply.as_deref(),
         );
-        *state.active_goal.lock().unwrap() = Some(goal.clone());
+        set_active_goal(&state, goal.clone());
 
         let retry_prompt =
             build_verification_retry_prompt(&goal, &batch_intent, &outcome, continue_after);
@@ -768,6 +894,20 @@ fn handle_batch_input_error(
     err: InputError,
     opts: BatchRunOpts,
 ) -> String {
+    let fg_title = foreground_elevation().foreground_title;
+    let err_summary = summarize_actions(&batch.actions);
+    action_log::record(
+        ActionLogEntry::new(ActionLogEvent::ActionError)
+            .with_turn_gen(opts.turn_gen)
+            .with_batch_id(batch.batch_id.clone())
+            .with_foreground_title(fg_title)
+            .with_action_summary(if err_summary.is_empty() {
+                batch.intent.clone()
+            } else {
+                err_summary
+            })
+            .with_outcome(err.to_string()),
+    );
     match err {
         InputError::Aborted(msg) => {
             *state.agent_state.lock().unwrap() = AgentState::Stopped;
@@ -844,7 +984,8 @@ fn handle_batch_input_error(
 
 /// Spawns a dedicated FIFO background worker thread for incremental streaming actions
 /// (`BrainEvent::StreamedAction` + `BrainEvent::StreamedBatchEnd`), preserving sequential
-/// execution, 1ms emergency-stop checks, 60Hz throttled `AiCursor`, and clean continuation.
+/// execution, 1ms emergency-stop checks, recording-safe capsule click-through, 60Hz throttled
+/// `AiCursor`, post-action visual verification, and smart continuation waits.
 fn spawn_stream_action_worker(
     app: AppHandle,
     state: Arc<AppState>,
@@ -863,6 +1004,17 @@ fn spawn_stream_action_worker(
         let mut had_other_ui_action = false;
         let mut finished_or_errored = false;
 
+        // Recording-safe click-through guard: activated lazily on the first pointer/keyboard
+        // action and guaranteed to restore clickability on Drop (End, error, abort, or panic).
+        let mut click_through_guard: Option<win_overlay::CapsuleClickThroughGuard> = None;
+
+        // Lightweight pre/post visual verification state across streamed multi-action batches.
+        let mut pre_checkpoint: Option<PostActionCheckpoint> = None;
+        let mut verify_point: Option<ScreenPoint> = None;
+        let mut ran_interactive_action = false;
+        let mut collected_actions: Vec<DesktopAction> = Vec::new();
+        let mut first_target_window_title: Option<String> = None;
+
         while let Ok(step) = rx.recv() {
             if cancelled.load(Ordering::Acquire)
                 || state.safety.is_aborted()
@@ -873,6 +1025,9 @@ fn spawn_stream_action_worker(
 
             match step {
                 StreamStep::Action { mut batch } => {
+                    if first_target_window_title.is_none() {
+                        first_target_window_title = batch.target_window_title.clone();
+                    }
                     if cleared_target_title {
                         batch.target_window_title = None;
                     }
@@ -898,7 +1053,25 @@ fn spawn_stream_action_worker(
                                 | DesktopAction::Wait { .. }
                         )
                     });
+                    let is_verifiable_action =
+                        batch.actions.iter().any(action_is_stream_verifiable);
+                    if verify_point.is_none() {
+                        verify_point = extract_click_or_drag_point(&batch);
+                    }
+                    if pre_checkpoint.is_none() && is_verifiable_action && turn_gen > 0 {
+                        pre_checkpoint = capture_lightweight_checkpoint_or_cached(
+                            &state.vision,
+                            1200,
+                            verify_point,
+                        );
+                    }
 
+                    if click_through_guard.is_none() && batch_needs_click_through(&batch) {
+                        click_through_guard =
+                            Some(win_overlay::CapsuleClickThroughGuard::for_app(&app));
+                    }
+
+                    let action_summary = summarize_actions(&batch.actions);
                     let app_cursor = app.clone();
                     let app_overlay = app.clone();
                     let res = skydive_input::execute_batch(
@@ -923,6 +1096,19 @@ fn spawn_stream_action_worker(
 
                     match res {
                         Ok(()) => {
+                            action_log::record(
+                                ActionLogEntry::new(ActionLogEvent::ActionExec)
+                                    .with_turn_gen(turn_gen)
+                                    .with_batch_id(batch.batch_id.clone())
+                                    .with_foreground_title(foreground_elevation().foreground_title)
+                                    .with_action_summary(action_summary)
+                                    .with_outcome("ok"),
+                            );
+                            if is_verifiable_action {
+                                ran_interactive_action = true;
+                            }
+                            collected_actions.extend(batch.actions.into_iter());
+
                             if is_launch_app {
                                 cleared_target_title = true;
                                 if skydive_input::last_launch_was_already_running() {
@@ -941,6 +1127,7 @@ fn spawn_stream_action_worker(
                             }
                         }
                         Err(err) => {
+                            drop(click_through_guard.take());
                             finished_or_errored = true;
                             emit_overlay(
                                 &app,
@@ -978,6 +1165,7 @@ fn spawn_stream_action_worker(
                     intent,
                     continue_after,
                 } => {
+                    drop(click_through_guard.take());
                     let has_pending_confirm = state.pending_approval.lock().unwrap().is_some();
                     if has_pending_confirm
                         || cancelled.load(Ordering::Acquire)
@@ -996,22 +1184,117 @@ fn spawn_stream_action_worker(
                             label: None,
                         },
                     );
+
+                    // Post-action visual verification for streamed multi-action batches when
+                    // `!continue_after` and at least one interactive Click/Drag/TypeText/Hotkey ran.
+                    if !continue_after
+                        && ran_interactive_action
+                        && turn_gen > 0
+                        && !cancelled.load(Ordering::Acquire)
+                        && !state.safety.is_aborted()
+                        && state.turn_generation.load(Ordering::Acquire) == turn_gen
+                    {
+                        if let Some(pre) = pre_checkpoint.take() {
+                            let slices = (POST_ACTION_SETTLE_MS / 15).max(1);
+                            let mut interrupted = false;
+                            for _ in 0..slices {
+                                if cancelled.load(Ordering::Acquire)
+                                    || state.safety.is_aborted()
+                                    || state.turn_generation.load(Ordering::Acquire) != turn_gen
+                                {
+                                    interrupted = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+
+                            if !interrupted
+                                && !cancelled.load(Ordering::Acquire)
+                                && !state.safety.is_aborted()
+                                && state.turn_generation.load(Ordering::Acquire) == turn_gen
+                                && state.pending_approval.lock().unwrap().is_none()
+                            {
+                                if let Some(post) = capture_lightweight_checkpoint_for_point(
+                                    &state.vision,
+                                    verify_point,
+                                ) {
+                                    let summary_batch = ActionBatch {
+                                        batch_id: batch_id.clone(),
+                                        intent: intent.clone(),
+                                        target_window_title: first_target_window_title.clone(),
+                                        actions: std::mem::take(&mut collected_actions),
+                                        risk_hint: RiskLevel::Safe,
+                                        continue_after: false,
+                                    };
+                                    let outcome = evaluate_post_action_verification(
+                                        &pre,
+                                        &post,
+                                        &summary_batch,
+                                    );
+                                    action_log::record(
+                                        ActionLogEntry::new(ActionLogEvent::VerifyResult)
+                                            .with_turn_gen(turn_gen)
+                                            .with_batch_id(batch_id.clone())
+                                            .with_foreground_title(post.foreground_title.clone())
+                                            .with_action_summary(intent.clone())
+                                            .with_outcome(format_verify_outcome_for_log(&outcome)),
+                                    );
+                                    match outcome {
+                                        VerificationOutcome::Succeeded => {}
+                                        VerificationOutcome::NoVisibleChange
+                                        | VerificationOutcome::ObstructedByPopup { .. } => {
+                                            let retries =
+                                                state.verify_retry_count.load(Ordering::Acquire);
+                                            if retries < MAX_VERIFY_RETRIES
+                                                && !cancelled.load(Ordering::Acquire)
+                                                && !state.safety.is_aborted()
+                                                && state.turn_generation.load(Ordering::Acquire)
+                                                    == turn_gen
+                                            {
+                                                state
+                                                    .verify_retry_count
+                                                    .store(retries + 1, Ordering::Release);
+                                                schedule_verification_retry_turn(
+                                                    app.clone(),
+                                                    Arc::clone(&state),
+                                                    intent,
+                                                    outcome,
+                                                    false,
+                                                    turn_gen,
+                                                    step_count,
+                                                );
+                                                finished_or_errored = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let can_continue = continue_after
                         && step_count < MAX_CONTINUATION_STEPS
                         && !state.safety.is_aborted()
                         && turn_gen > 0
                         && state.turn_generation.load(Ordering::Acquire) == turn_gen;
                     if can_continue {
-                        let already_settled = !had_cold_launch_or_url
-                            && (had_launch_already_running
-                                || (had_focus_window && !had_other_ui_action));
+                        let wait_mode = if had_cold_launch_or_url {
+                            ContinuationWaitMode::WebOrColdLaunch
+                        } else if had_launch_already_running
+                            || (had_focus_window && !had_other_ui_action)
+                        {
+                            ContinuationWaitMode::AlreadySettled
+                        } else {
+                            ContinuationWaitMode::Standard
+                        };
                         schedule_continuation_turn(
                             app.clone(),
                             Arc::clone(&state),
                             intent,
                             turn_gen,
                             step_count + 1,
-                            already_settled,
+                            wait_mode,
                         );
                     } else {
                         let still_no_pending = state.pending_approval.lock().unwrap().is_none();
@@ -1020,6 +1303,20 @@ fn spawn_stream_action_worker(
                             && !state.safety.is_aborted()
                             && state.turn_generation.load(Ordering::Acquire) == turn_gen
                         {
+                            let last_reply = state.last_model_reply.lock().unwrap().clone();
+                            let fallback_caption = {
+                                let sub = state.subtitle.lock().unwrap();
+                                should_show_completion_fallback_caption(
+                                    last_reply.as_deref(),
+                                    &sub,
+                                    &intent,
+                                )
+                            };
+                            if let Some(done_msg) = fallback_caption {
+                                *state.subtitle.lock().unwrap() = done_msg.clone();
+                                emit_caption_delta(&app, done_msg, true, true);
+                            }
+
                             let mut cur = state.agent_state.lock().unwrap();
                             if *cur == AgentState::Acting {
                                 *cur = AgentState::Idle;
@@ -1034,6 +1331,9 @@ fn spawn_stream_action_worker(
                 }
             }
         }
+
+        // Guarantee capsule click-through is restored on any exit path.
+        drop(click_through_guard.take());
 
         // Always hide AiCursor on worker exit (idempotent).
         emit_overlay(
@@ -1121,49 +1421,67 @@ fn execute_batch_sync(
         None
     };
 
+    let batch_summary = summarize_actions(&batch.actions);
+    action_log::record(
+        ActionLogEntry::new(ActionLogEvent::ActionBatchStart)
+            .with_turn_gen(opts.turn_gen)
+            .with_batch_id(batch.batch_id.clone())
+            .with_foreground_title(foreground_elevation().foreground_title)
+            .with_action_summary(if batch_summary.is_empty() {
+                batch.intent.clone()
+            } else {
+                batch_summary.clone()
+            })
+            .with_outcome("started"),
+    );
+
     let app_cursor = app.clone();
     let app_overlay = app.clone();
     let mut cursor_throttler = AiCursorThrottler::new();
-    let res = if opts.already_approved {
-        execute_approved_batch(
-            &batch,
-            &state.safety,
-            move |x, y, clicking| {
-                if cursor_throttler.should_emit(true, clicking) {
-                    emit_overlay(
-                        &app_cursor,
-                        OverlayCommand::AiCursor {
-                            x,
-                            y,
-                            visible: true,
-                            clicking,
-                            label: None,
-                        },
-                    );
-                }
-            },
-            move |cmd| emit_overlay(&app_overlay, cmd),
-        )
-    } else {
-        skydive_input::execute_batch(
-            &batch,
-            &state.safety,
-            move |x, y, clicking| {
-                if cursor_throttler.should_emit(true, clicking) {
-                    emit_overlay(
-                        &app_cursor,
-                        OverlayCommand::AiCursor {
-                            x,
-                            y,
-                            visible: true,
-                            clicking,
-                            label: None,
-                        },
-                    );
-                }
-            },
-            move |cmd| emit_overlay(&app_overlay, cmd),
-        )
+    let res = {
+        let _click_through_guard = batch_needs_click_through(&batch)
+            .then(|| win_overlay::CapsuleClickThroughGuard::for_app(app));
+        if opts.already_approved {
+            execute_approved_batch(
+                &batch,
+                &state.safety,
+                move |x, y, clicking| {
+                    if cursor_throttler.should_emit(true, clicking) {
+                        emit_overlay(
+                            &app_cursor,
+                            OverlayCommand::AiCursor {
+                                x,
+                                y,
+                                visible: true,
+                                clicking,
+                                label: None,
+                            },
+                        );
+                    }
+                },
+                move |cmd| emit_overlay(&app_overlay, cmd),
+            )
+        } else {
+            skydive_input::execute_batch(
+                &batch,
+                &state.safety,
+                move |x, y, clicking| {
+                    if cursor_throttler.should_emit(true, clicking) {
+                        emit_overlay(
+                            &app_cursor,
+                            OverlayCommand::AiCursor {
+                                x,
+                                y,
+                                visible: true,
+                                clicking,
+                                label: None,
+                            },
+                        );
+                    }
+                },
+                move |cmd| emit_overlay(&app_overlay, cmd),
+            )
+        }
     };
 
     emit_overlay(
@@ -1179,6 +1497,18 @@ fn execute_batch_sync(
 
     match res {
         Ok(()) => {
+            action_log::record(
+                ActionLogEntry::new(ActionLogEvent::ActionExec)
+                    .with_turn_gen(opts.turn_gen)
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_foreground_title(foreground_elevation().foreground_title)
+                    .with_action_summary(if batch_summary.is_empty() {
+                        batch.intent.clone()
+                    } else {
+                        batch_summary
+                    })
+                    .with_outcome("ok"),
+            );
             let mut post_verified_settled = false;
             // Item #2: Lightweight post-action visual verification (~15-20ms, zero UIA, zero JPEG).
             if needs_verify
@@ -1207,6 +1537,14 @@ fn execute_batch_sync(
                         {
                             let outcome =
                                 evaluate_post_action_verification(&pre, &post, &batch);
+                            action_log::record(
+                                ActionLogEntry::new(ActionLogEvent::VerifyResult)
+                                    .with_turn_gen(opts.turn_gen)
+                                    .with_batch_id(batch.batch_id.clone())
+                                    .with_foreground_title(post.foreground_title.clone())
+                                    .with_action_summary(batch.intent.clone())
+                                    .with_outcome(format_verify_outcome_for_log(&outcome)),
+                            );
                             match outcome {
                                 VerificationOutcome::Succeeded => {
                                     // ZERO extra LLM call, ZERO duplicate continuation delay!
@@ -1249,7 +1587,7 @@ fn execute_batch_sync(
                 && state.turn_generation.load(Ordering::Acquire) == opts.turn_gen;
 
             if can_continue {
-                let already_settled = should_skip_continuation_delay(
+                let wait_mode = classify_continuation_wait(
                     &batch,
                     post_verified_settled,
                     skydive_input::last_launch_was_already_running(),
@@ -1260,7 +1598,7 @@ fn execute_batch_sync(
                     batch.intent.clone(),
                     opts.turn_gen,
                     opts.step_count + 1,
-                    already_settled,
+                    wait_mode,
                 );
             } else {
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
@@ -1268,6 +1606,20 @@ fn execute_batch_sync(
                     let done_msg = format!("已完成：{}", batch.intent);
                     *state.subtitle.lock().unwrap() = done_msg.clone();
                     emit_caption_delta(app, done_msg, true, true);
+                } else {
+                    let last_reply = state.last_model_reply.lock().unwrap().clone();
+                    let fallback_caption = {
+                        let sub = state.subtitle.lock().unwrap();
+                        should_show_completion_fallback_caption(
+                            last_reply.as_deref(),
+                            &sub,
+                            &batch.intent,
+                        )
+                    };
+                    if let Some(done_msg) = fallback_caption {
+                        *state.subtitle.lock().unwrap() = done_msg.clone();
+                        emit_caption_delta(app, done_msg, true, true);
+                    }
                 }
                 emit_state(app, state);
                 maybe_finish_wake_turn(app, state);
@@ -1509,7 +1861,7 @@ fn trigger_full_stop(app: &AppHandle, state: &Arc<AppState>, reason: StopReason)
     state.continuation_step.store(0, Ordering::Release);
     state.verify_retry_count.store(0, Ordering::Release);
     cancel_active_stream(state);
-    *state.active_goal.lock().unwrap() = None;
+    clear_active_goal(state);
     *state.last_model_reply.lock().unwrap() = None;
     state.safety.trigger_abort();
     state.brain.cancel_now();
@@ -1722,7 +2074,7 @@ async fn perform_reset_conversation(
     state.continuation_step.store(0, Ordering::Release);
     state.verify_retry_count.store(0, Ordering::Release);
     cancel_active_stream(&state);
-    *state.active_goal.lock().unwrap() = None;
+    clear_active_goal(&state);
     *state.last_model_reply.lock().unwrap() = None;
     state.safety.set_awaiting_confirm(false);
     *state.pending_approval.lock().unwrap() = None;
@@ -1803,7 +2155,7 @@ fn dispatch_user_text_command_with_prefetched_ui(
             MemoryCommand::RememberPreference(pref) => {
                 state.brain.remember_preference(pref);
                 let reply = "记住了。".to_string();
-                *state.active_goal.lock().unwrap() = None;
+                clear_active_goal(state);
                 *state.agent_state.lock().unwrap() = AgentState::Idle;
                 *state.subtitle.lock().unwrap() = reply.clone();
                 emit_caption_delta(app, reply.clone(), true, true);
@@ -1850,7 +2202,15 @@ fn dispatch_user_text_command_with_prefetched_ui(
             fg_opt,
         );
 
-        *state.active_goal.lock().unwrap() = Some(trimmed);
+        let merged_goal = update_active_goal_for_user_turn(state, &trimmed);
+        action_log::record(
+            ActionLogEntry::new(ActionLogEvent::UserTurn)
+                .with_turn_gen(turn_gen)
+                .with_foreground_title(fg_title.clone())
+                .with_image_attached(false)
+                .with_action_summary(merged_goal)
+                .with_outcome("fast_local"),
+        );
         *state.subtitle.lock().unwrap() = plan.instant_reply.clone();
         emit_caption_delta(app, plan.instant_reply.clone(), true, true);
         if let Err(e) = state.voice.speak_text(&plan.instant_reply) {
@@ -1871,9 +2231,9 @@ fn dispatch_user_text_command_with_prefetched_ui(
         return;
     }
 
-    // 3. Complex LLM turn: immediately show the heard command preview (`「...」…`) within <100ms
-    //    so the user gets instant visual confirmation without double-speaking, then stream Gemini's reply!
-    *state.active_goal.lock().unwrap() = Some(trimmed.clone());
+    // 3. Complex LLM turn: preserve active_goal on short follow-up nudges within 90s,
+    //    immediately show the heard command preview (`「...」…`) within <100ms, then stream reply!
+    let merged_goal = update_active_goal_for_user_turn(state, &trimmed);
     let ack_opt = generate_instant_ack(Some(&trimmed), false);
     let display_status = ack_opt.clone().unwrap_or_else(|| {
         let mut preview: String = trimmed.chars().take(18).collect();
@@ -1930,6 +2290,22 @@ fn dispatch_user_text_command_with_prefetched_ui(
         if st.safety.is_aborted() || st.turn_generation.load(Ordering::Acquire) != turn_gen {
             return;
         }
+
+        let mut user_turn_log = ActionLogEntry::new(ActionLogEvent::UserTurn)
+            .with_turn_gen(turn_gen)
+            .with_action_summary(merged_goal)
+            .with_outcome("llm_dispatched");
+        if let Some(ref frame) = screen_opt {
+            user_turn_log = user_turn_log
+                .with_foreground_title(frame.foreground_title.clone())
+                .with_uia_count(frame.elements.len())
+                .with_image_attached(frame.image_base64.is_some());
+        } else {
+            user_turn_log = user_turn_log
+                .with_foreground_title(foreground_elevation().foreground_title)
+                .with_image_attached(false);
+        }
+        action_log::record(user_turn_log);
 
         st.active_brain_turn_gen.store(turn_gen, Ordering::Release);
         if let Err(e) = st.brain.submit_text(trimmed, screen_opt).await {
@@ -2236,6 +2612,7 @@ fn main() {
                 pending_approval: Mutex::new(None),
                 active_stream: Mutex::new(None),
                 active_goal: Mutex::new(None),
+                active_goal_updated_ms: AtomicU64::new(0),
                 last_model_reply: Mutex::new(None),
                 turn_generation: AtomicU64::new(0),
                 active_brain_turn_gen: AtomicU64::new(0),
@@ -2643,7 +3020,7 @@ fn main() {
                                 voice_state.continuation_step.store(0, Ordering::Release);
                                 voice_state.verify_retry_count.store(0, Ordering::Release);
                                 voice_state.wake_tracker.lock().unwrap().set_busy(true);
-                                *voice_state.active_goal.lock().unwrap() = None;
+                                clear_active_goal(&voice_state);
                                 *voice_state.last_model_reply.lock().unwrap() = None;
 
                                 let vis = Arc::clone(&voice_state.vision);
@@ -2777,7 +3154,7 @@ fn main() {
                             voice_state.continuation_step.store(0, Ordering::Release);
                             voice_state.verify_retry_count.store(0, Ordering::Release);
                             cancel_active_stream(&voice_state);
-                            *voice_state.active_goal.lock().unwrap() = None;
+                            clear_active_goal(&voice_state);
                             *voice_state.last_model_reply.lock().unwrap() = None;
                             voice_state.safety.trigger_abort();
                             voice_state.safety.set_awaiting_confirm(false);
@@ -3153,7 +3530,7 @@ fn main() {
                                     return;
                                 }
 
-                                *s_turn.active_goal.lock().unwrap() = None;
+                                clear_active_goal(&s_turn);
                                 *s_turn.last_model_reply.lock().unwrap() = None;
                                 *s_turn.subtitle.lock().unwrap() = "…".into();
                                 emit_caption_delta(&h_turn, "…", true, false);
@@ -3425,6 +3802,15 @@ fn main() {
                                     }
                                 }
                                 emit_state(&brain_handle, &brain_state);
+
+                                action_log::record(
+                                    ActionLogEntry::new(ActionLogEvent::ActionBatchStart)
+                                        .with_turn_gen(turn_gen_snap)
+                                        .with_batch_id(batch_id.clone())
+                                        .with_foreground_title(elev.foreground_title.clone())
+                                        .with_action_summary(intent.clone())
+                                        .with_outcome("stream_started"),
+                                );
 
                                 let (tx, rx) = std::sync::mpsc::channel::<StreamStep>();
                                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -4078,5 +4464,35 @@ mod tests {
         };
         assert!(!should_skip_continuation_delay(&click_batch, false, false));
         assert!(should_skip_continuation_delay(&click_batch, true, false));
+
+        // Verify smart continuation wait mode classification across cold launch / URL / in-app.
+        assert_eq!(
+            classify_continuation_wait(&url_batch, false, false),
+            ContinuationWaitMode::WebOrColdLaunch
+        );
+        assert_eq!(
+            classify_continuation_wait(&url_batch, true, true),
+            ContinuationWaitMode::WebOrColdLaunch
+        );
+        assert_eq!(
+            classify_continuation_wait(&launch_batch, false, false),
+            ContinuationWaitMode::WebOrColdLaunch
+        );
+        assert_eq!(
+            classify_continuation_wait(&launch_batch, false, true),
+            ContinuationWaitMode::AlreadySettled
+        );
+        assert_eq!(
+            classify_continuation_wait(&focus_batch, false, false),
+            ContinuationWaitMode::AlreadySettled
+        );
+        assert_eq!(
+            classify_continuation_wait(&click_batch, false, false),
+            ContinuationWaitMode::Standard
+        );
+        assert_eq!(
+            classify_continuation_wait(&click_batch, true, false),
+            ContinuationWaitMode::AlreadySettled
+        );
     }
 }
