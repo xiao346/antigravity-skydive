@@ -343,6 +343,21 @@ fn is_focus_changing_action(action: &DesktopAction) -> bool {
     )
 }
 
+/// Return the focus-settle delay (ms) required before `TypeText` fires `Ctrl+V`
+/// when it immediately follows an action that changes input focus (Click, Hotkey,
+/// FocusWindow, LaunchApp), so Chromium/Edge/WeChat finishes focusing the text box.
+pub(crate) fn pre_type_text_settle_ms(prev_action: Option<&DesktopAction>) -> u64 {
+    match prev_action {
+        Some(
+            DesktopAction::Click { .. }
+            | DesktopAction::FocusWindow { .. }
+            | DesktopAction::LaunchApp { .. },
+        ) => 90,
+        Some(DesktopAction::Hotkey { .. }) => 55,
+        _ => 0,
+    }
+}
+
 /// Returns `true` if pre-batch focus/UIPI validation should run before executing the batch.
 /// Skips pre-batch validation when the batch contains no direct pointer/keyboard input actions
 /// OR intentionally switches/launches a window before the first pointer/keyboard input action.
@@ -445,6 +460,7 @@ where
 
     let result = (|| {
         let _timer = enter_high_res_timer();
+        let mut prev_action: Option<&DesktopAction> = None;
         for act in &batch.actions {
             if controller.is_aborted() {
                 return Err(InputError::Aborted("收到 1ms 急停信号".into()));
@@ -528,6 +544,14 @@ where
                     }
                 }
                 DesktopAction::TypeText { text, press_enter } => {
+                    let settle_ms = pre_type_text_settle_ms(prev_action);
+                    if settle_ms > 0 {
+                        win32_input::sleep_abortable_1ms(
+                            std::time::Duration::from_millis(settle_ms),
+                            controller,
+                            "输入前聚焦等待阶段收到急停",
+                        )?;
+                    }
                     win32_input::type_text_lossless(text, *press_enter, controller)?;
                 }
                 DesktopAction::Hotkey { keys } => {
@@ -568,6 +592,10 @@ where
                 } => {
                     win32_input::send_media_command_targeted(*command, target_app.as_deref())?;
                 }
+            }
+
+            if !matches!(act, DesktopAction::Annotate { .. }) {
+                prev_action = Some(act);
             }
         }
         Ok(())
@@ -1231,5 +1259,122 @@ mod tests {
         let e1 = is_self_elevated();
         let e2 = is_self_elevated();
         assert_eq!(e1, e2);
+    }
+
+    #[test]
+    fn oem_punctuation_hotkeys_parse_and_unknown_keys_return_error() {
+        use win32_input::{parse_vk_code, resolve_hotkey_vks, send_hotkey};
+
+        let expected = [
+            ("/", 0xBF),
+            ("slash", 0xBF),
+            (".", 0xBE),
+            ("period", 0xBE),
+            ("dot", 0xBE),
+            (",", 0xBC),
+            ("comma", 0xBC),
+            (";", 0xBA),
+            ("semicolon", 0xBA),
+            ("'", 0xDE),
+            ("quote", 0xDE),
+            ("[", 0xDB),
+            ("lbracket", 0xDB),
+            ("]", 0xDD),
+            ("rbracket", 0xDD),
+            ("\\", 0xDC),
+            ("backslash", 0xDC),
+            ("`", 0xC0),
+            ("backtick", 0xC0),
+            ("grave", 0xC0),
+            ("insert", 0x2D),
+            ("capslock", 0x14),
+            ("printscreen", 0x2C),
+        ];
+        for (token, vk) in expected {
+            assert_eq!(
+                parse_vk_code(token),
+                Some(vk),
+                "expected key token '{token}' to map to 0x{vk:02X}"
+            );
+        }
+
+        // Gmail search shortcut `/` and chord `Ctrl+/` resolve cleanly.
+        assert_eq!(resolve_hotkey_vks(&["/".into()]).unwrap(), vec![0xBF]);
+        assert_eq!(
+            resolve_hotkey_vks(&["Ctrl".into(), "/".into()]).unwrap(),
+            vec![0x11, 0xBF]
+        );
+
+        // Empty slice remains a safe no-op.
+        assert!(resolve_hotkey_vks(&[]).unwrap().is_empty());
+        assert!(send_hotkey(&[]).is_ok());
+
+        // Unknown / unparseable key tokens MUST return Err(InputError::Win32(_)), never silent Ok(()).
+        let err_single = send_hotkey(&["nonexistent_key_xyz".into()]).unwrap_err();
+        assert!(matches!(err_single, InputError::Win32(_)));
+
+        let err_chord = send_hotkey(&["Ctrl".into(), "bogus_key".into()]).unwrap_err();
+        assert!(matches!(err_chord, InputError::Win32(_)));
+
+        let err_blank = send_hotkey(&["   ".into()]).unwrap_err();
+        assert!(matches!(err_blank, InputError::Win32(_)));
+    }
+
+    #[test]
+    fn click_to_type_text_settle_timing_and_paste_enter_delays_are_guarded() {
+        // Pre-TypeText settle timing table.
+        assert_eq!(
+            pre_type_text_settle_ms(Some(&DesktopAction::Click {
+                at: ScreenPoint { x: 100, y: 100 },
+                button: MouseButton::Left,
+                double: false,
+            })),
+            90
+        );
+        assert_eq!(
+            pre_type_text_settle_ms(Some(&DesktopAction::FocusWindow {
+                title_contains: "Edge".into(),
+            })),
+            90
+        );
+        assert_eq!(
+            pre_type_text_settle_ms(Some(&DesktopAction::LaunchApp {
+                name: "wechat".into(),
+                args: vec![],
+            })),
+            90
+        );
+        assert_eq!(
+            pre_type_text_settle_ms(Some(&DesktopAction::Hotkey {
+                keys: vec!["/".into()],
+            })),
+            55
+        );
+        assert_eq!(pre_type_text_settle_ms(Some(&DesktopAction::Wait { ms: 50 })), 0);
+        assert_eq!(
+            pre_type_text_settle_ms(Some(&DesktopAction::MoveMouse {
+                to: ScreenPoint { x: 10, y: 20 },
+                duration_ms: 40,
+            })),
+            0
+        );
+        assert_eq!(pre_type_text_settle_ms(None), 0);
+
+        // Paste-to-Enter and async clipboard restore timing invariants.
+        assert_eq!(win32_input::PASTE_TO_ENTER_DELAY_MS, 115);
+        assert_eq!(win32_input::CLIPBOARD_RESTORE_DELAY_MS, 180);
+        assert!(win32_input::CLIPBOARD_RESTORE_DELAY_MS > win32_input::PASTE_TO_ENTER_DELAY_MS);
+
+        // Abort-checked sleep exits immediately when emergency stop is already triggered.
+        let controller = SafetyController::new();
+        controller.trigger_abort();
+        let t0 = std::time::Instant::now();
+        let aborted = win32_input::sleep_abortable_1ms(
+            std::time::Duration::from_millis(200),
+            &controller,
+            "test abort",
+        );
+        assert!(matches!(aborted, Err(InputError::Aborted(_))));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
     }
 }

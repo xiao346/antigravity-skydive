@@ -123,11 +123,27 @@ impl WindowsVisionBackend {
     }
 
     /// Captures a live primary-monitor frame wrapped in `Arc<CapturedFrame>` and updates
-    /// the zero-copy recent-frame cache.
+    /// the zero-copy recent-frame cache (fast path for lightweight fingerprint verification).
     fn capture_screen_frame_arc(&self) -> Result<Arc<CapturedFrame>, VisionError> {
         let frame = self
             .capture
             .capture_primary(self.config.prefer_wgc, self.config.capture_cursor)?;
+        let arc = Arc::new(frame);
+        self.cache_captured_frame(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Captures a recording-safe unobstructed primary-monitor frame for AI vision snapshots:
+    /// captures the foreground user window cleanly via WGC `CreateForWindow` (excluding
+    /// always-on-top overlays like Skye's orb/caption with zero flicker for screen recorders)
+    /// and composites it at its exact physical rect, falling back silently on any mismatch.
+    fn capture_screen_frame_unobstructed_arc(&self) -> Result<Arc<CapturedFrame>, VisionError> {
+        let fg = display::foreground_window_meta();
+        let frame = self.capture.capture_primary_unobstructed(
+            self.config.prefer_wgc,
+            self.config.capture_cursor,
+            fg.hwnd_raw,
+        )?;
         let arc = Arc::new(frame);
         self.cache_captured_frame(Arc::clone(&arc));
         Ok(arc)
@@ -240,12 +256,12 @@ impl WindowsVisionBackend {
 
     /// Upgrades an already-extracted UIA-only `ScreenFrameSummary` by capturing ONLY live
     /// screen pixels and drawing SoM badges onto the existing `base.elements` — completely
-    /// eliminating duplicate 80ms UIA extraction when visual pixels are needed!
+    /// eliminating duplicate UIA extraction when visual pixels are needed!
     pub fn attach_som_image_to_summary(
         &self,
         base: &ScreenFrameSummary,
     ) -> Result<ScreenFrameSummary, VisionError> {
-        let frame = self.capture_screen_frame_arc()?;
+        let frame = self.capture_screen_frame_unobstructed_arc()?;
         let _ = self.has_frame_changed(&frame);
         let encoded = self.render_som_image(&frame, &base.elements)?;
         Ok(ScreenFrameSummary {
@@ -271,7 +287,7 @@ impl WindowsVisionBackend {
         include_som_image: bool,
     ) -> Result<ScreenFrameSummary, VisionError> {
         if include_som_image {
-            let frame = self.capture_screen_frame_arc()?;
+            let frame = self.capture_screen_frame_unobstructed_arc()?;
             let _ = self.has_frame_changed(&frame);
             self.assemble_summary(Some(&frame), ui, true)
         } else {
@@ -290,13 +306,18 @@ impl WindowsVisionBackend {
     /// eliminating sequential ~40-60ms capture + UIA latency on visual turns.
     fn capture_frame_and_ui_parallel(
         &self,
+        unobstructed: bool,
     ) -> (
         Result<Arc<CapturedFrame>, VisionError>,
         Result<UiTreeSnapshot, VisionError>,
     ) {
         std::thread::scope(|s| {
             let ui_handle = s.spawn(|| self.extract_ui_elements());
-            let frame_res = self.capture_screen_frame_arc();
+            let frame_res = if unobstructed {
+                self.capture_screen_frame_unobstructed_arc()
+            } else {
+                self.capture_screen_frame_arc()
+            };
             let ui_res = ui_handle.join().unwrap_or_else(|_| {
                 Err(VisionError::UiaFailed(
                     "UIA extraction thread panicked".into(),
@@ -312,7 +333,7 @@ impl WindowsVisionBackend {
         &self,
         include_som_image: bool,
     ) -> Result<Option<ScreenFrameSummary>, VisionError> {
-        let (frame_res, ui_res) = self.capture_frame_and_ui_parallel();
+        let (frame_res, ui_res) = self.capture_frame_and_ui_parallel(include_som_image);
         let frame = frame_res?;
         if !self.has_frame_changed(&frame) {
             return Ok(None);
@@ -363,7 +384,7 @@ impl WindowsVisionBackend {
             let frame = match captured {
                 Some(f) => f,
                 None => {
-                    owned_frame = self.capture_screen_frame_arc()?;
+                    owned_frame = self.capture_screen_frame_unobstructed_arc()?;
                     &*owned_frame
                 }
             };
@@ -426,7 +447,7 @@ impl VisionBackend for WindowsVisionBackend {
 
     fn capture_snapshot(&self, include_som_image: bool) -> Result<ScreenFrameSummary, VisionError> {
         if include_som_image {
-            let (frame_res, ui_res) = self.capture_frame_and_ui_parallel();
+            let (frame_res, ui_res) = self.capture_frame_and_ui_parallel(true);
             let ui = ui_res?;
             let frame = frame_res?;
             let _ = self.has_frame_changed(&frame);
@@ -882,11 +903,251 @@ mod tests {
     #[test]
     fn uia_config_defaults_and_soft_deadline_margin_prevent_worker_thrashing() {
         let cfg = UiaExtractionConfig::default();
-        assert_eq!(cfg.timeout_ms, 80);
-        assert_eq!(cfg.max_nodes_visited, 350);
+        assert_eq!(cfg.timeout_ms, 140);
+        assert_eq!(cfg.max_depth, 16);
+        assert_eq!(cfg.max_nodes_visited, 650);
+        assert_eq!(uia::compute_uia_soft_deadline_ms(140), 122);
         assert_eq!(uia::compute_uia_soft_deadline_ms(80), 62);
         assert_eq!(uia::compute_uia_soft_deadline_ms(20), 10);
         assert_eq!(uia::compute_uia_soft_deadline_ms(10), 10);
+    }
+
+    #[test]
+    fn window_composite_rect_math_prevents_drift_and_rejects_mismatches() {
+        use capture::{
+            composite_window_rgba_onto_frame, plan_window_composite, WindowCompositePlan,
+        };
+
+        let monitor = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let ext_max = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1032,
+        };
+        let wr_max = ScreenRect {
+            x: -8,
+            y: -8,
+            width: 1936,
+            height: 1048,
+        };
+
+        // 1) WGC texture matches DWMWA_EXTENDED_FRAME_BOUNDS directly.
+        assert_eq!(
+            plan_window_composite(monitor, 1920, 1032, Some(ext_max), Some(wr_max)),
+            Some(WindowCompositePlan {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 0,
+                copy_w: 1920,
+                copy_h: 1032,
+            })
+        );
+
+        // 2) WGC texture matches GetWindowRect (includes 8px invisible maximized border) ->
+        //    automatically offsets src by (8, 8) and clips to extended bounds (0px drift!).
+        assert_eq!(
+            plan_window_composite(monitor, 1936, 1048, Some(ext_max), Some(wr_max)),
+            Some(WindowCompositePlan {
+                src_x: 8,
+                src_y: 8,
+                dst_x: 0,
+                dst_y: 0,
+                copy_w: 1920,
+                copy_h: 1032,
+            })
+        );
+
+        // 3) Floating window partially off the left edge of the monitor.
+        let ext_float = ScreenRect {
+            x: -100,
+            y: 80,
+            width: 900,
+            height: 700,
+        };
+        let wr_float = ScreenRect {
+            x: -107,
+            y: 80,
+            width: 914,
+            height: 707,
+        };
+        assert_eq!(
+            plan_window_composite(monitor, 914, 707, Some(ext_float), Some(wr_float)),
+            Some(WindowCompositePlan {
+                src_x: 107,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 80,
+                copy_w: 800,
+                copy_h: 700,
+            })
+        );
+
+        // 4) Size mismatch (window resized mid-capture) MUST return None instead of drifting.
+        assert_eq!(
+            plan_window_composite(monitor, 1280, 720, Some(ext_max), Some(wr_max)),
+            None
+        );
+
+        // 5) Pixel compositing writes exact pixels at aligned coordinates, preserves transparent
+        //    rounded corners, and rejects completely blank/transparent window buffers.
+        let mut base = synthetic_frame(200, 120, [10, 10, 10, 255]);
+        let plan = plan_window_composite(
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 120,
+            },
+            104,
+            64,
+            Some(ScreenRect {
+                x: 50,
+                y: 20,
+                width: 100,
+                height: 60,
+            }),
+            Some(ScreenRect {
+                x: 48,
+                y: 20,
+                width: 104,
+                height: 64,
+            }),
+        )
+        .expect("expected aligned composite plan");
+        assert_eq!(plan.src_x, 2);
+        assert_eq!(plan.src_y, 0);
+        assert_eq!(plan.dst_x, 50);
+        assert_eq!(plan.dst_y, 20);
+        assert_eq!(plan.copy_w, 100);
+        assert_eq!(plan.copy_h, 60);
+
+        // Completely empty transparent buffer is rejected without modifying base.
+        let blank_win = vec![0u8; 104 * 64 * 4];
+        assert!(!composite_window_rgba_onto_frame(
+            &mut base, &blank_win, 104, 64, plan
+        ));
+        assert_eq!(&base.rgba[(20 * 200 + 50) * 4..(20 * 200 + 50) * 4 + 4], &[10, 10, 10, 255]);
+
+        // Real opaque window content with transparent top-left corner at visible (0,0) -> (src 2,0).
+        let mut win_rgba = vec![0u8; 104 * 64 * 4];
+        for px in win_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 120, 40, 255]);
+        }
+        // Make visible corner pixel (src_x=2, src_y=0) transparent (rounded corner).
+        let corner_idx = 2 * 4;
+        win_rgba[corner_idx..corner_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+
+        assert!(composite_window_rgba_onto_frame(
+            &mut base, &win_rgba, 104, 64, plan
+        ));
+        // Rounded corner preserves underlying monitor pixel.
+        let dst_corner = (20 * 200 + 50) * 4;
+        assert_eq!(&base.rgba[dst_corner..dst_corner + 4], &[10, 10, 10, 255]);
+        // Interior pixel receives clean window content at exact physical coordinate.
+        let dst_inside = (25 * 200 + 60) * 4;
+        assert_eq!(&base.rgba[dst_inside..dst_inside + 4], &[200, 120, 40, 255]);
+        // Outside window rect remains untouched monitor content.
+        let dst_outside = (10 * 200 + 10) * 4;
+        assert_eq!(&base.rgba[dst_outside..dst_outside + 4], &[10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn uia_dual_lane_bfs_prioritizes_document_so_browser_tabs_never_starve_gmail() {
+        use uia::DualLaneBfsQueue;
+
+        // Simulate Edge with 10 tabs (each having 12 heavy chrome descendants = 120 nodes)
+        // plus a deep Gmail Document subtree (depth 4..10) containing "Search mail" & "Compose".
+        #[derive(Clone)]
+        struct SimNode {
+            id: &'static str,
+            is_doc: bool,
+            interactive: bool,
+            children: Vec<usize>,
+        }
+
+        let mut nodes: Vec<SimNode> = Vec::new();
+        // 0: Root Window -> [1 (TabStrip), 2 (ContentsContainer)]
+        nodes.push(SimNode { id: "Window", is_doc: false, interactive: false, children: vec![1, 2] });
+        // 1: TabStrip -> 10 tabs
+        nodes.push(SimNode { id: "TabStrip", is_doc: false, interactive: false, children: Vec::new() });
+        // 2: ContentsContainer -> 3 (Gmail Document)
+        nodes.push(SimNode { id: "Contents", is_doc: false, interactive: false, children: vec![3] });
+        // 3: Document -> nested wrappers -> 8 ("Search mail"), 9 ("Compose")
+        nodes.push(SimNode { id: "GmailDoc", is_doc: true, interactive: true, children: vec![4] });
+        nodes.push(SimNode { id: "DomDiv1", is_doc: false, interactive: false, children: vec![5] });
+        nodes.push(SimNode { id: "DomDiv2", is_doc: false, interactive: false, children: vec![6] });
+        nodes.push(SimNode { id: "DomDiv3", is_doc: false, interactive: false, children: vec![7] });
+        nodes.push(SimNode { id: "DomHeader", is_doc: false, interactive: false, children: vec![8, 9] });
+        nodes.push(SimNode { id: "Search mail", is_doc: false, interactive: true, children: vec![] });
+        nodes.push(SimNode { id: "Compose", is_doc: false, interactive: true, children: vec![] });
+
+        // Attach 10 heavy browser tabs with 12 chrome buttons each (130 chrome nodes total).
+        for _tab in 0..10 {
+            let tab_idx = nodes.len();
+            nodes.push(SimNode { id: "TabItem", is_doc: false, interactive: true, children: Vec::new() });
+            nodes[1].children.push(tab_idx);
+            for _sub in 0..12 {
+                let sub_idx = nodes.len();
+                nodes.push(SimNode { id: "TabSubBtn", is_doc: false, interactive: true, children: vec![] });
+                nodes[tab_idx].children.push(sub_idx);
+            }
+        }
+
+        // Tight budget (max_visited=50) where naive FIFO BFS would be 100% starved by the 130 tab nodes!
+        let mut q = DualLaneBfsQueue::new(50, 40);
+        q.push(0usize, 0, false);
+        let mut found: Vec<&'static str> = Vec::new();
+        while let Some((idx, depth, in_doc)) = q.pop_next() {
+            if depth >= 16 {
+                continue;
+            }
+            for &ch in &nodes[idx].children {
+                if q.budget_exhausted() {
+                    break;
+                }
+                let child_in_doc = in_doc || nodes[ch].is_doc;
+                q.record_visit(child_in_doc);
+                if nodes[ch].interactive {
+                    q.record_collect(child_in_doc);
+                    found.push(nodes[ch].id);
+                }
+                q.push(ch, depth + 1, child_in_doc);
+            }
+        }
+
+        assert!(
+            found.contains(&"Search mail"),
+            "Gmail 'Search mail' must not be starved by 10 browser tabs; found={found:?}"
+        );
+        assert!(
+            found.contains(&"Compose"),
+            "Gmail 'Compose' must not be starved by 10 browser tabs; found={found:?}"
+        );
+        assert!(
+            found.contains(&"TabItem"),
+            "Browser tabs should still be captured alongside Document controls; found={found:?}"
+        );
+
+        // Non-browser app (no Document nodes): chrome lane uses 100% of budget cleanly.
+        let mut native_q = DualLaneBfsQueue::new(20, 20);
+        native_q.push(0usize, 0, false);
+        for i in 1..=10 {
+            native_q.push(i, 1, false);
+        }
+        let mut popped = 0usize;
+        while let Some((_, _, in_doc)) = native_q.pop_next() {
+            assert!(!in_doc);
+            native_q.record_visit(false);
+            popped += 1;
+        }
+        assert_eq!(popped, 11);
     }
 
     #[cfg(windows)]
@@ -943,14 +1204,14 @@ mod tests {
             .step_by(64)
             .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
 
-        // 3. Hard 80ms-bounded foreground UIA extraction.
+        // 3. Hard 140ms-bounded foreground UIA extraction.
         let ui_t0 = std::time::Instant::now();
         let ui = backend
             .extract_ui_elements()
             .expect("live extract_ui_elements failed");
         let ui_wall_ms = ui_t0.elapsed().as_millis();
         assert!(
-            ui_wall_ms <= 160,
+            ui_wall_ms <= 260,
             "UIA extraction exceeded bounded wall-clock guard: {ui_wall_ms}ms"
         );
 
