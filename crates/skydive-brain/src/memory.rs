@@ -197,13 +197,12 @@ impl MemoryStore {
     ) {
         let user_clean = truncate_chars(user_text.into().trim(), MAX_TURN_TEXT_CHARS);
         let reply_clean = truncate_chars(assistant_reply.into().trim(), MAX_TURN_TEXT_CHARS);
-        if user_clean.is_empty() && reply_clean.is_empty() {
-            return;
-        }
-
         let actions_clean = actions_summary
             .map(|s| truncate_chars(s.trim(), MAX_SUMMARY_CHARS))
             .filter(|s| !s.is_empty());
+        if user_clean.is_empty() && reply_clean.is_empty() && actions_clean.is_none() {
+            return;
+        }
         let window_clean = active_window
             .map(|s| truncate_chars(s.trim(), MAX_WINDOW_CHARS))
             .filter(|s| !s.is_empty());

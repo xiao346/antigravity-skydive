@@ -15,7 +15,7 @@
 
 use crate::acp::{dispatch_plan_events, record_completed_acp_turn, ClauseSplitter};
 use crate::events::{BrainError, BrainEvent, BrainSession, BrainTurnInput};
-use crate::memory::MemoryStore;
+use crate::memory::{ConversationTurn, MemoryStore};
 use crate::parser::{
     format_screen_context, parse_structured_response, IncrementalPlanActionScanner,
     StreamingReplyFilter, SKYDIVE_SYSTEM_INSTRUCTION,
@@ -131,7 +131,72 @@ pub fn parse_deepseek_sse_line(line: &str) -> (Option<String>, bool) {
     (content, false)
 }
 
+/// Formats a single [`ConversationTurn`] into a concise DeepSeek `role: "assistant"` content string
+/// combining spoken `assistant_reply`, `actions_summary`, and `active_window` so turns with empty
+/// prose (e.g. plan-only `<skydive_plan>` outputs) are never silently dropped from history.
+pub fn format_deepseek_assistant_turn(turn: &ConversationTurn) -> String {
+    let reply = turn.assistant_reply.trim();
+    let actions = turn
+        .actions_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let window = turn
+        .active_window
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let meta = match (actions, window) {
+        (Some(act), Some(win)) => Some(format!("[已执行: {act} | 窗口: {win}]")),
+        (Some(act), None) => Some(format!("[已执行: {act}]")),
+        (None, Some(win)) => Some(format!("[窗口: {win}]")),
+        (None, None) => None,
+    };
+
+    match (reply.is_empty(), meta) {
+        (false, Some(m)) => format!("{reply} {m}"),
+        (false, None) => reply.to_string(),
+        (true, Some(m)) => m,
+        (true, None) => "[已处理，无文字回复]".to_string(),
+    }
+}
+
+/// Converts rolling [`ConversationTurn`] memory records into `(user, assistant)` pairs for
+/// [`build_deepseek_request_body`], preserving `actions_summary` and `active_window` and
+/// guaranteeing every retained turn has both a user and an assistant message.
+pub fn format_deepseek_history(turns: &[ConversationTurn]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = turns
+        .iter()
+        .rev()
+        .filter_map(|t| {
+            let u = t.user_text.trim();
+            let has_actions = t
+                .actions_summary
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if u.is_empty() && t.assistant_reply.trim().is_empty() && !has_actions {
+                return None;
+            }
+            let user_msg = if u.is_empty() {
+                "(继续)".to_string()
+            } else {
+                u.to_string()
+            };
+            Some((user_msg, format_deepseek_assistant_turn(t)))
+        })
+        .take(MAX_HISTORY_TURNS)
+        .collect();
+    pairs.reverse();
+    pairs
+}
+
 /// Builds the OpenAI-compatible DeepSeek Chat Completions JSON request payload.
+///
+/// Guarantees well-formed alternating `user` / `assistant` history turns so DeepSeek never
+/// receives consecutive `role: "user"` messages even when an earlier assistant turn had empty
+/// spoken prose.
 pub fn build_deepseek_request_body(
     model: &str,
     system_prompt: &str,
@@ -147,12 +212,23 @@ pub fn build_deepseek_request_body(
     }));
 
     for (u, a) in history.iter().rev().take(MAX_HISTORY_TURNS).rev() {
-        if !u.trim().is_empty() {
-            messages.push(json!({ "role": "user", "content": u }));
+        let u_clean = u.trim();
+        let a_clean = a.trim();
+        if u_clean.is_empty() && a_clean.is_empty() {
+            continue;
         }
-        if !a.trim().is_empty() {
-            messages.push(json!({ "role": "assistant", "content": a }));
-        }
+        let user_msg = if u_clean.is_empty() {
+            "(继续)"
+        } else {
+            u_clean
+        };
+        let assistant_msg = if a_clean.is_empty() {
+            "[已处理，无文字回复]"
+        } else {
+            a_clean
+        };
+        messages.push(json!({ "role": "user", "content": user_msg }));
+        messages.push(json!({ "role": "assistant", "content": assistant_msg }));
     }
 
     let mut prompt_sections = Vec::new();
@@ -529,12 +605,7 @@ impl BrainSession for DeepSeekBrain {
             system_prompt.push_str("\n\n提示：当前模式提供实时窗口标题与完整 UI 控件树（som_id 与物理坐标），请直接优先使用 som_id、launch_app、focus_window、open_url、hotkey 与 type_text 高效完成操作。");
         }
 
-        let history: Vec<(String, String)> = self
-            .memory
-            .turns()
-            .into_iter()
-            .map(|t| (t.user_text, t.assistant_reply))
-            .collect();
+        let history = format_deepseek_history(&self.memory.turns());
 
         // Arm fresh cancellation handle for this turn
         self.cancel_now();

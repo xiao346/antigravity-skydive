@@ -29,9 +29,10 @@ pub use acp::{
     build_session_close_request, discover_agy_binary, AntigravityAcpBrain, ClauseSplitter,
 };
 pub use deepseek::{
-    build_deepseek_request_body, deepseek_model_supports_vision, is_image_unsupported_error,
-    parse_deepseek_sse_line, resolve_deepseek_endpoint, resolve_deepseek_model, DeepSeekBrain,
-    DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
+    build_deepseek_request_body, deepseek_model_supports_vision, format_deepseek_assistant_turn,
+    format_deepseek_history, is_image_unsupported_error, parse_deepseek_sse_line,
+    resolve_deepseek_endpoint, resolve_deepseek_model, DeepSeekBrain, DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODEL,
 };
 pub use domestic::DomesticRealtimeBrain;
 pub use events::{
@@ -55,10 +56,10 @@ pub use parser::{
     StreamingReplyFilter, SKYDIVE_SYSTEM_INSTRUCTION,
 };
 pub use router::{
-    detect_caption_scale, has_drawing_intent, is_act_request, is_deep_coding_task,
-    is_guide_request, is_pixel_free_action_prompt, is_pure_caption_scale_request,
-    needs_visual_inspection, route_turn, should_attach_image, IntentRoute, ModelTier,
-    SuggestedIntent,
+    detect_caption_scale, has_drawing_intent, is_act_request, is_browser_or_rich_ui_window,
+    is_deep_coding_task, is_guide_request, is_pixel_free_action_prompt,
+    is_pure_caption_scale_request, needs_visual_inspection, route_turn, should_attach_image,
+    IntentRoute, ModelTier, SuggestedIntent,
 };
 pub use tools::{
     dispatch_tool_call, gemini_live_tool_definitions, openai_realtime_tool_definitions,
@@ -2357,6 +2358,287 @@ mod tests {
 
         mgr.cancel_now();
         mgr.shutdown().await;
+    }
+
+    #[test]
+    fn deepseek_history_preserves_empty_prose_turns_with_actions_and_window_and_strict_alternation() {
+        let store = MemoryStore::in_memory();
+        // Turn 1: plan-only turn with empty assistant_reply + actions_summary + active_window
+        store.record_turn(
+            "打开谷歌邮箱",
+            "",
+            Some("打开 Gmail 收件箱".into()),
+            Some("收件箱 - Gmail - Microsoft Edge".into()),
+            true,
+        );
+        // Turn 2: both spoken reply and actions_summary + active_window
+        store.record_turn(
+            "筛选未读邮件",
+            "这就筛选。",
+            Some("筛选未读邮件".into()),
+            Some("Gmail - Microsoft Edge".into()),
+            true,
+        );
+        // Turn 3: empty reply, actions_summary only (no active_window)
+        store.record_turn("点击刷新", "", Some("刷新当前页面".into()), None, true);
+        // Turn 4: empty reply, active_window only
+        store.record_turn("看看微信", "", None, Some("微信".into()), true);
+        // Turn 5: completely empty assistant metadata
+        store.record_turn("再试一次", "", None, None, true);
+
+        let turns = store.turns();
+        assert_eq!(
+            format_deepseek_assistant_turn(&turns[0]),
+            "[已执行: 打开 Gmail 收件箱 | 窗口: 收件箱 - Gmail - Microsoft Edge]"
+        );
+        assert_eq!(
+            format_deepseek_assistant_turn(&turns[1]),
+            "这就筛选。 [已执行: 筛选未读邮件 | 窗口: Gmail - Microsoft Edge]"
+        );
+        assert_eq!(
+            format_deepseek_assistant_turn(&turns[2]),
+            "[已执行: 刷新当前页面]"
+        );
+        assert_eq!(format_deepseek_assistant_turn(&turns[3]), "[窗口: 微信]");
+        assert_eq!(
+            format_deepseek_assistant_turn(&turns[4]),
+            "[已处理，无文字回复]"
+        );
+
+        let history = format_deepseek_history(&turns);
+        assert_eq!(history.len(), 5);
+
+        let screen = sample_screen(4, true);
+        let body = build_deepseek_request_body(
+            "deepseek-flash",
+            SKYDIVE_SYSTEM_INSTRUCTION,
+            &history,
+            "点开第一封未读邮件",
+            Some(&screen),
+            true,
+        );
+        let msgs = body["messages"].as_array().unwrap();
+        // 1 system + 5*(user + assistant) + 1 current user = 12 messages
+        assert_eq!(msgs.len(), 12);
+        assert_eq!(msgs[0]["role"], "system");
+        for i in 0..5 {
+            assert_eq!(msgs[1 + i * 2]["role"], "user");
+            assert_eq!(msgs[2 + i * 2]["role"], "assistant");
+            assert!(
+                !msgs[2 + i * 2]["content"].as_str().unwrap().trim().is_empty(),
+                "assistant message at turn {i} must never be empty"
+            );
+        }
+        assert_eq!(msgs[11]["role"], "user");
+        assert!(msgs[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("打开 Gmail 收件箱"));
+        assert!(msgs[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("收件箱 - Gmail - Microsoft Edge"));
+        assert!(msgs[4]["content"].as_str().unwrap().contains("这就筛选。"));
+        assert!(msgs[4]["content"].as_str().unwrap().contains("筛选未读邮件"));
+
+        // Direct caller passing an empty assistant string also gets strictly alternating roles.
+        let raw_history = vec![
+            ("第一步".to_string(), "".to_string()),
+            ("第二步".to_string(), "完成了。".to_string()),
+        ];
+        let raw_body = build_deepseek_request_body(
+            "deepseek-flash",
+            SKYDIVE_SYSTEM_INSTRUCTION,
+            &raw_history,
+            "第三步",
+            None,
+            false,
+        );
+        let raw_msgs = raw_body["messages"].as_array().unwrap();
+        assert_eq!(raw_msgs.len(), 6);
+        assert_eq!(raw_msgs[1]["role"], "user");
+        assert_eq!(raw_msgs[2]["role"], "assistant");
+        assert_eq!(raw_msgs[3]["role"], "user");
+        assert_eq!(raw_msgs[4]["role"], "assistant");
+        assert_eq!(raw_msgs[5]["role"], "user");
+    }
+
+    #[test]
+    fn router_attaches_image_for_browsers_and_rich_ui_apps_even_with_many_elements() {
+        let make_rich_screen = |title: &str, count: usize| -> ScreenFrameSummary {
+            let mut s = sample_screen(8, true);
+            s.foreground_title = title.into();
+            for id in 9..=(count as u32) {
+                s.elements.push(UiElementNode {
+                    som_id: id,
+                    name: format!("标签按钮{id}"),
+                    role: "Button".into(),
+                    rect: ScreenRect {
+                        x: (id as i32) * 20,
+                        y: 12,
+                        width: 40,
+                        height: 24,
+                    },
+                    enabled: true,
+                    focused: false,
+                });
+            }
+            s
+        };
+
+        for rich_title in [
+            "收件箱 - Gmail - Microsoft Edge",
+            "Google Chrome",
+            "Mozilla Firefox",
+            "Brave",
+            "微信",
+            "WeChat",
+            "QQ",
+            "飞书",
+            "钉钉",
+            "网易云音乐",
+            "QQ音乐",
+            "YouTube",
+            "哔哩哔哩 (B站)",
+            "Home / X",
+            "X",
+            "淘宝网 - 淘！我喜欢",
+            "京东(JD.COM)",
+        ] {
+            assert!(
+                is_browser_or_rich_ui_window(rich_title),
+                "expected rich-UI detection for '{rich_title}'"
+            );
+            let screen = make_rich_screen(rich_title, 25);
+            assert!(
+                should_attach_image(Some("筛选未读邮件"), Some(&screen), false),
+                "expected screenshot attached for '{rich_title}' even with 25 UIA elements"
+            );
+            assert!(
+                should_attach_image(Some("帮我点开设置里的显示"), Some(&screen), false),
+                "expected screenshot attached for browser/rich app '{rich_title}' even if chrome matches an element name"
+            );
+            // Pure pixel-free shortcuts still skip screenshot!
+            for pixel_free in ["刷新", "往下滚", "关闭当前标签", "复制"] {
+                assert!(
+                    !should_attach_image(Some(pixel_free), Some(&screen), false),
+                    "expected pixel-free '{pixel_free}' to skip screenshot in '{rich_title}'"
+                );
+            }
+            // Deep coding tasks still skip screenshot!
+            assert!(
+                !should_attach_image(Some("帮我修一下这个 Rust 编译报错"), Some(&screen), false),
+                "expected deep coding task to skip screenshot in '{rich_title}'"
+            );
+        }
+
+        // Simple native desktop apps must NOT be misclassified as browsers/rich UI
+        // (including names containing 'x' like Explorer/Excel).
+        for native_title in [
+            "Windows 设置",
+            "无标题 - 记事本",
+            "计算器",
+            "File Explorer",
+            "Book1 - Excel",
+            "Knowledge Base",
+            "File Operation",
+        ] {
+            assert!(
+                !is_browser_or_rich_ui_window(native_title),
+                "native window '{native_title}' must not match browser/rich-UI detector"
+            );
+        }
+
+        // Native desktop app with 20 elements:
+        // - skips screenshot ONLY when prompt genuinely mentions a known element name,
+        // - attaches screenshot when prompt targets an element NOT present in UIA!
+        let native_screen = make_rich_screen("Windows 设置", 20);
+        assert!(!should_attach_image(
+            Some("帮我点开设置里的显示"),
+            Some(&native_screen),
+            false
+        ));
+        assert!(should_attach_image(
+            Some("帮我点开个性化主题"),
+            Some(&native_screen),
+            false
+        ));
+    }
+
+    #[test]
+    fn act_patterns_route_filter_message_switch_retry_prompts_to_act() {
+        let cfg = SkydiveConfig::default();
+        for prompt in [
+            "筛选未读邮件",
+            "过滤掉推广邮件",
+            "看看未读",
+            "给张三发一句你好",
+            "发条消息给李四",
+            "发个表情",
+            "切到微信",
+            "切回浏览器",
+            "重试一下",
+        ] {
+            assert!(
+                is_act_request(prompt),
+                "expected is_act_request == true for '{prompt}'"
+            );
+            let mut edge_screen = sample_screen(8, true);
+            edge_screen.foreground_title = "收件箱 - Gmail - Microsoft Edge".into();
+            let route = route_turn(
+                &BrainTurnInput::text(prompt).with_screen(Some(edge_screen)),
+                &cfg,
+            );
+            assert_eq!(
+                route.intent,
+                SuggestedIntent::Act,
+                "expected SuggestedIntent::Act for '{prompt}'"
+            );
+            assert!(
+                route.attach_image,
+                "expected attach_image == true in Edge for '{prompt}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_max_prompt_elements_is_70_and_system_instruction_guides_browser_search_and_spoken_reply() {
+        assert_eq!(crate::parser::MAX_PROMPT_ELEMENTS, 70);
+
+        let mut screen = sample_screen(0, true);
+        screen.foreground_title = "收件箱 - Gmail - Microsoft Edge".into();
+        for id in 1..=80u32 {
+            screen.elements.push(UiElementNode {
+                som_id: id,
+                name: format!("控件{id}"),
+                role: "Button".into(),
+                rect: ScreenRect {
+                    x: 10,
+                    y: (id as i32) * 10,
+                    width: 80,
+                    height: 24,
+                },
+                enabled: true,
+                focused: false,
+            });
+        }
+        let ctx = format_screen_context(&screen, true);
+        assert!(ctx.contains("[70] Button \"控件70\""));
+        assert!(!ctx.contains("[71] Button \"控件71\""));
+        assert!(ctx.contains("...(其余 10 个控件已省略)"));
+
+        for required in [
+            "Ctrl+L",
+            "is:unread",
+            "https://mail.google.com/mail/u/0/#search/is%3Aunread",
+            "必须先输出 2~8 字自然口语回复",
+            "严禁跳过口语",
+        ] {
+            assert!(
+                SKYDIVE_SYSTEM_INSTRUCTION.contains(required),
+                "SKYDIVE_SYSTEM_INSTRUCTION missing '{required}'"
+            );
+        }
     }
 
     /// Optional live smoke test against the local `agy acp` binary.
