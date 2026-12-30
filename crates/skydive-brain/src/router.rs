@@ -448,14 +448,23 @@ pub fn is_act_request(text: &str) -> bool {
         "发送",
         "发过去",
         "发给",
+        "发一句",
+        "发条",
+        "发个",
         "搜索",
         "搜一下",
         "查一下",
+        "筛选",
+        "过滤",
+        "未读",
         "滚下去",
         "向下滚",
         "向上滚",
         "翻页",
         "切换",
+        "切到",
+        "切回",
+        "重试",
         "选中",
         "勾选",
         "取消勾选",
@@ -629,6 +638,131 @@ pub fn is_pixel_free_action_prompt(text: &str) -> bool {
         .any(|m| trimmed.contains(m) || lower.contains(m))
 }
 
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wlen = word.len();
+    if wlen == 0 || bytes.len() < wlen {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(word) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + wlen;
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` when `foreground_title` belongs to a web browser, Electron/chat app,
+/// media player, or rich web application whose UI Automation tree often exposes >= 8 chrome
+/// controls (tabs, address bar, toolbar) while hiding the actual page or chat canvas.
+pub fn is_browser_or_rich_ui_window(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+
+    const RICH_UI_TITLE_MARKERS: &[&str] = &[
+        // Browsers
+        "microsoft edge",
+        "google chrome",
+        "chrome",
+        "chromium",
+        "firefox",
+        "vivaldi",
+        "safari",
+        "浏览器",
+        "夸克",
+        // Chat / IM / Electron collaboration apps
+        "微信",
+        "wechat",
+        "企业微信",
+        "wecom",
+        "飞书",
+        "feishu",
+        "钉钉",
+        "dingtalk",
+        "telegram",
+        "discord",
+        "microsoft teams",
+        "notion",
+        "obsidian",
+        "figma",
+        // Music & media rich-UI apps
+        "网易云",
+        "cloudmusic",
+        "qq音乐",
+        "qqmusic",
+        "酷狗",
+        "酷我",
+        "spotify",
+        "汽水音乐",
+        "剪映",
+        "爱奇艺",
+        "腾讯视频",
+        "优酷",
+        // Common web apps / sites (also covers PWAs or truncated browser titles)
+        "gmail",
+        "outlook",
+        "邮箱",
+        "收件箱",
+        "youtube",
+        "bilibili",
+        "b站",
+        "哔哩哔哩",
+        "抖音",
+        "douyin",
+        "tiktok",
+        "小红书",
+        "微博",
+        "知乎",
+        "淘宝",
+        "天猫",
+        "京东",
+        "拼多多",
+        "美团",
+        "携程",
+        "github",
+        "chatgpt",
+        "claude",
+        "deepseek",
+        "twitter",
+        "x.com",
+    ];
+
+    if RICH_UI_TITLE_MARKERS
+        .iter()
+        .any(|m| trimmed.contains(m) || lower.contains(m))
+    {
+        return true;
+    }
+
+    // Word-bounded ASCII browser/app markers so "Knowledge" / "Operation" never false-match.
+    const WORD_BOUNDED_MARKERS: &[&str] = &["edge", "brave", "opera", "lark", "slack", "qq"];
+    if WORD_BOUNDED_MARKERS
+        .iter()
+        .any(|w| contains_ascii_word(&lower, w))
+    {
+        return true;
+    }
+
+    // Match X (formerly Twitter) page titles like "Home / X", "Explore / X", or bare "X"
+    // without false-matching unrelated words containing 'x' (e.g. "Explorer", "Excel").
+    lower == "x"
+        || lower.ends_with(" / x")
+        || lower.contains(" / x ")
+        || lower.contains(" / x -")
+        || lower.ends_with(" - x")
+        || lower.starts_with("x - ")
+        || lower.starts_with("x / ")
+}
+
 /// Zero-key speed optimizer:
 /// Decides whether to attach the SoM JPEG screenshot or send a lightweight text-only prompt (~2.3s).
 pub fn should_attach_image(
@@ -651,7 +785,9 @@ pub fn should_attach_image(
     // If the user spoke an audio clip without pre-transcribed text, attach the screenshot so
     // any visual deictic reference ("点那个图标" / "这个报错") works on the very first turn.
     let Some(prompt) = text.map(str::trim).filter(|s| !s.is_empty()) else {
-        return has_audio || frame.elements.len() < 8;
+        return has_audio
+            || is_browser_or_rich_ui_window(&frame.foreground_title)
+            || frame.elements.len() < 8;
     };
 
     // Autonomous continuation steps ("上一步已完成...") & visual verification retries
@@ -675,27 +811,35 @@ pub fn should_attach_image(
         return false;
     }
 
+    // Browsers & rich-UI apps (Edge/Chrome/WeChat/Electron/web apps) expose >= 8 toolbar/tab
+    // UIA chrome controls even when the webpage/chat canvas has zero UIA controls -> ALWAYS
+    // attach the screenshot so the brain is never blind!
+    if is_browser_or_rich_ui_window(&frame.foreground_title) {
+        return true;
+    }
+
     // Sparse accessibility tree (canvas app, media player, custom UI) -> need pixels!
     if frame.elements.len() < 5 {
         return true;
     }
 
-    // Rich UI Automation tree (>= 5 interactive controls) + straightforward GUI navigation/typing:
-    // skip JPEG upload for ~2.3s snappy turnaround!
+    // Simple native desktop app with rich UI Automation tree (>= 5 controls):
+    // only skip JPEG upload when the prompt genuinely mentions a known UIA element by name!
     if is_act_request(prompt) || is_guide_request(prompt) {
         let lower_prompt = prompt.to_lowercase();
         let mentions_known_element = frame.elements.iter().any(|el| {
             let name = el.name.trim();
-            !name.is_empty()
+            name.chars().count() >= 2
                 && (prompt.contains(name) || lower_prompt.contains(&name.to_lowercase()))
         });
-        if mentions_known_element || frame.elements.len() >= 8 {
+        if mentions_known_element {
             return false;
         }
+        return true;
     }
 
     // General screen Q&A with no explicit UI control reference benefits from visual context.
-    !is_act_request(prompt)
+    true
 }
 
 /// Computes the complete routing decision for an incoming turn.
