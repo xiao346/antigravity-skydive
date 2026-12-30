@@ -50,7 +50,7 @@ pub fn harden_overlay_window(win: &WebviewWindow) {
     };
 
     let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_content_protected(true);
+    let _ = win.set_content_protected(false);
 
     unsafe {
         let w = GetSystemMetrics(SM_CXSCREEN).max(1280);
@@ -83,7 +83,7 @@ pub fn harden_overlay_window(win: &WebviewWindow) {
 #[cfg(not(windows))]
 pub fn harden_overlay_window(win: &WebviewWindow) {
     let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_content_protected(true);
+    let _ = win.set_content_protected(false);
 }
 
 fn monitor_work_bounds(win: &WebviewWindow) -> (i32, i32) {

@@ -50,8 +50,8 @@
     <!-- Node 1.2: 144Hz Guidance Overlay -->
     <rect x="422" y="78" width="356" height="98" rx="14" fill="url(#cardDark)" stroke="#818CF8" stroke-opacity="0.38"/>
     <rect x="438" y="78.5" width="324" height="2" rx="1" fill="url(#accentCyan)"/>
-    <text x="442" y="108" font-size="16" font-weight="600" fill="#F8FAFC">144Hz Capture-Protected Overlay</text>
-    <text x="442" y="130" font-size="12.5" fill="#94A3B8">Click-through Win32 WDA_EXCLUDEFROMCAPTURE</text>
+    <text x="442" y="108" font-size="16" font-weight="600" fill="#F8FAFC">144Hz Click-Through Overlay</text>
+    <text x="442" y="130" font-size="12.5" fill="#94A3B8">Transparent Win32 WS_EX_TRANSPARENT layer</text>
     <text x="442" y="148" font-size="12.5" fill="#94A3B8">highlight boxes, arrows, callouts &amp; AI cursor trail</text>
     <text x="442" y="166" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#A5B4FC">app/src/OverlayCanvas.tsx · win_overlay.rs</text>
 

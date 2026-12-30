@@ -102,6 +102,11 @@ fn sanitize_v23_fields(cfg: &mut SkydiveConfig) -> bool {
         changed = true;
     }
 
+    if cfg.capture_protected {
+        cfg.capture_protected = false;
+        changed = true;
+    }
+
     changed
 }
 
@@ -214,7 +219,7 @@ mod tests {
 
         let loaded = load_config_from(&path);
         assert_eq!(loaded.brain_provider, BrainProvider::AntigravityAcp);
-        assert!(loaded.capture_protected);
+        assert!(!loaded.capture_protected);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

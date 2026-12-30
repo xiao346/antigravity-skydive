@@ -153,7 +153,7 @@ export function CapsuleBar() {
         height += 68;
       } else if (opts.nextPanel === 'settings') {
         width = Math.max(width, 444);
-        let settingsH = 324 + (opts.isDeepSeek ? 44 : 0);
+        let settingsH = 286 + (opts.isDeepSeek ? 44 : 0);
         if (opts.isHandsFree) {
           settingsH += 116 + (opts.wakeWordEnabled ? 44 : 0);
         } else {

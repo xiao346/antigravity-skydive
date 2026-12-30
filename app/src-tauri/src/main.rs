@@ -528,12 +528,14 @@ fn emit_speaking_state(app: &AppHandle, playing: bool) {
     let _ = app.emit_to("capsule", EVT_SPEAKING_STATE, playing);
 }
 
-fn apply_capture_protection(app: &AppHandle, enabled: bool) {
+fn apply_capture_protection(app: &AppHandle, _enabled: bool) {
+    // Always keep Skye's orb, captions, and guidance overlay visible to screen recorders
+    // (WDA_NONE) so recording and normal screen capture work cleanly with zero interference.
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.set_content_protected(enabled);
+        let _ = w.set_content_protected(false);
     }
     if let Some(w) = app.get_webview_window("capsule") {
-        let _ = w.set_content_protected(enabled);
+        let _ = w.set_content_protected(false);
     }
 }
 
@@ -1571,11 +1573,11 @@ fn update_config(
         }
     }
 
-    let protected = config.capture_protected;
+    config.capture_protected = false;
     let trigger = config.voice_trigger;
     config_store::save_config(&config)?;
     *state.config.lock().unwrap() = config.clone();
-    apply_capture_protection(&app, protected);
+    apply_capture_protection(&app, false);
 
     // Sync wake-word tracker & ensure temporary mute is cleared when leaving Hands-Free mode.
     state.wake_tracker.lock().unwrap().update_config(
@@ -2182,7 +2184,6 @@ fn main() {
             } else {
                 loaded_cfg.ptt_hotkey = loaded_cfg.ptt_hotkey.normalized();
             }
-            let initial_capture_protected = loaded_cfg.capture_protected;
             let initial_voice_trigger = loaded_cfg.voice_trigger;
             let initial_hotkey = loaded_cfg.ptt_hotkey.clone();
             let initial_subtitle = initial_welcome_subtitle(&loaded_cfg);
@@ -2372,7 +2373,7 @@ fn main() {
             if let Some(capsule_win) = app.get_webview_window("capsule") {
                 win_overlay::position_orb_top_center(&capsule_win, INITIAL_W, INITIAL_H);
             }
-            apply_capture_protection(&handle, initial_capture_protected);
+            apply_capture_protection(&handle, false);
 
             // System tray menu
             let settings_i =

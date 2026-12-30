@@ -17,7 +17,7 @@
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
 <p>
-  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.62 MB)</strong></a>
+  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>下载 Windows 一键安装包 (4.63 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://getskye.pages.dev"><strong>官方网站</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-**Skye（凌空）**是面向 Windows 的原生开源 **Skydive 完美平替**，支持 **Antigravity**、**DeepSeek** 等多种大脑自由切换。基于原生 Rust 与 Tauri v2 从底层打磨：把 50–115 ms 本地离线语音唤醒、跨应用流式边想边执行、热会话引擎、无框流体光球和 1 毫秒物理急停，全部装进一个仅 **4.62 MB** 的免提权一键安装包里。
+**Skye（凌空）**是面向 Windows 的原生开源 **Skydive 完美平替**，支持 **Antigravity**、**DeepSeek** 等多种大脑自由切换。基于原生 Rust 与 Tauri v2 从底层打磨：把 50–115 ms 本地离线语音唤醒、跨应用流式边想边执行、热会话引擎、无框流体光球和 1 毫秒物理急停，全部装进一个仅 **4.63 MB** 的免提权一键安装包里。
 
 ## 一句话，像真人一样替你操控电脑
 
@@ -45,7 +45,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 | *“sky，打开微信给置顶工作群发消息，说三点开会”* | 自动拉起窗口 → 识屏定位联系人与输入框 → 无损键入中文并发送 → 自动确认画面生效 | **跨应用多步自动连贯执行 + 视觉自检重试**：点偏或被弹窗挡住会自动微调重试，不用你一步步催。 |
 | *“打开画图，在画布中间帮我画一个笑脸”* | 顺滑移动光标落笔，沿着平滑路径连续绘出图形 | **拟人贝塞尔控鼠 + 平滑拖拽 + 多点连续画图（`DrawPath`）**：1.5 ms 高精度轨迹，告别僵硬瞬移。 |
 | *“把网易云切成下一首，再关掉浏览器当前标签”* | 跳过冗余截屏，直接定向切歌并精准发送快捷键关闭当前标签 | **无损中文输入 + 组合快捷键 + 指定软件媒体控制（SMTC）**：不怕输入法乱码，精准控播 QQ 音乐 / 网易云 / 浏览器。 |
-| *“教我怎么关掉这个通知，圈出来我自己点”* | 全程不动你的鼠标，在屏幕上直接画出高亮框、箭头和步骤气泡指给你看 | **代劳（Act）与教学（Guide）双形态**：144Hz 防截屏透明引导层手把手演示，不抢焦点也不污染识图。 |
+| *“教我怎么关掉这个通知，圈出来我自己点”* | 全程不动你的鼠标，在屏幕上直接画出高亮框、箭头和步骤气泡指给你看 | **代劳（Act）与教学（Guide）双形态**：144Hz 透明点击穿透引导层手把手演示，不抢焦点且录屏完整可见。 |
 | *“等等，别发这个，改发给李明”*（或轻轻晃一下鼠标） | 正在说话或操作时立刻收手、清空动作队列，马上按你的新指令执行 | **`<5 ms` 随时插嘴打断 + 约 `1 ms` 动鼠 / 双击 `Esc` 抢回控制权**：像真人坐在旁边配合你一样自然可控。 |
 
 ## 为什么 Skye 用起来又快又稳
@@ -60,7 +60,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 | **顺滑调度 · 热会话接力** | **`1.5 ms`** 定时精度 · **`31 ms`** 热会话复用 | 控鼠期间按需启用 Windows 1ms 高精度计时，贝塞尔轨迹如丝般顺滑；每 8 轮看图自动进程内 31ms 无感刷新热会话，彻底告别 10 秒冷重启卡顿。 |
 | **人类绝对优先风控** | **约 `1 ms`** 物理急停 · **本地高危强拦截** | 轻轻一动鼠标或双击 `Esc`，底层 Win32 钩子毫秒级清零动作队列；转账、删文件、改密码与系统安全操作强制本机弹窗把关。 |
 | **双大脑开箱即用** | **支持 Antigravity & DeepSeek** | Antigravity 用户零密钥自动直连；未安装反重力的用户也可在设置中一键切到 **DeepSeek（`deepseek-flash`）** 填密钥即用，畅享同款语音与控电脑体验。 |
-| **轻如无物的原生底座** | **`4.62 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
+| **轻如无物的原生底座** | **`4.63 MB`** 单文件安装 · **核显低功耗** | Rust 原生引擎零臃肿；双显卡笔记本锁定核显渲染无框光球，待机自适应降帧（`60 / 30 / 18 FPS`），绝不吵醒独显耗电。 |
 
 ---
 
@@ -68,7 +68,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 
 安装包采用当前用户级 NSIS 封装，全程**无需管理员权限弹窗（无 UAC）**，装好即同时支持 **Antigravity 零密钥直连** 与 **DeepSeek 独立直连**。
 
-1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.62 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest)。
+1. **下载安装包** — 直接获取 [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe)（`4.63 MB`），或前往 [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest)。
 2. **双击一键安装** — 内置 `Skye.exe`、`skydive-mcp.exe` 与 Antigravity 插件清单。后台静默下载离线 SenseVoice-Small INT8 语音模型，不阻塞正常启动。
 3. **选择你的大脑直接开口**：
    - **Antigravity 用户（零密钥默认）**：首次启动自动通过 `PATH`、常见安装目录与注册表识别本地 `agy` 命令行，登录后即可直接用。
@@ -81,7 +81,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 
 | 安装包文件 | 适用系统 | 安装方式 | 文件大小 | SHA-256 校验值 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.62 MB`（`4,621,874` 字节） | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | 当前用户免提权 NSIS 安装 | `4.63 MB`（`4,627,142` 字节） | `bbab66abee9d5789f880007c253d3d87c1418c2d66e5ca8d9b63fd3fa779c790` |
 
 ---
 
@@ -101,7 +101,7 @@ Skye 不是只能聊天问答的侧边栏，而是真正贴近 **Skydive** 体�
 
 ### 3. 无框灵动流体光球与 144Hz 防录屏透明引导（`app/`）
 - **无框流体极光球（`app/src/GlassOrb.tsx`）**：实时 WebGL2 体积着色器渲染三层斯涅尔折射（`IOR = 1.52`）流体丝绸极光，彻底去除外周硬框、呈现自然呼吸轮廓，支持连续相位积分（状态切换零跳变）、50Hz 人声共振与低功耗核显帧率调度（`60 / 30 / 18 FPS`）。
-- **144Hz 防录屏透明引导层（`app/src/OverlayCanvas.tsx`）**：全屏鼠标穿透（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`）且启用 `WDA_EXCLUDEFROMCAPTURE` 防捕获保护的 Win32 顶层画布，绘制高亮框、指引箭头、步骤气泡与平滑光轨，既不抢占焦点，也不会污染后续识图截图。
+- **144Hz 透明引导层（`app/src/OverlayCanvas.tsx`）**：全屏鼠标穿透（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`）的 Win32 顶层画布，绘制高亮框、指引箭头、步骤气泡与平滑光轨，不抢占焦点且录屏完整可见。
 
 ---
 
@@ -115,7 +115,7 @@ Skye 从操作系统底层输入钩子出发，确保用户始终掌握最高物
 | **本地高危风控强拦截** | 微秒级本地规则引擎（`crates/skydive-input/src/safety.rs`）实时检查意图、窗口标题与输入文本 | 自动拦截支付/转账/下单、永久删除/格式化/`rm -rf`/`git push --force`/卸载、注销账号、修改密码/关机/重启/注册表等操作，在悬浮卡片等待手动放行；日常导航与发消息顺畅不打扰。 |
 | **前台保护自动避让** | `<0.5 ms` 前台信号识别（`crates/skydive-input/src/protection.rs`），综合 `SHQueryUserNotificationState`、`GetGUIThreadInfo` 与 UIPI | 进入全屏独占 D3D 游戏时自动避让；遇到银行/密码安全控件（`ES_PASSWORD`）禁止代点；识别管理员提权窗口并给出温和清晰的提示。 |
 | **单步焦点安全校验** | 执行每个动作前核对前台目标窗口 | 执行过程中如果窗口焦点意外切换，立即安全中止，防止误点到其他软件。 |
-| **防捕获视觉覆盖** | Win32 `WDA_EXCLUDEFROMCAPTURE`（`set_content_protected(true)`） | 高亮框与引导箭头仅用户肉眼可见，不进入系统截图、屏幕共享或 AI 回看帧。 |
+| **无干扰点击穿透叠层** | Win32 `WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE` | 高亮框与引导箭头全屏顺滑叠加，不抢占前台焦点，日常录屏与演示完整可见。 |
 | **本地鉴权 IPC** | 每次启动生成随机令牌写入 `%LOCALAPPDATA%\AntigravitySkydive\ipc.json`，仅监听 `127.0.0.1` | 防止未授权网页或外部进程调用本机桌面操控引擎。 |
 
 ---

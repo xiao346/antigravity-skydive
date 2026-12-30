@@ -17,7 +17,7 @@
 **English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
 
 <p>
-  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.62 MB)</strong></a>
+  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.63 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://getskye.pages.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-**Skye (凌空)** is a native open-source **Skydive alternative for Windows**, supporting **Antigravity**, **DeepSeek**, and more out of the box. Engineered in native Rust + Tauri v2 from the ground up, it packs 50–115 ms local voice wake, streaming multi-app desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms physical emergency stop into a **4.62 MB** zero-UAC installer.
+**Skye (凌空)** is a native open-source **Skydive alternative for Windows**, supporting **Antigravity**, **DeepSeek**, and more out of the box. Engineered in native Rust + Tauri v2 from the ground up, it packs 50–115 ms local voice wake, streaming multi-app desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms physical emergency stop into a **4.63 MB** zero-UAC installer.
 
 ## Real Skydive-Grade Desktop Control
 
@@ -45,7 +45,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 | *"sky, open WeChat and tell the pinned team chat the meeting moved to 3 PM"* | Launches or focuses the app → locates the chat & input → types lossless text and sends → verifies the screen updated | **Autonomous Multi-App Chaining + Visual Self-Check**: verifies visible screen changes after actions and self-adjusts if a click misses or a popup steals focus. |
 | *"Open Paint and sketch a smiley face in the center of the canvas"* | Glides the cursor smoothly and draws continuous multi-point strokes right on the canvas | **Human-Smooth Bezier Cursor, Drag & `DrawPath` Drawing**: 1.5 ms high-resolution Windows timing for fluid motion, dragging, scrolling, and freehand canvas drawing. |
 | *"Skip to the next track in NetEase Music and close this browser tab"* | Skips redundant screen captures, controls the exact music app, and fires clean shortcuts | **Lossless Unicode Typing, Hotkeys & Targeted Media Control (SMTC)**: immune to Chinese/English IME glitches; targets QQ Music, NetEase, or browsers individually. |
-| *"Show me where to turn off this notification so I can click it myself"* | Keeps hands off your mouse and draws highlight boxes, arrows, and numbered callouts on screen | **Act & Hands-Off Guide Modes**: 144Hz click-through, capture-protected guidance layer teaches step by step without stealing focus or polluting screenshots. |
+| *"Show me where to turn off this notification so I can click it myself"* | Keeps hands off your mouse and draws highlight boxes, arrows, and numbered callouts on screen | **Act & Hands-Off Guide Modes**: 144Hz click-through transparent guidance layer teaches step by step without stealing focus and stays visible in screen recordings. |
 | *"Wait, don't send that — send it to Alex instead"* (or nudge the mouse) | Halts speech or clicks on the spot, clears queued steps, and pivots immediately to your new command | **`<5 ms` Voice Barge-In + `~1 ms` Mouse / Double-`Esc` Takeover**: absolute human override at any instant. |
 
 ## Why Skye Feels Instant
@@ -60,7 +60,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 | **Silky Motion & Warm Engine** | **`1.5 ms`** Windows timing · **`31 ms`** warm recycling | Scoped Win32 `timeBeginPeriod(1)` turns choppy 15ms timer ticks into fluid Bezier cursor motion; in-process warm `agy acp` session rotation every 8 visual turns eliminates 10-second cold respawn stalls. |
 | **Human-First Safety** | **`~1 ms`** physical stop · **Local risk gate** | Nudging the mouse or double-tapping `Esc` halts everything at the Win32 hook layer in ~1ms; financial, destructive, account, and security actions pause behind a mandatory local confirmation card. |
 | **Dual Brain Ready** | **Supports Antigravity & DeepSeek** | Zero-API-key auto-connect for Antigravity users, or switch straight to **DeepSeek (`deepseek-flash`)** in Settings with your own key — no Antigravity required. |
-| **Featherweight Native Footprint** | **`4.62 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
+| **Featherweight Native Footprint** | **`4.63 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
 
 ---
 
@@ -68,7 +68,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 
 Skye installs per-user with **no Administrator UAC prompt** and works out of the box for both **Antigravity** and **DeepSeek** users.
 
-1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.62 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest).
+1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.63 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest).
 2. **Double-click to install** — bundles `Skye.exe`, `skydive-mcp.exe`, and the Antigravity plugin automatically, and provisions the offline SenseVoice-Small INT8 voice model in the background without blocking startup.
 3. **Pick your brain and go**:
    - **Antigravity Users (Zero API Key)**: Auto-discovers your local `agy` CLI across `PATH`, standard Windows directories, and the Windows Registry — ready immediately once signed in.
@@ -81,7 +81,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 
 | Artifact | Platform | Install Mode | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.62 MB` (`4,621,874` bytes) | `3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.63 MB` (`4,627,142` bytes) | `bbab66abee9d5789f880007c253d3d87c1418c2d66e5ca8d9b63fd3fa779c790` |
 
 ---
 
@@ -101,7 +101,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 
 ### 3. Borderless Liquid Orb & 144Hz Capture-Protected Overlay (`app/`)
 - **Borderless Living Fluid Orb (`app/src/GlassOrb.tsx`)**: Real-time WebGL2 volumetric shader rendering 3 Snell-refracted (`IOR = 1.52`) liquid-silk aurora layers with an organic breathing silhouette, zero hard circular frame, continuous phase integration, 50Hz voice resonance, and low-power iGPU frame pacing (`60 / 30 / 18 FPS`).
-- **144Hz Capture-Protected Guidance Overlay (`app/src/OverlayCanvas.tsx`)**: Full-screen click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) Win32 canvas protected by `WDA_EXCLUDEFROMCAPTURE` — draws highlight frames, arrows, step callouts, and AI cursor trails without stealing focus or polluting screenshots.
+- **144Hz Transparent Guidance Overlay (`app/src/OverlayCanvas.tsx`)**: Full-screen click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) Win32 canvas drawing highlight frames, arrows, step callouts, and AI cursor trails without stealing focus — fully visible in screen recordings.
 
 ---
 
@@ -115,7 +115,7 @@ Skye is engineered so the human always holds absolute physical override authorit
 | **Local Risk Confirmation Gate** | Microsecond local classifier (`crates/skydive-input/src/safety.rs`) inspecting intent, window title, and typed text | Intercepts payments/transfers/checkout, permanent deletion/formatting/`rm -rf`/`git push --force`/uninstall, account termination, and password/shutdown/reboot/registry actions behind a local floating approval card. |
 | **Foreground Protection Shield** | `<0.5 ms` OS detector (`crates/skydive-input/src/protection.rs`) via `SHQueryUserNotificationState`, `GetGUIThreadInfo`, and UIPI | Yields automatically on fullscreen exclusive D3D games, blocks input inside banking/password (`ES_PASSWORD`) fields, and displays clear UIPI notices for elevated Admin windows. |
 | **Per-Step Focus Validation** | Target window verification before every batch action | Aborts an active batch safely if foreground focus shifts unexpectedly mid-sequence. |
-| **Capture-Protected Visuals** | Win32 `WDA_EXCLUDEFROMCAPTURE` (`set_content_protected(true)`) | Guidance annotations remain visible to your eyes while invisible to screenshots and self-observation frames. |
+| **Non-Intrusive Click-Through Overlay** | Win32 `WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE` | Guidance annotations float cleanly without stealing focus and record naturally in demos and screen captures. |
 | **Authenticated Localhost IPC** | Per-launch random token in `%LOCALAPPDATA%\AntigravitySkydive\ipc.json` bound to `127.0.0.1` | Ensures only local authenticated clients (`skydive-mcp`) can invoke the running desktop engine. |
 
 ---

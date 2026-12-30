@@ -614,6 +614,7 @@ pub struct SkydiveConfig {
     pub gemini_api_key: String,
     pub gemini_live_model: String,
     pub voice_trigger: VoiceTriggerMode,
+    #[serde(default)]
     pub capture_protected: bool,
     #[serde(default)]
     pub ptt_hotkey: PttHotkeySpec,
@@ -659,7 +660,7 @@ impl Default for SkydiveConfig {
             gemini_api_key: String::new(),
             gemini_live_model: "gemini-live-1".to_string(),
             voice_trigger: VoiceTriggerMode::PushToTalkRightAlt,
-            capture_protected: true,
+            capture_protected: false,
             ptt_hotkey: PttHotkeySpec::default(),
             wake_word_enabled: default_true(),
             wake_word: default_wake_word(),
@@ -675,6 +676,7 @@ pub struct RuntimeSnapshot {
     pub mode: AgentMode,
     pub brain_provider: BrainProvider,
     pub subtitle: String,
+    #[serde(default)]
     pub capture_protected: bool,
     pub emergency_armed: bool,
     pub hook_active: bool,

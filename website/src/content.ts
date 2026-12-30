@@ -10,8 +10,8 @@ export type OrbDemoState =
 export const RELEASE_INFO = {
   version: '1.0.0',
   installerName: 'Skye_1.0.0_x64-setup.exe',
-  installerSize: '4.62 MB',
-  sha256: '3608c7a7cb4d5da4f47e6ca91bc1df9150a8e77ad18d5c3e5f819531a6bdbeb2',
+  installerSize: '4.63 MB',
+  sha256: 'bbab66abee9d5789f880007c253d3d87c1418c2d66e5ca8d9b63fd3fa779c790',
   downloadUrl:
     'https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
   releasesUrl: 'https://github.com/xiao346/skye/releases/latest',
@@ -231,7 +231,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           id: 'acting',
           label: '执行',
           headline: '贝塞尔顺滑操控与引导',
-          detail: '流光顺滑驱动鼠标与键入，144Hz 防录屏透明叠层同步高亮目标。',
+          detail: '流光顺滑驱动鼠标与键入，144Hz 透明点击穿透叠层同步高亮目标。',
         },
         {
           id: 'awaiting_confirm',
@@ -271,7 +271,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           prompt: '“教我怎么关掉这个通知，圈出来我自己点”',
           title: '能直接代劳，也能不动鼠标手把手教',
           description:
-            '想省事就边想边动鼠标直接干完；想自己操作时，就在 144Hz 防截屏透明层上画高亮框、指引箭头和步骤序号，中途随时可插嘴改口或动鼠 1 毫秒抢回控制权。',
+            '想省事就边想边动鼠标直接干完；想自己操作时，就在 144Hz 透明点击穿透层上画高亮框、指引箭头和步骤序号，中途随时可插嘴改口或动鼠 1 毫秒抢回控制权。',
           steps: ['流式代劳 / 144Hz 标注', '随时插嘴打断', '1 ms 抢回鼠标'],
         },
       ],
@@ -318,8 +318,8 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: '纯操作指令免截图直达；复杂界面融合 UIA 控件树与高 DPI SoM 标注，落点零漂移。',
             },
             {
-              metric: '1.5 ms 精准调度 · 144Hz 防录屏引导',
-              detail: '系统级高精度定时让贝塞尔控鼠顺滑跟手，高亮光轨自带防截屏保护不干扰下步识图。',
+              metric: '1.5 ms 精准调度 · 144Hz 透明引导',
+              detail: '系统级高精度定时让贝塞尔控鼠顺滑跟手，高亮光轨点击穿透不抢焦点且录屏完整可见。',
             },
           ],
         },
@@ -356,7 +356,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: '反重力用户零密钥直连（31 ms 热会话复用）；DeepSeek 用户填入 API Key 即可开箱语音控电脑。',
             },
             {
-              metric: '4.62 MB 一键安装 · 核显低功耗',
+              metric: '4.63 MB 一键安装 · 核显低功耗',
               detail: '原生 Rust 极小体积，双显卡笔记本锁定核显驱动无框光球，待机自动降帧不醒独显。',
             },
             {
@@ -419,7 +419,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           {
             id: 'overlay',
             label: '144Hz 引导叠层',
-            summary: '点击穿透且启用 WDA_EXCLUDEFROMCAPTURE，标注与光轨不会污染截图识别。',
+            summary: '全屏点击穿透且不抢占前台焦点，标注与光轨丝滑叠加并支持正常录屏展示。',
           },
         ],
         targets: [
@@ -461,7 +461,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           },
         ],
         inspectPrompt: '点击下方任意界面元素，预览实时定位与引导效果',
-        captureProtectedNote: '叠层防截屏保护已启用（WDA_EXCLUDEFROMCAPTURE）',
+        captureProtectedNote: '144Hz 点击穿透透明叠层 · 不抢占焦点 · 支持完整录屏',
       },
       safetyDemo: {
         modeGroupLabel: '安全防护演示操作',
@@ -501,7 +501,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           },
           {
             name: 'skydive_draw_overlay',
-            summary: '在 144Hz 防截屏透明叠层上绘制高亮框、指引箭头与步骤气泡。',
+            summary: '在 144Hz 透明点击穿透叠层上绘制高亮框、指引箭头与步骤气泡。',
             effect: '无需接管鼠标也能直观手把手引导用户完成操作。',
           },
           {
@@ -547,7 +547,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       layers: [
         {
           title: '交互表现层',
-          detail: '无边框 WebGL2 流体光球 · 144Hz 防录屏引导叠层 · 本地风控弹窗',
+          detail: '无边框 WebGL2 流体光球 · 144Hz 透明点击穿透引导层 · 本地风控弹窗',
         },
         {
           title: 'Rust 原生核心',
@@ -555,7 +555,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           title: 'Windows 系统原语',
-          detail: 'UI Automation · SendInput 贝塞尔控制 · 1ms 低级钩子 · WDA 防截屏',
+          detail: 'UI Automation · SendInput 贝塞尔控制 · 1ms 低级钩子 · 透明点击穿透层',
         },
         {
           title: '大脑与开放生态',
@@ -637,7 +637,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           id: 'acting',
           label: 'Acting',
           headline: 'Smooth Bezier control and guidance',
-          detail: 'Drives natural pointer curves while a 144Hz capture-protected overlay highlights each target.',
+          detail: 'Drives natural pointer curves while a 144Hz click-through transparent overlay highlights each target.',
         },
         {
           id: 'awaiting_confirm',
@@ -677,7 +677,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           prompt: '"Highlight where to turn off notifications"',
           title: 'Acts directly, or teaches hands-off on screen',
           description:
-            'Executes verified steps while still thinking, or keeps hands off your mouse and draws 144Hz capture-protected boxes, arrows, and numbered callouts. Interrupt mid-sentence or nudge the mouse to stop in 1 ms.',
+            'Executes verified steps while still thinking, or keeps hands off your mouse and draws 144Hz transparent boxes, arrows, and numbered callouts. Interrupt mid-sentence or nudge the mouse to stop in 1 ms.',
           steps: ['Act / 144Hz guide', 'Voice barge-in', '1 ms mouse takeover'],
         },
       ],
@@ -725,7 +725,7 @@ export const COPY: Record<Lang, CopyBundle> = {
             },
             {
               metric: '1.5 ms timer precision · 144Hz overlay',
-              detail: 'High-resolution Windows timing keeps Bezier motion fluid beneath a capture-protected guide layer.',
+              detail: 'High-resolution Windows timing keeps Bezier motion fluid beneath a click-through transparent guide layer.',
             },
           ],
         },
@@ -762,7 +762,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: 'Zero-key 31 ms warm sessions for Antigravity, or paste a DeepSeek API key in Settings with no CLI required.',
             },
             {
-              metric: '4.62 MB installer · Low-power iGPU',
+              metric: '4.63 MB installer · Low-power iGPU',
               detail: 'Lightweight native Rust core with adaptive orb frame pacing that keeps discrete GPUs asleep.',
             },
             {
@@ -825,7 +825,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           {
             id: 'overlay',
             label: '144Hz overlay',
-            summary: 'Click-through WDA_EXCLUDEFROMCAPTURE guidance highlights targets without polluting screenshots.',
+            summary: 'Click-through transparent guidance layer highlights targets without stealing focus and records cleanly.',
           },
         ],
         targets: [
@@ -867,7 +867,7 @@ export const COPY: Record<Lang, CopyBundle> = {
           },
         ],
         inspectPrompt: 'Select any target below to inspect dual-layer grounding and cursor guidance',
-        captureProtectedNote: 'Capture protection active (WDA_EXCLUDEFROMCAPTURE)',
+        captureProtectedNote: '144Hz click-through transparent overlay · screen-recording friendly',
       },
       safetyDemo: {
         modeGroupLabel: 'Interactive safety controls',
@@ -953,7 +953,7 @@ export const COPY: Record<Lang, CopyBundle> = {
       layers: [
         {
           title: 'Presentation surface',
-          detail: 'Borderless WebGL2 liquid orb · 144Hz capture-protected overlay · Local risk dialog',
+          detail: 'Borderless WebGL2 liquid orb · 144Hz click-through guidance overlay · Local risk dialog',
         },
         {
           title: 'Native Rust core',
@@ -961,7 +961,7 @@ export const COPY: Record<Lang, CopyBundle> = {
         },
         {
           title: 'Windows OS primitives',
-          detail: 'UI Automation · SendInput Bezier control · 1ms Win32 hook · WDA_EXCLUDEFROMCAPTURE',
+          detail: 'UI Automation · SendInput Bezier control · 1ms Win32 hook · Click-through overlay',
         },
         {
           title: 'Multi-brain and MCP bridge',

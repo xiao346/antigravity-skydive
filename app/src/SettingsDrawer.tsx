@@ -101,7 +101,6 @@ export function SettingsDrawer({
 }: SettingsDrawerProps) {
   const wakeLabelId = useId();
   const wakeHelpId = useId();
-  const captureLabelId = useId();
   const hotkeyErrorId = useId();
 
   const [isRecording, setIsRecording] = useState(false);
@@ -690,27 +689,6 @@ export function SettingsDrawer({
               )}
             </div>
           )}
-
-          <div className="setting-row">
-            <span id={captureLabelId} className="row-label">
-              截屏隐身
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={config.capture_protected}
-              aria-labelledby={captureLabelId}
-              className="switch-btn"
-              onClick={() =>
-                void onSaveConfig({
-                  ...config,
-                  capture_protected: !config.capture_protected,
-                })
-              }
-            >
-              <span className="switch-thumb" />
-            </button>
-          </div>
         </div>
 
         {formattedEngine && (
