@@ -267,6 +267,254 @@ pub const MAX_CONTINUATION_STEPS: u8 = 5;
 /// Checked in 15ms slices for 1ms-responsive abort.
 pub const CONTINUATION_RENDER_DELAY_MS: u64 = 140;
 
+/// Minimum wait (ms) after `OpenUrl` or a cold `LaunchApp` before polling foreground window title
+/// readiness so freshly opened browser tabs have time to leave `"无标题"` / `"New Tab"`.
+pub const CONTINUATION_WEB_LOAD_MIN_MS: u64 = 450;
+
+/// Maximum cap (ms) for smart web-load / cold-launch continuation wait.
+pub const CONTINUATION_WEB_LOAD_MAX_MS: u64 = 1600;
+
+/// Polling cadence (ms) for checking foreground window title readiness during web-load wait.
+pub const CONTINUATION_WEB_LOAD_POLL_MS: u64 = 60;
+
+/// Recency window (ms) during which a short follow-up nudge/refinement preserves and extends
+/// the previous `active_goal` instead of overwriting it.
+pub const ACTIVE_GOAL_FOLLOWUP_WINDOW_MS: u64 = 90_000;
+
+/// Wait strategy used by `schedule_continuation_turn` before capturing the next screen snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuationWaitMode {
+    /// Post-action settle already elapsed, or `FocusWindow` / already-running `LaunchApp`.
+    AlreadySettled,
+    /// Normal in-app continuation step (`CONTINUATION_RENDER_DELAY_MS = 140ms`).
+    Standard,
+    /// Cold `LaunchApp` or `OpenUrl`: wait >= 450ms then poll title readiness up to 1600ms.
+    WebOrColdLaunch,
+}
+
+/// Returns `true` when `title` indicates a freshly opened browser tab or window is still blank
+/// or loading (empty, `"无标题"`, `"Untitled"`, `"New Tab"`, `"新标签页"`, etc.).
+pub fn is_loading_or_placeholder_window_title(title: &str) -> bool {
+    let trimmed = title.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let first_seg = lower
+        .split(" - ")
+        .next()
+        .unwrap_or(&lower)
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}');
+
+    const PLACEHOLDERS: &[&str] = &[
+        "无标题",
+        "untitled",
+        "new tab",
+        "新标签页",
+        "about:blank",
+        "blank",
+        "loading",
+        "正在加载",
+    ];
+    PLACEHOLDERS
+        .iter()
+        .any(|p| first_seg == *p || lower == *p)
+        || first_seg.starts_with("正在加载")
+        || first_seg.starts_with("loading...")
+}
+
+/// Returns `true` when `batch` contains pointer or keyboard input actions where Skye's floating
+/// `capsule` window should become recording-safe click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`)
+/// so synthetic clicks pass straight through the orb & live captions without stealing focus.
+pub fn batch_needs_click_through(batch: &ActionBatch) -> bool {
+    batch.actions.iter().any(|act| {
+        matches!(
+            act,
+            DesktopAction::Click { .. }
+                | DesktopAction::MoveMouse { .. }
+                | DesktopAction::Drag { .. }
+                | DesktopAction::DrawPath { .. }
+                | DesktopAction::Scroll { .. }
+                | DesktopAction::TypeText { .. }
+                | DesktopAction::Hotkey { .. }
+        )
+    })
+}
+
+/// Returns `true` when an individual streamed `DesktopAction` is an interactive GUI action
+/// that should participate in post-action visual verification at `StreamStep::End`.
+pub fn action_is_stream_verifiable(act: &DesktopAction) -> bool {
+    matches!(
+        act,
+        DesktopAction::Click { .. }
+            | DesktopAction::Drag { .. }
+            | DesktopAction::TypeText { .. }
+            | DesktopAction::Hotkey { .. }
+    )
+}
+
+/// Extracts the first `Click` or `Drag` target point from a batch for dense local-patch diffing.
+pub fn extract_click_or_drag_point(batch: &ActionBatch) -> Option<ScreenPoint> {
+    for act in &batch.actions {
+        match act {
+            DesktopAction::Click { at, .. } => return Some(*at),
+            DesktopAction::Drag { to, .. } => return Some(*to),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// When an action batch finishes cleanly without any spoken model reply (`last_model_reply` is
+/// absent/empty) while the subtitle is still stuck on a transient placeholder (`"「...」…"`,
+/// `"…"`, `"正在执行：..."`, or empty), returns `Some("已完成：{intent}")` so captions never look dead.
+pub fn should_show_completion_fallback_caption(
+    last_model_reply: Option<&str>,
+    current_subtitle: &str,
+    intent: &str,
+) -> Option<String> {
+    let has_reply = last_model_reply
+        .map(str::trim)
+        .is_some_and(|r| !r.is_empty());
+    if has_reply {
+        return None;
+    }
+    let clean_intent = intent.trim();
+    if clean_intent.is_empty() {
+        return None;
+    }
+    let sub = current_subtitle.trim();
+    let is_transient = sub.is_empty()
+        || sub == "…"
+        || sub == "..."
+        || sub == "正在聆听..."
+        || sub.starts_with("正在执行：")
+        || (sub.starts_with('「') && sub.ends_with("」…"));
+    if is_transient {
+        Some(format!("已完成：{clean_intent}"))
+    } else {
+        None
+    }
+}
+
+fn is_generic_goal_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t == "继续完成用户的语音指令"
+        || t == "(语音指令)"
+        || t == "正在理解..."
+        || t == "正在聆听..."
+        || t == "…"
+        || t == "..."
+        || (t.starts_with('「') && t.ends_with("」…"))
+}
+
+fn looks_like_brand_new_launch_command(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const NEW_TASK_STARTERS_ZH: &[&str] = &[
+        "打开", "启动", "运行", "放首歌", "放一首", "播放", "听歌", "画个", "画一", "新建",
+        "关闭", "关掉", "退出", "切到", "切换到", "发微信", "发邮件", "写一", "帮我写",
+        "查天气", "查一下天气", "上b站", "去b站", "去淘宝", "去京东",
+    ];
+    if NEW_TASK_STARTERS_ZH.iter().any(|kw| text.starts_with(kw)) {
+        return true;
+    }
+    const NEW_TASK_CONTAINS_ZH: &[&str] = &[
+        "打开微信", "打开浏览器", "打开设置", "打开音乐", "打开记事本", "打开画图",
+        "打开淘宝", "打开b站", "打开抖音", "放首歌", "放一首歌", "换首歌",
+    ];
+    if NEW_TASK_CONTAINS_ZH.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    lower.starts_with("open ") || lower.starts_with("launch ") || lower.starts_with("play ")
+}
+
+fn is_short_followup_nudge(new_clean: &str) -> bool {
+    let char_count = new_clean.chars().count();
+    if char_count == 0 || char_count > 14 {
+        return false;
+    }
+    if looks_like_brand_new_launch_command(new_clean) {
+        return false;
+    }
+    const NUDGE_SIGNALS_ZH: &[&str] = &[
+        "啊", "呢", "吧", "嘛", "快", "再", "继续", "接着", "重试", "重新", "里面", "这里",
+        "这边", "不对", "不是", "错了", "点", "搜", "筛", "选", "找", "查", "按", "回车",
+        "确认", "提交", "那个", "这个", "上面", "下面", "左边", "右边",
+    ];
+    if NUDGE_SIGNALS_ZH.iter().any(|sig| new_clean.contains(sig)) {
+        return true;
+    }
+    let lower = new_clean.to_lowercase();
+    const NUDGE_SIGNALS_EN: &[&str] = &[
+        "retry", "again", "continue", "click", "here", "inside", "faster", "go on", "search",
+        "filter",
+    ];
+    NUDGE_SIGNALS_EN.iter().any(|sig| lower.contains(sig))
+}
+
+fn cap_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Preserves the original `active_goal` when the user sends a short follow-up nudge/refinement
+/// (e.g. `"在谷歌邮箱里面筛选。"` or `"筛选啊。"`) within 90 seconds of the previous goal,
+/// combining them into `"{prev_base}（补充：{new_text}）"` instead of overwriting and losing
+/// the original goal across continuation turns.
+pub fn merge_or_replace_active_goal(
+    prev_goal: Option<&str>,
+    prev_updated_ms: u64,
+    now_ms: u64,
+    new_text: &str,
+) -> String {
+    let new_clean = new_text.trim();
+    if new_clean.is_empty() {
+        return prev_goal
+            .map(str::trim)
+            .filter(|g| !is_generic_goal_placeholder(g))
+            .unwrap_or("")
+            .to_string();
+    }
+
+    let Some(prev_raw) = prev_goal
+        .map(str::trim)
+        .filter(|g| !is_generic_goal_placeholder(g))
+    else {
+        return new_clean.to_string();
+    };
+
+    let within_window = prev_updated_ms > 0
+        && now_ms >= prev_updated_ms
+        && (now_ms - prev_updated_ms) <= ACTIVE_GOAL_FOLLOWUP_WINDOW_MS;
+
+    if !within_window || !is_short_followup_nudge(new_clean) {
+        return new_clean.to_string();
+    }
+
+    // Strip any prior `（补充：...）` suffix so repeated nudges never nest unboundedly.
+    let prev_base = prev_raw
+        .split_once("（补充：")
+        .map(|(base, _)| base.trim())
+        .filter(|base| !base.is_empty())
+        .unwrap_or(prev_raw);
+
+    if prev_base == new_clean || prev_raw == new_clean {
+        return prev_raw.to_string();
+    }
+
+    let capped_base = cap_chars(prev_base, 80);
+    let combined = format!("{capped_base}（补充：{new_clean}）");
+    cap_chars(&combined, 140)
+}
+
 /// Maximum bounded post-action visual verification retries per user turn (1 crisp retry max so
 /// Skydive never gets stuck in sluggish multi-round retry loops).
 pub const MAX_VERIFY_RETRIES: u8 = 1;
@@ -1434,5 +1682,169 @@ mod tests {
             cp.local_patch.is_some(),
             "cached frame checkpoint must populate local_patch for pointer target"
         );
+    }
+
+    #[test]
+    fn merge_or_replace_active_goal_preserves_goal_on_short_nudges_and_replaces_on_new_tasks() {
+        let t0 = 1_700_000_000_000u64;
+
+        // Short refinement within 90s combines with original goal.
+        let merged1 = merge_or_replace_active_goal(
+            Some("筛选未读邮件。"),
+            t0,
+            t0 + 12_000,
+            "在谷歌邮箱里面筛选。",
+        );
+        assert_eq!(merged1, "筛选未读邮件。（补充：在谷歌邮箱里面筛选。）");
+
+        // Second terse nudge reuses prev_base cleanly without nested `（补充：...）`.
+        let merged2 =
+            merge_or_replace_active_goal(Some(&merged1), t0 + 12_000, t0 + 25_000, "筛选啊。");
+        assert_eq!(merged2, "筛选未读邮件。（补充：筛选啊。）");
+
+        // Short corrective nudges preserve original goal.
+        let merged3 = merge_or_replace_active_goal(
+            Some("筛选未读邮件。"),
+            t0,
+            t0 + 5_000,
+            "不对，点第一个",
+        );
+        assert_eq!(merged3, "筛选未读邮件。（补充：不对，点第一个）");
+
+        // Brand-new app/site launches MUST replace active_goal even within 90s & <= 14 chars!
+        assert_eq!(
+            merge_or_replace_active_goal(Some("筛选未读邮件。"), t0, t0 + 5_000, "打开微信"),
+            "打开微信"
+        );
+        assert_eq!(
+            merge_or_replace_active_goal(Some("筛选未读邮件。"), t0, t0 + 5_000, "放首歌"),
+            "放首歌"
+        );
+        assert_eq!(
+            merge_or_replace_active_goal(Some("筛选未读邮件。"), t0, t0 + 5_000, "放首歌啊"),
+            "放首歌啊"
+        );
+
+        // Expired (> 90s) goal MUST be replaced cleanly.
+        assert_eq!(
+            merge_or_replace_active_goal(
+                Some("筛选未读邮件。"),
+                t0,
+                t0 + ACTIVE_GOAL_FOLLOWUP_WINDOW_MS + 1,
+                "筛选啊。"
+            ),
+            "筛选啊。"
+        );
+
+        // Long new request (> 14 chars) MUST replace active_goal.
+        let long_req = "帮我打开记事本写一份明天早会的产品评审纪要";
+        assert_eq!(
+            merge_or_replace_active_goal(Some("筛选未读邮件。"), t0, t0 + 5_000, long_req),
+            long_req
+        );
+
+        // Unset prev_updated_ms (0) or missing prev_goal replaces cleanly.
+        assert_eq!(
+            merge_or_replace_active_goal(Some("筛选未读邮件。"), 0, t0, "筛选啊。"),
+            "筛选啊。"
+        );
+        assert_eq!(
+            merge_or_replace_active_goal(None, t0, t0 + 1_000, "筛选啊。"),
+            "筛选啊。"
+        );
+    }
+
+    #[test]
+    fn loading_or_placeholder_window_title_detects_blank_and_untitled_tabs() {
+        assert!(is_loading_or_placeholder_window_title(""));
+        assert!(is_loading_or_placeholder_window_title("   "));
+        assert!(is_loading_or_placeholder_window_title("无标题"));
+        assert!(is_loading_or_placeholder_window_title(
+            "无标题 - 个人 - Microsoft\u{200b} Edge"
+        ));
+        assert!(is_loading_or_placeholder_window_title("Untitled"));
+        assert!(is_loading_or_placeholder_window_title("Untitled - Google Chrome"));
+        assert!(is_loading_or_placeholder_window_title("New Tab"));
+        assert!(is_loading_or_placeholder_window_title("New Tab - Microsoft Edge"));
+        assert!(is_loading_or_placeholder_window_title("新标签页"));
+        assert!(is_loading_or_placeholder_window_title("新标签页 - Microsoft Edge"));
+
+        assert!(!is_loading_or_placeholder_window_title(
+            "收件箱 - user@gmail.com - Gmail - Microsoft Edge"
+        ));
+        assert!(!is_loading_or_placeholder_window_title("Gmail - Google Chrome"));
+        assert!(!is_loading_or_placeholder_window_title("微信"));
+    }
+
+    #[test]
+    fn completion_fallback_caption_fires_only_when_reply_is_empty_and_subtitle_is_transient() {
+        assert_eq!(
+            should_show_completion_fallback_caption(None, "「筛选未读邮件」…", "筛选未读邮件"),
+            Some("已完成：筛选未读邮件".into())
+        );
+        assert_eq!(
+            should_show_completion_fallback_caption(Some(""), "…", "点击搜索框"),
+            Some("已完成：点击搜索框".into())
+        );
+        assert_eq!(
+            should_show_completion_fallback_caption(Some("   "), "正在执行：打开邮件", "打开邮件"),
+            Some("已完成：打开邮件".into())
+        );
+        // When model emitted a real reply, NEVER overwrite it.
+        assert_eq!(
+            should_show_completion_fallback_caption(
+                Some("已经帮你筛选出未读邮件了。"),
+                "已经帮你筛选出未读邮件了。",
+                "筛选未读邮件"
+            ),
+            None
+        );
+        // When subtitle already holds a non-transient message (e.g. fast-path reply), preserve it.
+        assert_eq!(
+            should_show_completion_fallback_caption(None, "好，打开浏览器了。", "打开浏览器"),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_needs_click_through_and_stream_verifiable_classify_actions_cleanly() {
+        let click_batch = sample_batch(
+            vec![DesktopAction::Click {
+                at: ScreenPoint { x: 400, y: 80 },
+                button: MouseButton::Left,
+                double: false,
+            }],
+            RiskLevel::Safe,
+        );
+        assert!(batch_needs_click_through(&click_batch));
+        assert!(action_is_stream_verifiable(&click_batch.actions[0]));
+        assert_eq!(
+            extract_click_or_drag_point(&click_batch),
+            Some(ScreenPoint { x: 400, y: 80 })
+        );
+
+        let type_batch = sample_batch(
+            vec![DesktopAction::TypeText {
+                text: "is:unread".into(),
+                press_enter: true,
+            }],
+            RiskLevel::Safe,
+        );
+        assert!(batch_needs_click_through(&type_batch));
+        assert!(action_is_stream_verifiable(&type_batch.actions[0]));
+        assert_eq!(extract_click_or_drag_point(&type_batch), None);
+
+        let hotkey_batch = sample_batch(
+            vec![DesktopAction::Hotkey {
+                keys: vec!["Ctrl".into(), "F".into()],
+            }],
+            RiskLevel::Safe,
+        );
+        assert!(batch_needs_click_through(&hotkey_batch));
+        assert!(action_is_stream_verifiable(&hotkey_batch.actions[0]));
+
+        let wait_batch = sample_batch(vec![DesktopAction::Wait { ms: 50 }], RiskLevel::Safe);
+        assert!(!batch_needs_click_through(&wait_batch));
+        assert!(!action_is_stream_verifiable(&wait_batch.actions[0]));
     }
 }

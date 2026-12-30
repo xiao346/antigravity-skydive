@@ -4,7 +4,130 @@
 //! when live Skydive reply captions bloom or resize ("make text super big!") directly
 //! beneath the orb, the orb stays rock-solid at the exact same screen pixel.
 
-use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+
+/// Reference count for nested/overlapping `CapsuleClickThroughGuard` instances so the
+/// capsule window returns to interactive mode only when the final active guard drops.
+static CAPSULE_CLICK_THROUGH_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn compute_click_through_ex_style(
+    current: isize,
+    enabled: bool,
+    transparent_bit: isize,
+    noactivate_bit: isize,
+) -> isize {
+    let mask = transparent_bit | noactivate_bit;
+    if enabled {
+        current | mask
+    } else {
+        current & !mask
+    }
+}
+
+/// Toggle recording-safe click-through on Skye's floating `capsule` window during AI actions.
+///
+/// Uses Win32 `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + `SetWindowPos(..., SWP_FRAMECHANGED)`
+/// and `set_ignore_cursor_events(enabled)` so synthetic AI clicks pass straight through the
+/// orb & live captions onto underlying apps (e.g. Edge tabs, address bar, Gmail search bar)
+/// without stealing focus.
+///
+/// Recording guarantee: NEVER hides the window, NEVER modifies opacity, and NEVER enables
+/// `set_content_protected(true)` — screen recorders see the orb and captions 100% solid
+/// with zero flicker.
+#[cfg(windows)]
+pub fn set_capsule_click_through(win: &WebviewWindow, enabled: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
+    };
+
+    let _ = win.set_ignore_cursor_events(enabled);
+
+    unsafe {
+        if let Ok(hwnd_raw) = win.hwnd() {
+            let hwnd = HWND(hwnd_raw.0);
+            if !hwnd.0.is_null() {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let desired = compute_click_through_ex_style(
+                    ex,
+                    enabled,
+                    WS_EX_TRANSPARENT.0 as isize,
+                    WS_EX_NOACTIVATE.0 as isize,
+                );
+                if desired != ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_capsule_click_through(win: &WebviewWindow, enabled: bool) {
+    let _ = win.set_ignore_cursor_events(enabled);
+}
+
+/// RAII guard that enables recording-safe click-through on the `capsule` window on creation
+/// and guarantees restoration on drop (including early returns, aborts, errors, or panics).
+pub struct CapsuleClickThroughGuard {
+    win: Option<WebviewWindow>,
+}
+
+fn enter_click_through_depth(depth: &AtomicUsize) -> bool {
+    depth.fetch_add(1, Ordering::SeqCst) == 0
+}
+
+fn exit_click_through_depth(depth: &AtomicUsize) -> bool {
+    let mut cur = depth.load(Ordering::SeqCst);
+    while cur > 0 {
+        match depth.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return cur == 1,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+impl CapsuleClickThroughGuard {
+    /// Enter click-through mode for a specific `WebviewWindow`.
+    pub fn new(win: WebviewWindow) -> Self {
+        if enter_click_through_depth(&CAPSULE_CLICK_THROUGH_DEPTH) {
+            set_capsule_click_through(&win, true);
+        }
+        Self { win: Some(win) }
+    }
+
+    /// Enter click-through mode for the app's `"capsule"` window (safe no-op if absent).
+    pub fn for_app(app: &AppHandle) -> Self {
+        match app.get_webview_window("capsule") {
+            Some(win) => Self::new(win),
+            None => Self { win: None },
+        }
+    }
+}
+
+impl Drop for CapsuleClickThroughGuard {
+    fn drop(&mut self) {
+        if let Some(win) = self.win.take() {
+            if exit_click_through_depth(&CAPSULE_CLICK_THROUGH_DEPTH) {
+                set_capsule_click_through(&win, false);
+            }
+        }
+    }
+}
 
 fn apply_atomic_window_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     #[cfg(windows)]
@@ -420,5 +543,66 @@ unsafe fn bring_hwnd_to_foreground(hwnd: windows::Win32::Foundation::HWND) {
     }
     if attached_fg {
         let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_through_ex_style_toggles_transparent_and_noactivate_preserving_other_bits() {
+        const LAYERED: isize = 0x0008_0000;
+        const TOPMOST: isize = 0x0000_0008;
+        const TRANSPARENT: isize = 0x0000_0020;
+        const NOACTIVATE: isize = 0x0800_0000;
+
+        let base = LAYERED | TOPMOST;
+        let enabled = compute_click_through_ex_style(base, true, TRANSPARENT, NOACTIVATE);
+        assert_eq!(enabled, base | TRANSPARENT | NOACTIVATE);
+
+        // Idempotent when enabled twice.
+        let enabled_again = compute_click_through_ex_style(enabled, true, TRANSPARENT, NOACTIVATE);
+        assert_eq!(enabled_again, enabled);
+
+        // Disabling restores exact original bits without disturbing WS_EX_LAYERED / WS_EX_TOPMOST.
+        let disabled = compute_click_through_ex_style(enabled, false, TRANSPARENT, NOACTIVATE);
+        assert_eq!(disabled, base);
+    }
+
+    #[test]
+    fn click_through_depth_handles_nested_guards_and_restores_on_panic() {
+        let depth = AtomicUsize::new(0);
+        // Outer enter activates click-through (0 -> 1).
+        assert!(enter_click_through_depth(&depth));
+        // Nested enter stays active without redundant Win32 toggle (1 -> 2).
+        assert!(!enter_click_through_depth(&depth));
+        assert_eq!(depth.load(Ordering::SeqCst), 2);
+
+        // Simulate panic unwinding an inner guard: first drop (2 -> 1) does NOT disable yet.
+        struct TestGuard<'a>(&'a AtomicUsize, &'a std::sync::atomic::AtomicBool);
+        impl Drop for TestGuard<'_> {
+            fn drop(&mut self) {
+                if exit_click_through_depth(self.0) {
+                    self.1.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let restored = std::sync::atomic::AtomicBool::new(false);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = TestGuard(&depth, &restored);
+            panic!("simulated action error");
+        }));
+        assert!(res.is_err());
+        assert_eq!(depth.load(Ordering::SeqCst), 1);
+        assert!(!restored.load(Ordering::SeqCst));
+
+        // Final exit (1 -> 0) guarantees restoration.
+        assert!(exit_click_through_depth(&depth));
+        assert_eq!(depth.load(Ordering::SeqCst), 0);
+        // Extra exit at 0 is a safe no-op without underflow.
+        assert!(!exit_click_through_depth(&depth));
+        assert_eq!(depth.load(Ordering::SeqCst), 0);
     }
 }
