@@ -14,16 +14,17 @@
 use crate::display::foreground_window_meta;
 use crate::VisionError;
 use skydive_protocol::{ScreenRect, UiElementNode};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Tuning limits for UI Automation foreground tree extraction.
 #[derive(Debug, Clone)]
 pub struct UiaExtractionConfig {
-    /// Hard wall-clock timeout in milliseconds (default: 80ms).
+    /// Hard wall-clock timeout in milliseconds (default: 140ms).
     pub timeout_ms: u64,
-    /// Maximum BFS tree depth from foreground window root (default: 10).
+    /// Maximum BFS tree depth from foreground window root (default: 16).
     pub max_depth: usize,
-    /// Maximum total UIA nodes visited before cutting off (default: 350).
+    /// Maximum total UIA nodes visited before cutting off (default: 650).
     pub max_nodes_visited: usize,
     /// Maximum interactive elements returned with SoM IDs (default: 80).
     pub max_elements: usize,
@@ -34,11 +35,128 @@ pub struct UiaExtractionConfig {
 impl Default for UiaExtractionConfig {
     fn default() -> Self {
         Self {
-            timeout_ms: 80,
-            max_depth: 10,
-            max_nodes_visited: 350,
+            timeout_ms: 140,
+            max_depth: 16,
+            max_nodes_visited: 650,
             max_elements: 80,
             max_children_per_node: 60,
+        }
+    }
+}
+
+/// Dual-lane BFS scheduler that gives web/Electron `Document` subtrees priority and reserved
+/// visit/element quota so multi-tab browser chrome (e.g. 8+ Edge tabs + toolbar buttons)
+/// never starves inner web page controls like Gmail's search bar and buttons.
+///
+/// When no `Document` node exists (native Win32/Qt apps), the chrome lane receives 100% of
+/// the budget in standard FIFO BFS order.
+#[derive(Debug)]
+pub(crate) struct DualLaneBfsQueue<T> {
+    chrome: VecDeque<(T, usize)>,
+    doc: VecDeque<(T, usize)>,
+    doc_streak: usize,
+    chrome_visited: usize,
+    doc_visited: usize,
+    chrome_collected: usize,
+    doc_collected: usize,
+    max_visited: usize,
+    collect_cap: usize,
+}
+
+impl<T> DualLaneBfsQueue<T> {
+    pub(crate) fn new(max_visited: usize, collect_cap: usize) -> Self {
+        Self {
+            chrome: VecDeque::with_capacity(128),
+            doc: VecDeque::with_capacity(128),
+            doc_streak: 0,
+            chrome_visited: 0,
+            doc_visited: 0,
+            chrome_collected: 0,
+            doc_collected: 0,
+            max_visited,
+            collect_cap,
+        }
+    }
+
+    pub(crate) fn push(&mut self, item: T, depth: usize, in_document: bool) {
+        if in_document {
+            self.doc.push_back((item, depth));
+        } else {
+            self.chrome.push_back((item, depth));
+        }
+    }
+
+    pub(crate) fn record_visit(&mut self, in_document: bool) {
+        if in_document {
+            self.doc_visited += 1;
+        } else {
+            self.chrome_visited += 1;
+        }
+    }
+
+    pub(crate) fn record_collect(&mut self, in_document: bool) {
+        if in_document {
+            self.doc_collected += 1;
+        } else {
+            self.chrome_collected += 1;
+        }
+    }
+
+    pub(crate) fn total_visited(&self) -> usize {
+        self.chrome_visited + self.doc_visited
+    }
+
+    pub(crate) fn total_collected(&self) -> usize {
+        self.chrome_collected + self.doc_collected
+    }
+
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.total_visited() >= self.max_visited || self.total_collected() >= self.collect_cap
+    }
+
+    pub(crate) fn pop_next(&mut self) -> Option<(T, usize, bool)> {
+        if self.budget_exhausted() {
+            return None;
+        }
+        match (!self.doc.is_empty(), !self.chrome.is_empty()) {
+            (true, true) => {
+                // Reserve >=55% of budget for in-Document nodes when Document work is pending,
+                // while still allowing browser chrome (tabs/address bar) up to 45% (and up to
+                // 25% guaranteed even if a giant Document arrives first).
+                let chrome_visit_soft_cap = (self.max_visited * 45) / 100;
+                let chrome_collect_soft_cap = (self.collect_cap * 45) / 100;
+                let doc_visit_soft_cap = (self.max_visited * 75) / 100;
+                let doc_collect_soft_cap = (self.collect_cap * 75) / 100;
+
+                let pick_doc = if self.chrome_visited >= chrome_visit_soft_cap
+                    || self.chrome_collected >= chrome_collect_soft_cap
+                {
+                    true
+                } else if self.doc_visited >= doc_visit_soft_cap
+                    || self.doc_collected >= doc_collect_soft_cap
+                {
+                    false
+                } else {
+                    self.doc_streak < 3
+                };
+
+                if pick_doc {
+                    self.doc_streak += 1;
+                    self.doc.pop_front().map(|(n, d)| (n, d, true))
+                } else {
+                    self.doc_streak = 0;
+                    self.chrome.pop_front().map(|(n, d)| (n, d, false))
+                }
+            }
+            (true, false) => {
+                self.doc_streak += 1;
+                self.doc.pop_front().map(|(n, d)| (n, d, true))
+            }
+            (false, true) => {
+                self.doc_streak = 0;
+                self.chrome.pop_front().map(|(n, d)| (n, d, false))
+            }
+            (false, false) => None,
         }
     }
 }
@@ -199,7 +317,6 @@ mod imp {
         UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
         UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
     };
-    use std::collections::VecDeque;
 
     /// Limit stuck orphan threads if an external Win32 app permanently deadlocks UIA COM.
     static INFLIGHT_UIA_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -481,25 +598,25 @@ mod imp {
             },
         };
 
-        let max_depth = job.config.max_depth.clamp(3, 12);
-        let max_visited = job.config.max_nodes_visited.clamp(80, 350);
-        let max_children = job.config.max_children_per_node.clamp(12, 80);
+        let max_depth = job.config.max_depth.clamp(3, 24);
+        let max_visited = job.config.max_nodes_visited.clamp(80, 1200);
+        let max_children = job.config.max_children_per_node.clamp(12, 100);
         let collect_cap = job.config.max_elements.saturating_mul(2).max(80);
 
-        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::with_capacity(128);
-        queue.push_back((root, 0));
+        let root_is_doc = unsafe {
+            root.CachedControlType()
+                .ok()
+                .is_some_and(|ct| ct == UIA_DocumentControlTypeId)
+        };
+        let mut queue: DualLaneBfsQueue<IUIAutomationElement> =
+            DualLaneBfsQueue::new(max_visited, collect_cap);
+        queue.push(root, 0, root_is_doc);
 
-        let mut visited = 0usize;
-        let mut collected = 0usize;
         let mut truncated = false;
         let mut batch: Vec<RawUiCandidate> = Vec::with_capacity(16);
 
-        while let Some((node, depth)) = queue.pop_front() {
-            if job.cancel.load(Ordering::Relaxed)
-                || Instant::now() >= soft_deadline
-                || visited >= max_visited
-                || collected >= collect_cap
-            {
+        while let Some((node, depth, in_doc)) = queue.pop_next() {
+            if job.cancel.load(Ordering::Relaxed) || Instant::now() >= soft_deadline {
                 truncated = true;
                 break;
             }
@@ -513,14 +630,21 @@ mod imp {
             while let Some(child) = child_opt {
                 if job.cancel.load(Ordering::Relaxed)
                     || Instant::now() >= soft_deadline
-                    || visited >= max_visited
-                    || collected >= collect_cap
+                    || queue.budget_exhausted()
                 {
                     truncated = true;
                     break;
                 }
 
-                visited += 1;
+                let child_is_doc = in_doc
+                    || unsafe {
+                        child
+                            .CachedControlType()
+                            .ok()
+                            .is_some_and(|ct| ct == UIA_DocumentControlTypeId)
+                    };
+
+                queue.record_visit(child_is_doc);
                 sib_count += 1;
 
                 let is_offscreen = unsafe {
@@ -533,7 +657,7 @@ mod imp {
                 if !is_offscreen {
                     if let Some(cand) = read_cached_candidate(&child) {
                         batch.push(cand);
-                        collected += 1;
+                        queue.record_collect(child_is_doc);
                         if batch.len() >= 8 {
                             if let Ok(mut guard) = job.partial.lock() {
                                 guard.append(&mut batch);
@@ -546,10 +670,10 @@ mod imp {
                         let rc_ok = unsafe { child.CachedBoundingRectangle() }
                             .map(|rc| (rc.right - rc.left) >= 4 && (rc.bottom - rc.top) >= 4)
                             .unwrap_or(true);
-                        rc_ok || depth < 2
+                        rc_ok || depth < 2 || child_is_doc
                     };
                     if should_descend {
-                        queue.push_back((child.clone(), depth + 1));
+                        queue.push(child.clone(), depth + 1, child_is_doc);
                     }
                 }
 
@@ -561,6 +685,9 @@ mod imp {
                 child_opt =
                     unsafe { walker.GetNextSiblingElementBuildCache(&child, cache_req) }.ok();
             }
+        }
+        if queue.budget_exhausted() {
+            truncated = true;
         }
 
         if !batch.is_empty() {

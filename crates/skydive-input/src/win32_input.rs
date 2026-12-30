@@ -110,6 +110,119 @@ pub(crate) fn adaptive_glide_duration_ms(
     scaled.min(max_ms.max(20))
 }
 
+/// Abort-checked 1ms-resolution sleep helper used across pointer flight,
+/// pre-TypeText focus settle waits, and paste-to-Enter delays.
+pub(crate) fn sleep_abortable_1ms(
+    dur: Duration,
+    controller: &SafetyController,
+    abort_msg: &str,
+) -> Result<(), InputError> {
+    let deadline = std::time::Instant::now() + dur;
+    loop {
+        if controller.is_aborted() {
+            return Err(InputError::Aborted(abort_msg.into()));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+/// Delay (ms) after `Ctrl+V` before pressing `VK_RETURN` when `press_enter == true`
+/// so Chromium/Electron/WeChat finishes reading the pasted clipboard content before submit.
+pub(crate) const PASTE_TO_ENTER_DELAY_MS: u64 = 115;
+
+/// Delay (ms) before asynchronously restoring the user's previous clipboard text
+/// (strictly greater than `PASTE_TO_ENTER_DELAY_MS` so paste + submit never races restore).
+pub(crate) const CLIPBOARD_RESTORE_DELAY_MS: u64 = 180;
+
+/// Parse a logical key name or single punctuation/alphanumeric symbol into a Win32 virtual key code.
+pub(crate) fn parse_vk_code(key: &str) -> Option<u16> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some(0x11),
+        "shift" => Some(0x10),
+        "alt" => Some(0x12),
+        "enter" | "return" => Some(0x0D),
+        "esc" | "escape" => Some(0x1B),
+        "tab" => Some(0x09),
+        "space" => Some(0x20),
+        "backspace" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "capslock" | "caps_lock" | "caps" => Some(0x14),
+        "printscreen" | "print_screen" | "prtsc" | "prtscr" | "snapshot" => Some(0x2C),
+        "win" | "lwin" | "meta" | "super" => Some(0x5B),
+        "rwin" => Some(0x5C),
+        "left" | "arrowleft" => Some(0x25),
+        "up" | "arrowup" => Some(0x26),
+        "right" | "arrowright" => Some(0x27),
+        "down" | "arrowdown" => Some(0x28),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        "plus" | "+" | "equal" | "equals" | "=" => Some(0xBB),
+        "minus" | "-" => Some(0xBD),
+        "/" | "slash" | "forwardslash" => Some(0xBF),
+        "." | "period" | "dot" => Some(0xBE),
+        "," | "comma" => Some(0xBC),
+        ";" | "semicolon" => Some(0xBA),
+        "'" | "quote" | "apostrophe" => Some(0xDE),
+        "[" | "lbracket" | "leftbracket" => Some(0xDB),
+        "]" | "rbracket" | "rightbracket" => Some(0xDD),
+        "\\" | "backslash" => Some(0xDC),
+        "`" | "backtick" | "grave" => Some(0xC0),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() {
+                Some(b as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a hotkey sequence into Win32 virtual key codes.
+/// Returns `Ok(vec![])` only when `keys` itself is empty; returns `Err(InputError::Win32(_))`
+/// if any key token cannot be parsed so unsupported shortcuts never silently succeed.
+pub(crate) fn resolve_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, InputError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for key in keys {
+        match parse_vk_code(key) {
+            Some(vk) => vks.push(vk),
+            None => {
+                return Err(InputError::Win32(format!(
+                    "无法识别的快捷键按键: {key:?}"
+                )));
+            }
+        }
+    }
+    if vks.is_empty() {
+        return Err(InputError::Win32("快捷键按键列表为空".into()));
+    }
+    Ok(vks)
+}
+
 /// Fallback plain-Chinese message when `SendInput` returns `0` without a more specific foreground notice.
 pub(crate) const FALLBACK_PROTECTED_INPUT_MESSAGE: &str =
     "当前窗口受系统安全限制，无法自动操作，请手动完成";
@@ -1230,7 +1343,7 @@ mod imp {
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_CONTROL, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_SHIFT, VK_V, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
+        VK_MEDIA_PREV_TRACK, VK_RETURN, VK_V, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
         VK_VOLUME_UP,
     };
     use windows::Win32::UI::Shell::{
@@ -1448,25 +1561,6 @@ mod imp {
         hold.release()?;
         on_cursor(to.x as f64, to.y as f64, false);
         Ok(())
-    }
-
-    fn sleep_abortable_1ms(
-        dur: Duration,
-        controller: &SafetyController,
-        abort_msg: &str,
-    ) -> Result<(), InputError> {
-        let deadline = std::time::Instant::now() + dur;
-        loop {
-            if controller.is_aborted() {
-                return Err(InputError::Aborted(abort_msg.into()));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Ok(());
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(remaining.min(Duration::from_millis(1)));
-        }
     }
 
     /// Smoothly draw a continuous polyline stroke (~120Hz interpolation) while holding `button`,
@@ -1702,12 +1796,12 @@ mod imp {
         ]);
         LAST_PASTE_MS.store(now_ms(), Ordering::Release);
 
-        // Restore the user's original clipboard asynchronously after 130ms so Chromium/Electron/
-        // QQMusic still receive the full 130ms lossless paste window WITHOUT blocking this step!
+        // Restore the user's original clipboard asynchronously after 180ms so Chromium/Electron/
+        // WeChat still receive the full lossless paste + Enter submit window WITHOUT blocking!
         if let Some(prev) = previous {
             let pasted = text.to_string();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(130));
+                std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
                 if CLIPBOARD_PASTE_GEN.load(Ordering::Acquire) != gen {
                     return;
                 }
@@ -1721,61 +1815,21 @@ mod imp {
 
         paste_res?;
 
-        if press_enter && !controller.is_aborted() {
-            std::thread::sleep(Duration::from_millis(24));
+        if press_enter {
+            sleep_abortable_1ms(
+                Duration::from_millis(PASTE_TO_ENTER_DELAY_MS),
+                controller,
+                "回车提交前收到急停信号",
+            )?;
             send_inputs(&[key_input(VK_RETURN, false), key_input(VK_RETURN, true)])?;
         }
         Ok(())
     }
 
-    fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => Some(VK_CONTROL),
-            "shift" => Some(VK_SHIFT),
-            "alt" => Some(VK_MENU),
-            "enter" | "return" => Some(VK_RETURN),
-            "esc" | "escape" => Some(VIRTUAL_KEY(0x1B)),
-            "tab" => Some(VIRTUAL_KEY(0x09)),
-            "space" => Some(VIRTUAL_KEY(0x20)),
-            "backspace" => Some(VIRTUAL_KEY(0x08)),
-            "delete" | "del" => Some(VIRTUAL_KEY(0x2E)),
-            "win" | "lwin" | "meta" | "super" => Some(VIRTUAL_KEY(0x5B)),
-            "rwin" => Some(VIRTUAL_KEY(0x5C)),
-            "left" | "arrowleft" => Some(VIRTUAL_KEY(0x25)),
-            "up" | "arrowup" => Some(VIRTUAL_KEY(0x26)),
-            "right" | "arrowright" => Some(VIRTUAL_KEY(0x27)),
-            "down" | "arrowdown" => Some(VIRTUAL_KEY(0x28)),
-            "home" => Some(VIRTUAL_KEY(0x24)),
-            "end" => Some(VIRTUAL_KEY(0x23)),
-            "pageup" | "pgup" => Some(VIRTUAL_KEY(0x21)),
-            "pagedown" | "pgdn" => Some(VIRTUAL_KEY(0x22)),
-            "f1" => Some(VIRTUAL_KEY(0x70)),
-            "f2" => Some(VIRTUAL_KEY(0x71)),
-            "f3" => Some(VIRTUAL_KEY(0x72)),
-            "f4" => Some(VIRTUAL_KEY(0x73)),
-            "f5" => Some(VIRTUAL_KEY(0x74)),
-            "f6" => Some(VIRTUAL_KEY(0x75)),
-            "f7" => Some(VIRTUAL_KEY(0x76)),
-            "f8" => Some(VIRTUAL_KEY(0x77)),
-            "f9" => Some(VIRTUAL_KEY(0x78)),
-            "f10" => Some(VIRTUAL_KEY(0x79)),
-            "f11" => Some(VIRTUAL_KEY(0x7A)),
-            "f12" => Some(VIRTUAL_KEY(0x7B)),
-            "plus" | "+" | "equal" | "equals" | "=" => Some(VIRTUAL_KEY(0xBB)),
-            "minus" | "-" => Some(VIRTUAL_KEY(0xBD)),
-            s if s.len() == 1 => {
-                let b = s.as_bytes()[0].to_ascii_uppercase();
-                if b.is_ascii_alphanumeric() {
-                    Some(VIRTUAL_KEY(b as u16))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     pub fn send_hotkey(keys: &[String]) -> Result<(), InputError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         if keys.len() == 1 {
             let k = keys[0].trim().to_lowercase();
             let sw = match k.as_str() {
@@ -1794,10 +1848,10 @@ mod imp {
                 return Ok(());
             }
         }
-        let vks: Vec<VIRTUAL_KEY> = keys.iter().filter_map(|k| parse_vk(k)).collect();
-        if vks.is_empty() {
-            return Ok(());
-        }
+        let vks: Vec<VIRTUAL_KEY> = resolve_hotkey_vks(keys)?
+            .into_iter()
+            .map(VIRTUAL_KEY)
+            .collect();
         let mut seq = Vec::with_capacity(vks.len() * 2);
         for &vk in &vks {
             seq.push(key_input(vk, false));
@@ -2773,7 +2827,28 @@ mod imp {
     ) -> Result<(), InputError> {
         Ok(())
     }
-    pub fn send_hotkey(_keys: &[String]) -> Result<(), InputError> {
+    pub fn send_hotkey(keys: &[String]) -> Result<(), InputError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            let k = keys[0].trim().to_lowercase();
+            if matches!(
+                k.as_str(),
+                "windowminimize"
+                    | "window_minimize"
+                    | "minimize_window"
+                    | "windowmaximize"
+                    | "window_maximize"
+                    | "maximize_window"
+                    | "windowrestore"
+                    | "window_restore"
+                    | "restore_window"
+            ) {
+                return Ok(());
+            }
+        }
+        let _ = resolve_hotkey_vks(keys)?;
         Ok(())
     }
     pub fn is_self_elevated() -> bool {
