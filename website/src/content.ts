@@ -10,8 +10,8 @@ export type OrbDemoState =
 export const RELEASE_INFO = {
   version: '1.0.0',
   installerName: 'Skye_1.0.0_x64-setup.exe',
-  installerSize: '4.63 MB',
-  sha256: 'bbab66abee9d5789f880007c253d3d87c1418c2d66e5ca8d9b63fd3fa779c790',
+  installerSize: '4.67 MB',
+  sha256: 'e5959f81a6451aabbbac57b2c725e1c3efa06362f5ffbc105be3d2fa09ae013e',
   downloadUrl:
     'https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe',
   releasesUrl: 'https://github.com/xiao346/skye/releases/latest',
@@ -356,7 +356,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: '反重力用户零密钥直连（31 ms 热会话复用）；DeepSeek 用户填入 API Key 即可开箱语音控电脑。',
             },
             {
-              metric: '4.63 MB 一键安装 · 核显低功耗',
+              metric: '4.67 MB 一键安装 · 核显低功耗',
               detail: '原生 Rust 极小体积，双显卡笔记本锁定核显驱动无框光球，待机自动降帧不醒独显。',
             },
             {
@@ -762,7 +762,7 @@ export const COPY: Record<Lang, CopyBundle> = {
               detail: 'Zero-key 31 ms warm sessions for Antigravity, or paste a DeepSeek API key in Settings with no CLI required.',
             },
             {
-              metric: '4.63 MB installer · Low-power iGPU',
+              metric: '4.67 MB installer · Low-power iGPU',
               detail: 'Lightweight native Rust core with adaptive orb frame pacing that keeps discrete GPUs asleep.',
             },
             {

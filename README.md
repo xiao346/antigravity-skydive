@@ -17,7 +17,7 @@
 **English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
 
 <p>
-  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.63 MB)</strong></a>
+  <a href="https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe"><strong>Download Windows Installer (4.67 MB)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://getskye.pages.dev"><strong>Official Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 ---
 
-**Skye (凌空)** is a native open-source **Skydive alternative for Windows**, supporting **Antigravity**, **DeepSeek**, and more out of the box. Engineered in native Rust + Tauri v2 from the ground up, it packs 50–115 ms local voice wake, streaming multi-app desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms physical emergency stop into a **4.63 MB** zero-UAC installer.
+**Skye (凌空)** is a native open-source **Skydive alternative for Windows**, supporting **Antigravity**, **DeepSeek**, and more out of the box. Engineered in native Rust + Tauri v2 from the ground up, it packs 50–115 ms local voice wake, streaming multi-app desktop execution, warm brain sessions, a borderless WebGL2 liquid-silk orb, and 1ms physical emergency stop into a **4.67 MB** zero-UAC installer.
 
 ## Real Skydive-Grade Desktop Control
 
@@ -60,7 +60,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 | **Silky Motion & Warm Engine** | **`1.5 ms`** Windows timing · **`31 ms`** warm recycling | Scoped Win32 `timeBeginPeriod(1)` turns choppy 15ms timer ticks into fluid Bezier cursor motion; in-process warm `agy acp` session rotation every 8 visual turns eliminates 10-second cold respawn stalls. |
 | **Human-First Safety** | **`~1 ms`** physical stop · **Local risk gate** | Nudging the mouse or double-tapping `Esc` halts everything at the Win32 hook layer in ~1ms; financial, destructive, account, and security actions pause behind a mandatory local confirmation card. |
 | **Dual Brain Ready** | **Supports Antigravity & DeepSeek** | Zero-API-key auto-connect for Antigravity users, or switch straight to **DeepSeek (`deepseek-flash`)** in Settings with your own key — no Antigravity required. |
-| **Featherweight Native Footprint** | **`4.63 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
+| **Featherweight Native Footprint** | **`4.67 MB`** installer · **Low-power iGPU orb** | Pinned to integrated graphics with adaptive frame pacing (`60 / 30 / 18 FPS`) so hybrid-GPU laptops never wake the discrete GPU during idle standby. |
 
 ---
 
@@ -68,7 +68,7 @@ Skye is not a chat sidebar — it reads live Windows apps and operates your PC l
 
 Skye installs per-user with **no Administrator UAC prompt** and works out of the box for both **Antigravity** and **DeepSeek** users.
 
-1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.63 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest).
+1. **Download** — grab [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) (`4.67 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/xiao346/skye/releases/latest).
 2. **Double-click to install** — bundles `Skye.exe`, `skydive-mcp.exe`, and the Antigravity plugin automatically, and provisions the offline SenseVoice-Small INT8 voice model in the background without blocking startup.
 3. **Pick your brain and go**:
    - **Antigravity Users (Zero API Key)**: Auto-discovers your local `agy` CLI across `PATH`, standard Windows directories, and the Windows Registry — ready immediately once signed in.
@@ -81,7 +81,7 @@ Skye installs per-user with **no Administrator UAC prompt** and works out of the
 
 | Artifact | Platform | Install Mode | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.63 MB` (`4,627,142` bytes) | `bbab66abee9d5789f880007c253d3d87c1418c2d66e5ca8d9b63fd3fa779c790` |
+| [`Skye_1.0.0_x64-setup.exe`](https://github.com/xiao346/skye/releases/download/v1.0.0/Skye_1.0.0_x64-setup.exe) | Windows 10 / 11 (x64) | Per-user NSIS (no UAC) | `4.67 MB` (`4,665,586` bytes) | `e5959f81a6451aabbbac57b2c725e1c3efa06362f5ffbc105be3d2fa09ae013e` |
 
 ---
 
