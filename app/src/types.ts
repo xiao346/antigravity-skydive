@@ -125,6 +125,7 @@ export interface SkydiveConfig {
   wake_word_enabled: boolean;
   wake_word: string;
   wake_followup_secs: number;
+  preferred_input_device?: string | null;
 }
 
 export interface DangerConfirmationRequest {
@@ -157,6 +158,7 @@ export interface RuntimeSnapshot {
   wake_window_remaining_secs: number;
   foreground_protection?: ForegroundProtectionNotice | null;
   asr_engine: string;
+  active_input_device?: string | null;
 }
 
 export interface CaptionDeltaPayload {

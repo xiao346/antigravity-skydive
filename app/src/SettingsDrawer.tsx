@@ -39,6 +39,7 @@ const PURE_PREFIX_MODIFIER_CODES = new Set([
 interface SettingsDrawerProps {
   config: SkydiveConfig;
   asrEngine?: string;
+  activeInputDevice?: string | null;
   onSaveConfig: (nextCfg: SkydiveConfig) => Promise<void>;
   onHotkeySaved: (
     savedHotkey: PttHotkeySpec,
@@ -92,6 +93,7 @@ function parseSavedHotkeyResult(
 export function SettingsDrawer({
   config,
   asrEngine,
+  activeInputDevice,
   onSaveConfig,
   onHotkeySaved,
   onResetConversation,
@@ -102,11 +104,14 @@ export function SettingsDrawer({
   const wakeLabelId = useId();
   const wakeHelpId = useId();
   const hotkeyErrorId = useId();
+  const micSelectId = useId();
 
   const [isRecording, setIsRecording] = useState(false);
   const [recordingHint, setRecordingHint] = useState<string>('');
   const [hotkeyError, setHotkeyError] = useState<string>('');
   const [savingHotkey, setSavingHotkey] = useState(false);
+  const [inputDevices, setInputDevices] = useState<string[]>([]);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
 
   const recordingBackendActiveRef = useRef(false);
   const pendingRightCtrlRef = useRef(false);
@@ -120,10 +125,59 @@ export function SettingsDrawer({
   const followupSecs = config.wake_followup_secs || 15;
   const formattedEngine = formatVoiceEngineStatus(asrEngine);
 
+  const preferredDevice = config.preferred_input_device ?? '';
+  const isAutoDevice = preferredDevice.trim().length === 0;
+  const selectDeviceValue = isAutoDevice ? '' : preferredDevice;
+  const liveInputDevice = activeInputDevice?.trim() || '';
+  const isPreferredInList = !isAutoDevice && inputDevices.includes(preferredDevice);
+  const showFallbackPreferredOption = !isAutoDevice && !isPreferredInList;
+  const isPreferredDisconnected = showFallbackPreferredOption && devicesLoaded;
+
+  const autoOptionLabel =
+    isAutoDevice && liveInputDevice
+      ? `自动（当前：${liveInputDevice}）`
+      : '自动（跟随系统）';
+
+  const micSelectTitle = isAutoDevice
+    ? liveInputDevice
+      ? `自动跟随系统默认麦克风（当前：${liveInputDevice}）`
+      : '自动跟随系统默认麦克风'
+    : isPreferredDisconnected
+      ? liveInputDevice
+        ? `${preferredDevice}（未连接，当前临时使用：${liveInputDevice}）`
+        : `${preferredDevice}（未连接）`
+      : liveInputDevice && liveInputDevice !== preferredDevice
+        ? `已选择：${preferredDevice}（当前生效：${liveInputDevice}）`
+        : `当前麦克风：${preferredDevice}`;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+
+  // Fetch available input devices once when the settings drawer opens (zero background polling).
+  useEffect(() => {
+    let cancelled = false;
+    invoke<string[]>('list_input_devices')
+      .then((devices) => {
+        if (cancelled) return;
+        const unique = Array.from(
+          new Set(
+            (Array.isArray(devices) ? devices : []).filter(
+              (d): d is string => typeof d === 'string' && d.trim().length > 0,
+            ),
+          ),
+        );
+        setInputDevices(unique);
+        setDevicesLoaded(true);
+      })
+      .catch(() => {
+        // Keep graceful fallback (auto + any saved preferred device) if backend query fails.
+      });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -689,6 +743,39 @@ export function SettingsDrawer({
               )}
             </div>
           )}
+
+          {/* Microphone Input Device Selector (defaults to auto-following system default) */}
+          <div className="setting-row">
+            <label htmlFor={micSelectId} className="row-label">
+              麦克风
+            </label>
+            <select
+              id={micSelectId}
+              name="preferred_input_device"
+              className="row-select"
+              value={selectDeviceValue}
+              title={micSelectTitle}
+              onChange={(e) => {
+                const val = e.target.value;
+                void onSaveConfig({
+                  ...config,
+                  preferred_input_device: val || null,
+                });
+              }}
+            >
+              <option value="">{autoOptionLabel}</option>
+              {showFallbackPreferredOption && (
+                <option value={preferredDevice}>
+                  {isPreferredDisconnected ? `${preferredDevice}（未连接）` : preferredDevice}
+                </option>
+              )}
+              {inputDevices.map((deviceName) => (
+                <option key={deviceName} value={deviceName}>
+                  {deviceName}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {formattedEngine && (
