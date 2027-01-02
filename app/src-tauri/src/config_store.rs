@@ -63,6 +63,14 @@ fn migrate_legacy_fast_model(cfg: &mut SkydiveConfig) -> bool {
     }
 }
 
+/// Normalizes an optional preferred microphone device name by trimming whitespace and
+/// converting empty/whitespace-only strings to `None` (auto-follow system default mic).
+pub fn normalize_preferred_input_device(preferred: Option<String>) -> Option<String> {
+    preferred
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Sanitize v2.3 Push-to-Talk hotkey and wake-word settings so corrupted or forbidden bindings
 /// (such as Left Alt `0xA4`) cleanly revert to Right Alt (`0xA5`) and wake follow-up stays bounded.
 fn sanitize_v23_fields(cfg: &mut SkydiveConfig) -> bool {
@@ -104,6 +112,12 @@ fn sanitize_v23_fields(cfg: &mut SkydiveConfig) -> bool {
 
     if cfg.capture_protected {
         cfg.capture_protected = false;
+        changed = true;
+    }
+
+    let normalized_mic = normalize_preferred_input_device(cfg.preferred_input_device.clone());
+    if cfg.preferred_input_device != normalized_mic {
+        cfg.preferred_input_device = normalized_mic;
         changed = true;
     }
 
@@ -299,6 +313,49 @@ mod tests {
         assert_eq!(persisted.ptt_hotkey, PttHotkeySpec::right_alt());
         assert_eq!(persisted.wake_word, "sky");
         assert_eq!(persisted.wake_followup_secs, 60);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_preferred_input_device_whitespace_and_roundtrips_named_mic() {
+        let dir = std::env::temp_dir().join(format!(
+            "skydive-config-mic-sanitize-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("config.json");
+
+        // Whitespace-only preferred device must normalize to None and persist as None.
+        let mut cfg = default_runtime_config();
+        cfg.preferred_input_device = Some("  ".into());
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded = load_and_migrate_config_from(&path);
+        assert_eq!(loaded.preferred_input_device, None);
+        let persisted = load_config_from(&path);
+        assert_eq!(persisted.preferred_input_device, None);
+
+        // Leading/trailing spaces around a real device name are trimmed cleanly.
+        cfg.preferred_input_device = Some("  HyperX Virtual Surround Sound  ".into());
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded_trimmed = load_and_migrate_config_from(&path);
+        assert_eq!(
+            loaded_trimmed.preferred_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+
+        // Exact named mic round-trips untouched without dirtying sanitize_v23_fields.
+        let mut exact_cfg = load_config_from(&path);
+        assert_eq!(
+            exact_cfg.preferred_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+        assert!(!sanitize_v23_fields(&mut exact_cfg));
+        assert_eq!(
+            exact_cfg.preferred_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -41,6 +41,7 @@ use skydive_protocol::{
     WakeState,
 };
 use skydive_vision::{UiTreeSnapshot, VisionBackend, WindowsVisionBackend};
+use skydive_voice::capture::CaptureConfig;
 use skydive_voice::{
     match_fast_command_phrase, AudioCue, VoiceConfig, VoiceEngine, VoiceEvent,
     WakeConversationTracker, WakeDecision,
@@ -67,6 +68,106 @@ const EVT_SPEAKING_STATE: &str = "skydive://speaking-state";
 const INITIAL_W: f64 = 112.0;
 const INITIAL_H: f64 = 100.0;
 const AI_CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(16);
+
+const SILENT_MIC_HINT: &str = "没有检测到声音，请检查麦克风是否静音";
+const NO_MIC_DEVICE_HINT: &str = "未检测到可用麦克风，请检查系统声音设置";
+const DEEPSEEK_ASR_WARMING_HINT: &str = "本地语音模型正在准备中，请稍候片刻，或先点光球打字对话。";
+const UNCLEAR_SPEECH_HINT: &str = "没听清，再说一遍？";
+const SILENT_CAPTURE_MIN_HINT_MS: u32 = 220;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilentCaptureOutcome {
+    /// Deliberate press (`duration_ms >= 220`) produced no audible signal: show mic hint.
+    ShowHint(&'static str),
+    /// Accidental brief key tap (`duration_ms < 220`): quietly clear transient captions.
+    ClearTransient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyTranscriptDecision {
+    /// Forward raw audible WAV to Antigravity ACP ONLY while local SenseVoice ASR is not loaded yet.
+    ForwardAudibleWavToBrain,
+    /// Do NOT call the brain: settle to Idle and display a clear Chinese user hint.
+    ShowHint(&'static str),
+    /// Do NOT call the brain: settle to Idle and quietly clear transient `"…"` / `"正在聆听..."`.
+    ClearTransientSilently,
+}
+
+fn silent_mic_hint_for_device(has_active_input_device: bool) -> &'static str {
+    if has_active_input_device {
+        SILENT_MIC_HINT
+    } else {
+        NO_MIC_DEVICE_HINT
+    }
+}
+
+fn decide_silent_capture_outcome(
+    duration_ms: u32,
+    has_active_input_device: bool,
+) -> SilentCaptureOutcome {
+    if duration_ms >= SILENT_CAPTURE_MIN_HINT_MS {
+        SilentCaptureOutcome::ShowHint(silent_mic_hint_for_device(has_active_input_device))
+    } else {
+        SilentCaptureOutcome::ClearTransient
+    }
+}
+
+/// Applies a `VoiceEvent::SilentCapture` outcome to `agent_state` and `subtitle`.
+/// Returns `Some(caption)` when a caption delta should be emitted to the capsule UI.
+fn apply_silent_capture_state(
+    agent_state: &mut AgentState,
+    subtitle: &mut String,
+    outcome: SilentCaptureOutcome,
+) -> Option<String> {
+    if matches!(*agent_state, AgentState::Listening | AgentState::Thinking) {
+        *agent_state = AgentState::Idle;
+    }
+    if *agent_state != AgentState::Idle {
+        return None;
+    }
+    match outcome {
+        SilentCaptureOutcome::ShowHint(hint) => {
+            *subtitle = hint.to_string();
+            Some(hint.to_string())
+        }
+        SilentCaptureOutcome::ClearTransient => {
+            if matches!(subtitle.as_str(), "正在聆听..." | "…") {
+                subtitle.clear();
+                Some(String::new())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Strict guard deciding whether an empty SenseVoice transcript may fall back to sending raw WAV
+/// bytes to the brain.
+///
+/// Forwarding raw WAV is ONLY permitted when:
+/// `provider == BrainProvider::AntigravityAcp && !asr_loaded && has_audible`.
+/// Silent recordings and post-ASR empty transcripts NEVER trigger a brain/screenshot call.
+fn decide_empty_transcript_fallback(
+    provider: BrainProvider,
+    asr_loaded: bool,
+    hands_free_active: bool,
+    has_audible: bool,
+    has_active_input_device: bool,
+) -> EmptyTranscriptDecision {
+    if provider == BrainProvider::AntigravityAcp && !asr_loaded && has_audible {
+        return EmptyTranscriptDecision::ForwardAudibleWavToBrain;
+    }
+
+    if !has_audible && !hands_free_active {
+        EmptyTranscriptDecision::ShowHint(silent_mic_hint_for_device(has_active_input_device))
+    } else if provider == BrainProvider::DeepSeek && !asr_loaded {
+        EmptyTranscriptDecision::ShowHint(DEEPSEEK_ASR_WARMING_HINT)
+    } else if !hands_free_active && asr_loaded {
+        EmptyTranscriptDecision::ShowHint(UNCLEAR_SPEECH_HINT)
+    } else {
+        EmptyTranscriptDecision::ClearTransientSilently
+    }
+}
 
 /// Throttles high-frequency `OverlayCommand::AiCursor` glide/draw updates to ~60Hz (`>= 16ms`)
 /// while always emitting clicking/visibility state transitions (`clicking` edge or `visible == false`)
@@ -248,6 +349,7 @@ impl AppState {
             .current_state(hands_free_active, Instant::now());
         let foreground_protection = self.foreground_protection.lock().unwrap().clone();
         let asr_engine = self.asr_engine.lock().unwrap().clone();
+        let active_input_device = self.voice.active_input_device_name();
 
         RuntimeSnapshot {
             state,
@@ -265,6 +367,7 @@ impl AppState {
             wake_window_remaining_secs,
             foreground_protection,
             asr_engine,
+            active_input_device,
         }
     }
 }
@@ -1109,7 +1212,7 @@ fn spawn_stream_action_worker(
                             if is_verifiable_action {
                                 ran_interactive_action = true;
                             }
-                            collected_actions.extend(batch.actions.into_iter());
+                            collected_actions.extend(batch.actions);
 
                             if is_launch_app {
                                 cleared_target_title = true;
@@ -1957,6 +2060,13 @@ fn get_config(state: State<'_, Arc<AppState>>) -> SkydiveConfig {
 }
 
 #[tauri::command]
+async fn list_input_devices() -> Vec<String> {
+    tokio::task::spawn_blocking(VoiceEngine::list_input_devices)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 fn update_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1966,6 +2076,8 @@ fn update_config(
     config.ptt_hotkey = config.ptt_hotkey.normalized();
     config.wake_followup_secs = config.clamped_wake_followup_secs();
     config.wake_word = config.effective_wake_word().to_string();
+    config.preferred_input_device =
+        config_store::normalize_preferred_input_device(config.preferred_input_device);
 
     let prev_cfg = state.config.lock().unwrap().clone();
     if config.ptt_hotkey != prev_cfg.ptt_hotkey {
@@ -1976,6 +2088,7 @@ fn update_config(
 
     config.capture_protected = false;
     let trigger = config.voice_trigger;
+    let preferred_mic_changed = config.preferred_input_device != prev_cfg.preferred_input_device;
     config_store::save_config(&config)?;
     *state.config.lock().unwrap() = config.clone();
     apply_capture_protection(&app, false);
@@ -1991,15 +2104,35 @@ fn update_config(
         state.wake_tracker.lock().unwrap().force_standby();
     }
 
+    // Hot-update preferred microphone input device (log warning on error without blocking save;
+    // VoiceEngine only reconnects if the resolved target device actually changed).
+    if let Err(e) = state
+        .voice
+        .set_preferred_input_device(config.preferred_input_device.clone())
+    {
+        warn!("Voice preferred input device hot-update warning: {e}");
+    }
+
     // Hot-update voice trigger mode while keeping the real physical mic pre-warmed
     // with the 280ms pre-roll ring buffer (zero audio leaks when PTT is idle).
     state.voice.set_trigger_mode(trigger);
     if !state.voice.is_capturing() {
         let voice_for_mic = state.voice.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            if let Err(e) = voice_for_mic.start_capture() {
-                warn!("Could not keep mic capture warm: {e}");
+        let app_for_mic = app.clone();
+        let state_for_mic = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            match tokio::task::spawn_blocking(move || voice_for_mic.start_capture()).await {
+                Ok(Ok(())) => emit_state(&app_for_mic, &state_for_mic),
+                Ok(Err(e)) => warn!("Could not keep mic capture warm: {e}"),
+                Err(e) => warn!("Mic capture pre-warm task failed: {e}"),
             }
+        });
+    } else if preferred_mic_changed {
+        let app_for_mic = app.clone();
+        let state_for_mic = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            emit_state(&app_for_mic, &state_for_mic);
         });
     }
 
@@ -2583,6 +2716,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_snapshot,
             get_config,
+            list_input_devices,
             update_config,
             toggle_mic_mute,
             set_mic_mute,
@@ -2609,6 +2743,8 @@ fn main() {
             } else {
                 loaded_cfg.ptt_hotkey = loaded_cfg.ptt_hotkey.normalized();
             }
+            loaded_cfg.preferred_input_device =
+                config_store::normalize_preferred_input_device(loaded_cfg.preferred_input_device);
             let initial_voice_trigger = loaded_cfg.voice_trigger;
             let initial_hotkey = loaded_cfg.ptt_hotkey.clone();
             let initial_subtitle = initial_welcome_subtitle(&loaded_cfg);
@@ -2636,6 +2772,10 @@ fn main() {
             let vision = Arc::new(WindowsVisionBackend::new());
             let voice = VoiceEngine::new(VoiceConfig {
                 trigger_mode: initial_voice_trigger,
+                capture: CaptureConfig {
+                    preferred_input_device: loaded_cfg.preferred_input_device.clone(),
+                    ..CaptureConfig::default()
+                },
                 ..VoiceConfig::default()
             });
             // Wire lock-free physical keystroke/mouse-click timestamp into Hands-Free VAD
@@ -2710,6 +2850,7 @@ fn main() {
                             device = ?dev,
                             "Pre-warmed physical microphone with 280ms pre-roll ring buffer"
                         );
+                        emit_state(&prewarm_handle, &prewarm_state);
                     }
                     Ok((Err(e), _)) => {
                         warn!("Background mic pre-warm unavailable: {e}");
@@ -3192,6 +3333,45 @@ fn main() {
                                 }
                             });
                         }
+                        Ok(VoiceEvent::SilentCapture {
+                            duration_ms,
+                            peak_rms,
+                        }) => {
+                            last_emitted_amp = 0.0;
+                            emit_voice_level(&voice_handle, 0.0);
+                            realtime_audio_sent_this_session = false;
+                            // Bump speech_session_id so the 260ms SpeechEnded settle timer
+                            // (and any realtime 6s silence timer) can NEVER overwrite our hint.
+                            voice_state.speech_session_id.fetch_add(1, Ordering::AcqRel);
+
+                            let has_active_device =
+                                voice_state.voice.active_input_device_name().is_some();
+                            let outcome =
+                                decide_silent_capture_outcome(duration_ms, has_active_device);
+                            debug!(
+                                duration_ms,
+                                peak_rms,
+                                has_active_device,
+                                ?outcome,
+                                "Handled silent PTT capture without calling brain or screenshot"
+                            );
+
+                            let caption_update = {
+                                let mut cur = voice_state.agent_state.lock().unwrap();
+                                if matches!(*cur, AgentState::Listening | AgentState::Thinking) {
+                                    voice_state
+                                        .active_brain_turn_gen
+                                        .store(0, Ordering::Release);
+                                }
+                                let mut sub = voice_state.subtitle.lock().unwrap();
+                                apply_silent_capture_state(&mut cur, &mut sub, outcome)
+                            };
+                            if let Some(caption) = caption_update {
+                                emit_caption_delta(&voice_handle, caption, true, true);
+                            }
+                            unpause_wake_without_reset(&voice_handle, &voice_state);
+                            emit_state(&voice_handle, &voice_state);
+                        }
                         Ok(VoiceEvent::BargeInDetected) => {
                             info!("Voice barge-in detected; halting active speech/action immediately");
                             realtime_audio_sent_this_session = false;
@@ -3549,34 +3729,70 @@ fn main() {
                                     return;
                                 }
 
-                                // 5) Raw WAV Fallback ONLY when using Antigravity ACP and SenseVoice
-                                //    is NOT loaded yet (or transcript is empty in Push-to-Talk mode).
-                                //    For DeepSeek before local ASR finishes loading, show a clear hint.
-                                let allow_wav_fallback =
-                                    provider == BrainProvider::AntigravityAcp
-                                        && (!s_turn.voice.is_asr_loaded() || !hands_free_active);
-                                if !allow_wav_fallback {
-                                    *s_turn.agent_state.lock().unwrap() = AgentState::Idle;
-                                    if provider == BrainProvider::DeepSeek
-                                        && !s_turn.voice.is_asr_loaded()
-                                    {
-                                        let hint =
-                                            "本地语音模型正在准备中，请稍候片刻，或先点光球打字对话。";
-                                        *s_turn.subtitle.lock().unwrap() = hint.into();
-                                        emit_caption_delta(&h_turn, hint, true, true);
-                                    } else {
-                                        let mut sub = s_turn.subtitle.lock().unwrap();
-                                        if sub.as_str() == "…" || sub.as_str() == "正在聆听..." {
-                                            sub.clear();
+                                // 5) Strict empty-transcript / silent-WAV guard: ONLY forward raw
+                                //    WAV to Antigravity ACP when SenseVoice is NOT loaded yet AND
+                                //    the WAV contains real audible audio. Never send silent or
+                                //    post-ASR empty recordings with a screenshot to guess actions!
+                                let has_audible = skydive_voice::wav_has_audible_signal(&wav_bytes);
+                                let asr_loaded = s_turn.voice.is_asr_loaded();
+                                let has_active_device =
+                                    s_turn.voice.active_input_device_name().is_some();
+                                match decide_empty_transcript_fallback(
+                                    provider,
+                                    asr_loaded,
+                                    hands_free_active,
+                                    has_audible,
+                                    has_active_device,
+                                ) {
+                                    EmptyTranscriptDecision::ForwardAudibleWavToBrain => {}
+                                    EmptyTranscriptDecision::ShowHint(hint) => {
+                                        debug!(
+                                            ?provider,
+                                            asr_loaded,
+                                            hands_free_active,
+                                            has_audible,
+                                            has_active_device,
+                                            hint,
+                                            "Suppressed empty-transcript brain call with user hint"
+                                        );
+                                        {
+                                            let mut cur = s_turn.agent_state.lock().unwrap();
+                                            *cur = AgentState::Idle;
+                                            *s_turn.subtitle.lock().unwrap() = hint.into();
                                         }
-                                        drop(sub);
-                                        emit_caption_delta(&h_turn, "", true, true);
+                                        emit_caption_delta(&h_turn, hint, true, true);
+                                        unpause_wake_without_reset(&h_turn, &s_turn);
+                                        emit_state(&h_turn, &s_turn);
+                                        return;
                                     }
-                                    emit_state(&h_turn, &s_turn);
-                                    // Unpause without resetting the follow-up countdown so an empty
-                                    // cough/noise never extends the active window!
-                                    unpause_wake_without_reset(&h_turn, &s_turn);
-                                    return;
+                                    EmptyTranscriptDecision::ClearTransientSilently => {
+                                        debug!(
+                                            ?provider,
+                                            asr_loaded,
+                                            hands_free_active,
+                                            has_audible,
+                                            "Suppressed empty-transcript brain call silently"
+                                        );
+                                        let cleared = {
+                                            let mut cur = s_turn.agent_state.lock().unwrap();
+                                            *cur = AgentState::Idle;
+                                            let mut sub = s_turn.subtitle.lock().unwrap();
+                                            if matches!(sub.as_str(), "…" | "正在聆听...") {
+                                                sub.clear();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if cleared {
+                                            emit_caption_delta(&h_turn, "", true, true);
+                                        }
+                                        // Unpause without resetting the follow-up countdown so an empty
+                                        // cough/noise never extends the active window!
+                                        unpause_wake_without_reset(&h_turn, &s_turn);
+                                        emit_state(&h_turn, &s_turn);
+                                        return;
+                                    }
                                 }
 
                                 clear_active_goal(&s_turn);
@@ -4024,6 +4240,7 @@ fn main() {
                 let mut ticker = tokio::time::interval(Duration::from_millis(1200));
                 let mut last_elev = false;
                 let mut last_elev_title = String::new();
+                let mut last_active_input_device = prot_state.voice.active_input_device_name();
                 loop {
                     ticker.tick().await;
                     let (elev, detected) = tokio::task::spawn_blocking(|| {
@@ -4035,6 +4252,11 @@ fn main() {
                     .unwrap_or_else(|_| (foreground_elevation(), None));
 
                     let mut changed = false;
+                    let cur_active_input_device = prot_state.voice.active_input_device_name();
+                    if cur_active_input_device != last_active_input_device {
+                        last_active_input_device = cur_active_input_device;
+                        changed = true;
+                    }
                     if elev.foreground_elevated != last_elev
                         || (elev.foreground_elevated && elev.foreground_title != last_elev_title)
                     {
@@ -4588,5 +4810,321 @@ mod tests {
             classify_continuation_wait(&click_batch, true, false),
             ContinuationWaitMode::AlreadySettled
         );
+    }
+
+    #[test]
+    fn decide_empty_transcript_fallback_never_forwards_silent_or_post_asr_wav() {
+        // ONLY AntigravityAcp + !asr_loaded + has_audible may forward raw WAV to the brain.
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                false,
+                false,
+                true,
+                true,
+            ),
+            EmptyTranscriptDecision::ForwardAudibleWavToBrain
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                false,
+                true,
+                true,
+                true,
+            ),
+            EmptyTranscriptDecision::ForwardAudibleWavToBrain
+        );
+
+        // Regression test: when SenseVoice IS loaded, empty PTT transcript on audible audio MUST
+        // NOT forward WAV + screenshot to AntigravityAcp (stops desktop-action guessing!).
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                true,
+                false,
+                true,
+                true,
+            ),
+            EmptyTranscriptDecision::ShowHint(UNCLEAR_SPEECH_HINT)
+        );
+
+        // Silent PTT recording NEVER forwards to brain even before SenseVoice loads.
+        for asr_loaded in [false, true] {
+            for provider in [
+                BrainProvider::AntigravityAcp,
+                BrainProvider::DeepSeek,
+                BrainProvider::DomesticRealtime,
+                BrainProvider::GoogleGeminiLive,
+            ] {
+                assert_eq!(
+                    decide_empty_transcript_fallback(provider, asr_loaded, false, false, true),
+                    EmptyTranscriptDecision::ShowHint(SILENT_MIC_HINT),
+                    "silent PTT with active mic must show muted-mic hint for {provider:?} (asr={asr_loaded})"
+                );
+                assert_eq!(
+                    decide_empty_transcript_fallback(provider, asr_loaded, false, false, false),
+                    EmptyTranscriptDecision::ShowHint(NO_MIC_DEVICE_HINT),
+                    "silent PTT with no mic must show no-mic hint for {provider:?} (asr={asr_loaded})"
+                );
+            }
+        }
+
+        // DeepSeek before SenseVoice loads shows the local ASR warming hint on audible speech
+        // (and on Hands-Free where PTT muted-mic branch does not fire).
+        assert_eq!(
+            decide_empty_transcript_fallback(BrainProvider::DeepSeek, false, false, true, true),
+            EmptyTranscriptDecision::ShowHint(DEEPSEEK_ASR_WARMING_HINT)
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(BrainProvider::DeepSeek, false, true, true, true),
+            EmptyTranscriptDecision::ShowHint(DEEPSEEK_ASR_WARMING_HINT)
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(BrainProvider::DeepSeek, false, true, false, true),
+            EmptyTranscriptDecision::ShowHint(DEEPSEEK_ASR_WARMING_HINT)
+        );
+
+        // DeepSeek after SenseVoice loads: PTT shows unclear hint, Hands-Free clears silently.
+        assert_eq!(
+            decide_empty_transcript_fallback(BrainProvider::DeepSeek, true, false, true, true),
+            EmptyTranscriptDecision::ShowHint(UNCLEAR_SPEECH_HINT)
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(BrainProvider::DeepSeek, true, true, true, true),
+            EmptyTranscriptDecision::ClearTransientSilently
+        );
+
+        // Hands-Free background noise / silent frames clear transient captions with zero spam.
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                true,
+                true,
+                true,
+                true,
+            ),
+            EmptyTranscriptDecision::ClearTransientSilently
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                true,
+                true,
+                false,
+                true,
+            ),
+            EmptyTranscriptDecision::ClearTransientSilently
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                false,
+                true,
+                false,
+                true,
+            ),
+            EmptyTranscriptDecision::ClearTransientSilently
+        );
+
+        // Realtime providers NEVER take raw WAV fallback.
+        for provider in [
+            BrainProvider::DomesticRealtime,
+            BrainProvider::GoogleGeminiLive,
+        ] {
+            for asr_loaded in [false, true] {
+                for hands_free in [false, true] {
+                    for has_audible in [false, true] {
+                        assert_ne!(
+                            decide_empty_transcript_fallback(
+                                provider,
+                                asr_loaded,
+                                hands_free,
+                                has_audible,
+                                true,
+                            ),
+                            EmptyTranscriptDecision::ForwardAudibleWavToBrain
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_transcript_guard_pairs_with_wav_has_audible_signal() {
+        let silent_pcm = vec![0i16; 16_000 / 2]; // 500ms digital silence
+        let silent_wav = skydive_voice::dsp::encode_wav_pcm16(&silent_pcm, 16_000, 1);
+        assert!(!skydive_voice::wav_has_audible_signal(&silent_wav));
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                false,
+                false,
+                skydive_voice::wav_has_audible_signal(&silent_wav),
+                true,
+            ),
+            EmptyTranscriptDecision::ShowHint(SILENT_MIC_HINT)
+        );
+
+        // Soft audible voice tone (~0.02 RMS) passes audibility check cleanly.
+        let audible_pcm: Vec<i16> = (0..8_000)
+            .map(|i| ((i as f32 * 0.12).sin() * 900.0) as i16)
+            .collect();
+        let audible_wav = skydive_voice::dsp::encode_wav_pcm16(&audible_pcm, 16_000, 1);
+        assert!(skydive_voice::wav_has_audible_signal(&audible_wav));
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                false,
+                false,
+                skydive_voice::wav_has_audible_signal(&audible_wav),
+                true,
+            ),
+            EmptyTranscriptDecision::ForwardAudibleWavToBrain
+        );
+        assert_eq!(
+            decide_empty_transcript_fallback(
+                BrainProvider::AntigravityAcp,
+                true,
+                false,
+                skydive_voice::wav_has_audible_signal(&audible_wav),
+                true,
+            ),
+            EmptyTranscriptDecision::ShowHint(UNCLEAR_SPEECH_HINT)
+        );
+    }
+
+    #[test]
+    fn silent_capture_hint_and_state_transitions_and_260ms_timer_guard() {
+        // Duration threshold: < 220ms clears transient silently; >= 220ms shows device-aware hint.
+        assert_eq!(
+            decide_silent_capture_outcome(0, true),
+            SilentCaptureOutcome::ClearTransient
+        );
+        assert_eq!(
+            decide_silent_capture_outcome(219, false),
+            SilentCaptureOutcome::ClearTransient
+        );
+        assert_eq!(
+            decide_silent_capture_outcome(220, true),
+            SilentCaptureOutcome::ShowHint(SILENT_MIC_HINT)
+        );
+        assert_eq!(
+            decide_silent_capture_outcome(850, false),
+            SilentCaptureOutcome::ShowHint(NO_MIC_DEVICE_HINT)
+        );
+
+        // Listening -> Idle with helpful muted-mic hint, and 260ms SpeechEnded timer must NOT clear it.
+        let speech_session_id = AtomicU64::new(7);
+        let ended_session = speech_session_id.load(Ordering::Acquire);
+        let mut state = AgentState::Listening;
+        let mut subtitle = "正在聆听...".to_string();
+
+        // Simulate SilentCapture arriving right after SpeechEnded.
+        speech_session_id.fetch_add(1, Ordering::AcqRel);
+        let delta = apply_silent_capture_state(
+            &mut state,
+            &mut subtitle,
+            decide_silent_capture_outcome(600, true),
+        );
+        assert_eq!(state, AgentState::Idle);
+        assert_eq!(subtitle, SILENT_MIC_HINT);
+        assert_eq!(delta.as_deref(), Some(SILENT_MIC_HINT));
+
+        // Simulate 260ms SpeechEnded fallback timer waking up afterward: both session check and
+        // Listening check prevent it from overwriting the muted-mic hint!
+        if speech_session_id.load(Ordering::Acquire) == ended_session
+            && state == AgentState::Listening
+            && subtitle == "正在聆听..."
+        {
+            state = AgentState::Idle;
+            subtitle.clear();
+        }
+        assert_eq!(state, AgentState::Idle);
+        assert_eq!(subtitle, SILENT_MIC_HINT);
+
+        // Thinking -> Idle when no active mic is detected.
+        let mut st_thinking = AgentState::Thinking;
+        let mut sub_thinking = "…".to_string();
+        let delta2 = apply_silent_capture_state(
+            &mut st_thinking,
+            &mut sub_thinking,
+            decide_silent_capture_outcome(300, false),
+        );
+        assert_eq!(st_thinking, AgentState::Idle);
+        assert_eq!(sub_thinking, NO_MIC_DEVICE_HINT);
+        assert_eq!(delta2.as_deref(), Some(NO_MIC_DEVICE_HINT));
+
+        // Accidental brief tap (< 220ms) clears transient captions without caption spam.
+        let mut st_tap = AgentState::Listening;
+        let mut sub_tap = "正在聆听...".to_string();
+        assert_eq!(
+            apply_silent_capture_state(
+                &mut st_tap,
+                &mut sub_tap,
+                decide_silent_capture_outcome(120, true),
+            ),
+            Some(String::new())
+        );
+        assert_eq!(st_tap, AgentState::Idle);
+        assert!(sub_tap.is_empty());
+
+        // Brief tap must NOT erase a non-transient subtitle (e.g., previous answer).
+        let mut st_prev = AgentState::Listening;
+        let mut sub_prev = "已为你打开浏览器".to_string();
+        assert_eq!(
+            apply_silent_capture_state(
+                &mut st_prev,
+                &mut sub_prev,
+                decide_silent_capture_outcome(120, true),
+            ),
+            None
+        );
+        assert_eq!(st_prev, AgentState::Idle);
+        assert_eq!(sub_prev, "已为你打开浏览器");
+
+        // Stopped / emergency-stop state must NOT be clobbered by a late SilentCapture.
+        let mut st_stopped = AgentState::Stopped;
+        let mut sub_stopped = "已急停".to_string();
+        assert_eq!(
+            apply_silent_capture_state(
+                &mut st_stopped,
+                &mut sub_stopped,
+                decide_silent_capture_outcome(600, true),
+            ),
+            None
+        );
+        assert_eq!(st_stopped, AgentState::Stopped);
+        assert_eq!(sub_stopped, "已急停");
+    }
+
+    #[test]
+    fn voice_engine_wiring_propagates_and_normalizes_preferred_input_device() {
+        let initial_pref = config_store::normalize_preferred_input_device(Some(
+            "  HyperX Virtual Surround Sound  ".into(),
+        ));
+        let voice = VoiceEngine::new(VoiceConfig {
+            trigger_mode: VoiceTriggerMode::PushToTalkRightAlt,
+            capture: CaptureConfig {
+                preferred_input_device: initial_pref.clone(),
+                ..CaptureConfig::default()
+            },
+            disable_hardware_audio: true,
+            ..VoiceConfig::default()
+        });
+        assert_eq!(
+            voice.preferred_input_device().as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+        assert_eq!(voice.active_input_device_name(), None);
+
+        // Hot-updating to whitespace normalizes cleanly to None (auto-follow system default).
+        voice
+            .set_preferred_input_device(config_store::normalize_preferred_input_device(Some(
+                "   ".into(),
+            )))
+            .expect("set_preferred_input_device");
+        assert_eq!(voice.preferred_input_device(), None);
     }
 }

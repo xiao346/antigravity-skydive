@@ -36,9 +36,10 @@ fn ipc_descriptor_path() -> PathBuf {
 }
 
 /// Builds the enriched `/status` IPC JSON payload containing the full `RuntimeSnapshot`
-/// (including `mic_muted`, `wake_state`, `wake_window_remaining_secs`, `asr_engine`, and
-/// `foreground_protection`) plus active hotkey & wake-word configuration (`ptt_hotkey`, etc.)
-/// while remaining 100% deserializable back into `RuntimeSnapshot`.
+/// (including `mic_muted`, `wake_state`, `wake_window_remaining_secs`, `asr_engine`,
+/// `active_input_device`, and `foreground_protection`) plus active hotkey, wake-word, and
+/// microphone preference configuration (`ptt_hotkey`, `preferred_input_device`, etc.) while
+/// remaining 100% deserializable back into `RuntimeSnapshot`.
 pub fn build_status_payload(
     snapshot: &RuntimeSnapshot,
     config: &SkydiveConfig,
@@ -64,6 +65,10 @@ pub fn build_status_payload(
         obj.insert(
             "wake_followup_secs".to_string(),
             serde_json::Value::from(config.clamped_wake_followup_secs()),
+        );
+        obj.insert(
+            "preferred_input_device".to_string(),
+            serde_json::to_value(&config.preferred_input_device).ok()?,
         );
     }
     Some(val)
@@ -152,7 +157,10 @@ mod tests {
 
     #[test]
     fn status_payload_reports_all_v23_fields_and_stays_snapshot_compatible() {
-        let cfg = SkydiveConfig::default();
+        let cfg = SkydiveConfig {
+            preferred_input_device: Some("HyperX Virtual Surround Sound".into()),
+            ..SkydiveConfig::default()
+        };
         let snap = RuntimeSnapshot {
             state: AgentState::Idle,
             mode: AgentMode::Act,
@@ -178,6 +186,7 @@ mod tests {
                 blocked_action: true,
             }),
             asr_engine: "sensevoice-small-int8".into(),
+            active_input_device: Some("HyperX Virtual Surround Sound".into()),
         };
 
         let val = build_status_payload(&snap, &cfg).expect("status payload");
@@ -185,6 +194,8 @@ mod tests {
         assert_eq!(val["wake_state"], "active");
         assert_eq!(val["wake_window_remaining_secs"], 12);
         assert_eq!(val["asr_engine"], "sensevoice-small-int8");
+        assert_eq!(val["active_input_device"], "HyperX Virtual Surround Sound");
+        assert_eq!(val["preferred_input_device"], "HyperX Virtual Surround Sound");
         assert_eq!(val["ptt_hotkey"]["vk_code"], PttHotkeySpec::right_alt().vk_code);
         assert_eq!(val["ptt_hotkey"]["label"], "右 Alt");
         assert_eq!(
@@ -199,5 +210,20 @@ mod tests {
         assert_eq!(parsed.wake_state, WakeState::Active);
         assert_eq!(parsed.wake_window_remaining_secs, 12);
         assert_eq!(parsed.asr_engine, "sensevoice-small-int8");
+        assert_eq!(
+            parsed.active_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+
+        // Also verify None active/preferred input devices serialize cleanly as null and roundtrip.
+        let default_cfg = SkydiveConfig::default();
+        let mut snap_none = snap;
+        snap_none.active_input_device = None;
+        let val_none = build_status_payload(&snap_none, &default_cfg).expect("status payload none");
+        assert!(val_none["active_input_device"].is_null());
+        assert!(val_none["preferred_input_device"].is_null());
+        let parsed_none: RuntimeSnapshot =
+            serde_json::from_value(val_none).expect("deserialize snapshot with none mic");
+        assert_eq!(parsed_none.active_input_device, None);
     }
 }
