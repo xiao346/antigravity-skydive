@@ -102,11 +102,16 @@ fn sanitize_v23_fields(cfg: &mut SkydiveConfig) -> bool {
         changed = true;
     }
 
-    if cfg.deepseek_model.trim().is_empty()
-        || cfg.deepseek_model.eq_ignore_ascii_case("deepseek-chat")
-        || cfg.deepseek_model.eq_ignore_ascii_case("deepseek-reasoner")
-    {
-        cfg.deepseek_model = "deepseek-flash".to_string();
+    let normalized_ds_model = {
+        let trimmed = cfg.deepseek_model.trim();
+        if trimmed.is_empty() {
+            "deepseek-flash".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    if cfg.deepseek_model != normalized_ds_model {
+        cfg.deepseek_model = normalized_ds_model;
         changed = true;
     }
 
@@ -356,6 +361,48 @@ mod tests {
             exact_cfg.preferred_input_device.as_deref(),
             Some("HyperX Virtual Surround Sound")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_custom_deepseek_model_and_vision_mode() {
+        use skydive_protocol::DeepSeekVisionMode;
+
+        let dir = std::env::temp_dir().join(format!(
+            "skydive-config-ds-model-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("config.json");
+
+        // Custom model with surrounding whitespace is trimmed and preserved.
+        let mut cfg = default_runtime_config();
+        cfg.deepseek_model = "  group/ds1214  ".into();
+        cfg.deepseek_vision_mode = DeepSeekVisionMode::ForceOn;
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded = load_and_migrate_config_from(&path);
+        assert_eq!(loaded.deepseek_model, "group/ds1214");
+        assert_eq!(loaded.deepseek_vision_mode, DeepSeekVisionMode::ForceOn);
+        let persisted = load_config_from(&path);
+        assert_eq!(persisted.deepseek_model, "group/ds1214");
+        assert_eq!(persisted.deepseek_vision_mode, DeepSeekVisionMode::ForceOn);
+
+        // Explicit official text-only model name is preserved instead of overwritten.
+        cfg.deepseek_model = "deepseek-chat".into();
+        cfg.deepseek_vision_mode = DeepSeekVisionMode::TextOnly;
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded_chat = load_and_migrate_config_from(&path);
+        assert_eq!(loaded_chat.deepseek_model, "deepseek-chat");
+        assert_eq!(loaded_chat.deepseek_vision_mode, DeepSeekVisionMode::TextOnly);
+
+        // Blank model name falls back to default `deepseek-flash`.
+        cfg.deepseek_model = "   ".into();
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded_blank = load_and_migrate_config_from(&path);
+        assert_eq!(loaded_blank.deepseek_model, "deepseek-flash");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

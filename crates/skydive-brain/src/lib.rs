@@ -30,8 +30,9 @@ pub use acp::{
 };
 pub use deepseek::{
     build_deepseek_request_body, deepseek_model_supports_vision, format_deepseek_assistant_turn,
-    format_deepseek_history, is_image_unsupported_error, parse_deepseek_sse_line,
-    resolve_deepseek_endpoint, resolve_deepseek_model, DeepSeekBrain, DEFAULT_DEEPSEEK_BASE_URL,
+    format_deepseek_history, is_image_unsupported_error, is_known_text_only_deepseek_model,
+    parse_deepseek_sse_line, resolve_deepseek_endpoint, resolve_deepseek_model,
+    should_attempt_deepseek_vision, DeepSeekBrain, DEFAULT_DEEPSEEK_BASE_URL,
     DEFAULT_DEEPSEEK_MODEL,
 };
 pub use domestic::DomesticRealtimeBrain;
@@ -657,7 +658,6 @@ mod tests {
         mgr.cancel_now();
         mgr.shutdown().await;
     }
-
     #[test]
     fn brain_manager_constructible_outside_tokio_runtime() {
         // Must NOT panic when called synchronously from `fn main()` or Tauri `setup()`.
@@ -2246,16 +2246,60 @@ mod tests {
         );
 
         assert_eq!(resolve_deepseek_model(""), "deepseek-flash");
-        assert_eq!(resolve_deepseek_model("deepseek-chat"), "deepseek-flash");
-        assert_eq!(resolve_deepseek_model("deepseek-reasoner"), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model("   "), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model("deepseek-chat"), "deepseek-chat");
+        assert_eq!(
+            resolve_deepseek_model("deepseek-reasoner"),
+            "deepseek-reasoner"
+        );
         assert_eq!(resolve_deepseek_model(" deepseek-flash "), "deepseek-flash");
+        assert_eq!(resolve_deepseek_model(" group/ds1214 "), "group/ds1214");
+        assert_eq!(resolve_deepseek_model("group/kimi32"), "group/kimi32");
 
-        // Official text-only vs multimodal vision detection
+        // Official text-only vs custom/multimodal vision detection
+        assert!(is_known_text_only_deepseek_model("deepseek-chat"));
+        assert!(is_known_text_only_deepseek_model("DeepSeek-Reasoner"));
+        assert!(!is_known_text_only_deepseek_model("group/ds1214"));
         assert!(!deepseek_model_supports_vision("deepseek-chat"));
         assert!(!deepseek_model_supports_vision("deepseek-reasoner"));
         assert!(!deepseek_model_supports_vision(""));
         assert!(deepseek_model_supports_vision("deepseek-flash"));
         assert!(deepseek_model_supports_vision("deepseek-v4-flash"));
+        assert!(deepseek_model_supports_vision("group/ds1214"));
+        assert!(deepseek_model_supports_vision("group/kimi32"));
+
+        // Vision mode matrix
+        use skydive_protocol::DeepSeekVisionMode;
+        assert!(should_attempt_deepseek_vision(
+            "group/ds1214",
+            DeepSeekVisionMode::Auto,
+            false
+        ));
+        assert!(!should_attempt_deepseek_vision(
+            "group/ds1214",
+            DeepSeekVisionMode::Auto,
+            true
+        ));
+        assert!(!should_attempt_deepseek_vision(
+            "deepseek-chat",
+            DeepSeekVisionMode::Auto,
+            false
+        ));
+        assert!(should_attempt_deepseek_vision(
+            "group/ds1214",
+            DeepSeekVisionMode::ForceOn,
+            true
+        ));
+        assert!(should_attempt_deepseek_vision(
+            "deepseek-chat",
+            DeepSeekVisionMode::ForceOn,
+            false
+        ));
+        assert!(!should_attempt_deepseek_vision(
+            "deepseek-flash",
+            DeepSeekVisionMode::TextOnly,
+            false
+        ));
 
         // Image rejection error classification
         assert!(is_image_unsupported_error(
@@ -2358,6 +2402,155 @@ mod tests {
 
         mgr.cancel_now();
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deepseek_custom_model_vision_auto_fallback_cache_force_on_and_text_only() {
+        use skydive_protocol::DeepSeekVisionMode;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_str = String::from_utf8_lossy(&buf[header_end..]);
+                    let body_json: serde_json::Value =
+                        serde_json::from_str(&body_str).unwrap_or_default();
+                    let model = body_json["model"].as_str().unwrap_or("").to_string();
+                    let has_image = body_str.contains(r#""type":"image_url""#);
+                    recorded_req.lock().unwrap().push((model, has_image));
+
+                    let resp = if has_image {
+                        let err = r#"{"error":{"message":"model does not support image_url"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        )
+                    } else {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"收到。\"}}]}\n\ndata: [DONE]\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let base_cfg = SkydiveConfig {
+            brain_provider: BrainProvider::DeepSeek,
+            deepseek_api_key: "sk-test-local".into(),
+            deepseek_model: "group/ds1214".into(),
+            deepseek_base_url: format!("http://{addr}/v1"),
+            deepseek_vision_mode: DeepSeekVisionMode::Auto,
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let brain = DeepSeekBrain::new(base_cfg.clone(), tx);
+
+        let screen = sample_screen(2, true);
+        let turn_input = || {
+            BrainTurnInput::text("看看右上角是什么").with_screen(Some(screen.clone()))
+        };
+
+        // Turn 1 (Auto): first tries image_url, gets 400, caches fallback, retries text-only.
+        brain.send_turn(turn_input()).await.unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+            ]
+        );
+
+        // Turn 2 (Auto): cache hit -> skips image_url directly without repeating 400.
+        brain.send_turn(turn_input()).await.unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), false),
+            ]
+        );
+
+        // Turn 3 (ForceOn): bypasses fallback cache and attempts image_url again (retries text on 400).
+        let mut force_cfg = base_cfg.clone();
+        force_cfg.deepseek_vision_mode = DeepSeekVisionMode::ForceOn;
+        brain.update_config(force_cfg).await.unwrap();
+        brain.send_turn(turn_input()).await.unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+            ]
+        );
+
+        // Turn 4 (TextOnly): never sends image_url.
+        let mut text_cfg = base_cfg;
+        text_cfg.deepseek_vision_mode = DeepSeekVisionMode::TextOnly;
+        brain.update_config(text_cfg).await.unwrap();
+        brain.send_turn(turn_input()).await.unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), true),
+                ("group/ds1214".to_string(), false),
+                ("group/ds1214".to_string(), false),
+            ]
+        );
+
+        server.abort();
     }
 
     #[test]
