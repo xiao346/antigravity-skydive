@@ -25,7 +25,10 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
-use skydive_protocol::{AgentState, BrainProvider, ScreenFrameSummary, SkydiveConfig};
+use skydive_protocol::{
+    AgentState, BrainProvider, DeepSeekVisionMode, ScreenFrameSummary, SkydiveConfig,
+};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -54,32 +57,45 @@ pub fn resolve_deepseek_endpoint(base_url: &str) -> String {
     }
 }
 
-/// Resolves the active DeepSeek model name, migrating removed `deepseek-chat`/`deepseek-reasoner`
-/// values or blank strings to `deepseek-flash`.
+/// Resolves the active DeepSeek / OpenAI-compatible model name, falling back to
+/// `deepseek-flash` only when blank so custom gateway aliases (e.g. `group/ds1214`) are preserved.
 pub fn resolve_deepseek_model(model: &str) -> String {
     let trimmed = model.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("deepseek-chat")
-        || trimmed.eq_ignore_ascii_case("deepseek-reasoner")
-    {
+    if trimmed.is_empty() {
         DEFAULT_DEEPSEEK_MODEL.to_string()
     } else {
         trimmed.to_string()
     }
 }
 
-/// Returns `true` when the configured model accepts OpenAI-style `image_url` multimodal blocks.
+/// Returns `true` for official DeepSeek model IDs known to reject `image_url` blocks.
+pub fn is_known_text_only_deepseek_model(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "deepseek-chat" | "deepseek-reasoner"
+    )
+}
+
+/// Returns `true` when the configured model should be treated as vision-capable by default.
 ///
-/// Official `deepseek-chat` and `deepseek-reasoner` are text-only models (sending `image_url`
-/// triggers HTTP 400); `deepseek-flash` / multimodal variants accept inline images.
+/// Known text-only official IDs (`deepseek-chat`, `deepseek-reasoner`) return `false`; custom
+/// gateway model names are assumed vision-capable so they work out of the box and fall back
+/// cleanly to text + UIA if the endpoint returns HTTP 400/422 rejecting `image_url`.
 pub fn deepseek_model_supports_vision(model: &str) -> bool {
-    let lower = model.trim().to_lowercase();
-    if lower.is_empty() || lower == "deepseek-chat" || lower == "deepseek-reasoner" {
-        return false;
+    !model.trim().is_empty() && !is_known_text_only_deepseek_model(model)
+}
+
+/// Decides whether to attach an inline `image_url` screenshot for the current turn.
+pub fn should_attempt_deepseek_vision(
+    model: &str,
+    mode: DeepSeekVisionMode,
+    cached_text_only: bool,
+) -> bool {
+    match mode {
+        DeepSeekVisionMode::TextOnly => false,
+        DeepSeekVisionMode::ForceOn => !model.trim().is_empty(),
+        DeepSeekVisionMode::Auto => !cached_text_only && deepseek_model_supports_vision(model),
     }
-    ["flash", "vl", "vision", "omni", "4o", "gemini", "claude", "pixtral", "qvq"]
-        .iter()
-        .any(|marker| lower.contains(marker))
 }
 
 /// Returns `true` for reasoning models (`deepseek-reasoner` / `r1`) where `temperature` should be omitted.
@@ -287,7 +303,7 @@ fn friendly_http_error(status: u16, body: &str) -> String {
     match status {
         401 => "DeepSeek API Key 无效或已过期，请点击光球打开设置检查密钥。".to_string(),
         402 => "DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值后重试。".to_string(),
-        404 => "DeepSeek 模型名称或接口地址无效，请确认账户已开通 deepseek-flash 接口权限。".to_string(),
+        404 => "DeepSeek 模型名称或接口地址无效，请检查设置中的模型名称与接口地址。".to_string(),
         429 => "DeepSeek 请求过于频繁或额度受限，请稍后再试。".to_string(),
         500..=599 => format!("DeepSeek 服务暂时繁忙（HTTP {status}），请稍后再试。"),
         _ => {
@@ -314,6 +330,7 @@ pub struct DeepSeekBrain {
     client: Client,
     active_cancel: StdMutex<Option<ActiveCancel>>,
     latest_screen: StdMutex<Option<ScreenFrameSummary>>,
+    vision_rejected_targets: StdMutex<HashSet<(String, String)>>,
 }
 
 impl DeepSeekBrain {
@@ -344,6 +361,7 @@ impl DeepSeekBrain {
             client,
             active_cancel: StdMutex::new(None),
             latest_screen: StdMutex::new(None),
+            vision_rejected_targets: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -586,7 +604,15 @@ impl BrainSession for DeepSeekBrain {
 
         let model = resolve_deepseek_model(&cfg.deepseek_model);
         let endpoint = resolve_deepseek_endpoint(&cfg.deepseek_base_url);
-        let wants_vision = route.attach_image && deepseek_model_supports_vision(&model);
+        let vision_mode = cfg.deepseek_vision_mode;
+        let cache_key = (endpoint.clone(), model.to_lowercase());
+        let cached_text_only = self
+            .vision_rejected_targets
+            .lock()
+            .unwrap()
+            .contains(&cache_key);
+        let wants_vision = route.attach_image
+            && should_attempt_deepseek_vision(&model, vision_mode, cached_text_only);
 
         let prefs = self.memory.preferences();
         let mut system_prompt = SKYDIVE_SYSTEM_INSTRUCTION.to_string();
@@ -652,11 +678,25 @@ impl BrainSession for DeepSeekBrain {
             Err((Some(status), raw_err, _orig_err))
                 if wants_vision && is_image_unsupported_error(status, &raw_err) =>
             {
-                warn!(
-                    model = %model,
-                    status,
-                    "DeepSeek endpoint rejected image_url; automatically retrying with text + UIA tree"
-                );
+                if vision_mode == DeepSeekVisionMode::Auto {
+                    self.vision_rejected_targets
+                        .lock()
+                        .unwrap()
+                        .insert(cache_key.clone());
+                    warn!(
+                        model = %model,
+                        endpoint = %endpoint,
+                        status,
+                        "DeepSeek endpoint rejected image_url; caching text+UIA fallback for this session and retrying"
+                    );
+                } else {
+                    warn!(
+                        model = %model,
+                        endpoint = %endpoint,
+                        status,
+                        "DeepSeek endpoint rejected image_url under force_on; retrying this turn with text + UIA tree"
+                    );
+                }
                 let fallback_body = build_deepseek_request_body(
                     &model,
                     &system_prompt,
@@ -721,7 +761,21 @@ impl BrainSession for DeepSeekBrain {
     }
 
     async fn update_config(&self, cfg: SkydiveConfig) -> Result<(), BrainError> {
-        *self.config.lock().unwrap() = cfg;
+        let should_clear_cache = {
+            let mut guard = self.config.lock().unwrap();
+            let prev_endpoint = resolve_deepseek_endpoint(&guard.deepseek_base_url);
+            let next_endpoint = resolve_deepseek_endpoint(&cfg.deepseek_base_url);
+            let prev_model = resolve_deepseek_model(&guard.deepseek_model).to_lowercase();
+            let next_model = resolve_deepseek_model(&cfg.deepseek_model).to_lowercase();
+            let changed = prev_endpoint != next_endpoint
+                || prev_model != next_model
+                || guard.deepseek_vision_mode != cfg.deepseek_vision_mode;
+            *guard = cfg;
+            changed
+        };
+        if should_clear_cache {
+            self.vision_rejected_targets.lock().unwrap().clear();
+        }
         Ok(())
     }
 

@@ -76,6 +76,8 @@ export type BrainProvider =
 
 export type DomesticVendor = 'qwen_omni_realtime' | 'glm_realtime';
 
+export type DeepSeekVisionMode = 'auto' | 'force_on' | 'text_only';
+
 export type VoiceTriggerMode = 'push_to_talk_right_alt' | 'hands_free_vad';
 
 export type HotkeyModifier = 'ctrl' | 'shift' | 'alt' | 'win';
@@ -114,6 +116,7 @@ export interface SkydiveConfig {
   deepseek_api_key: string;
   deepseek_model: string;
   deepseek_base_url: string;
+  deepseek_vision_mode?: DeepSeekVisionMode;
   domestic_vendor: DomesticVendor;
   domestic_api_key: string;
   domestic_endpoint: string;

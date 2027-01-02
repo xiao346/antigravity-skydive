@@ -935,7 +935,11 @@ fn schedule_verification_retry_turn(
         let (provider, allow_image_capture) = {
             let cfg = state.config.lock().unwrap();
             let allow_img = cfg.brain_provider != BrainProvider::DeepSeek
-                || skydive_brain::deepseek_model_supports_vision(&cfg.deepseek_model);
+                || skydive_brain::should_attempt_deepseek_vision(
+                    &cfg.deepseek_model,
+                    cfg.deepseek_vision_mode,
+                    false,
+                );
             (cfg.brain_provider, allow_img)
         };
         let vision = Arc::clone(&state.vision);
@@ -2078,6 +2082,15 @@ fn update_config(
     config.wake_word = config.effective_wake_word().to_string();
     config.preferred_input_device =
         config_store::normalize_preferred_input_device(config.preferred_input_device);
+    config.deepseek_base_url = config.deepseek_base_url.trim().to_string();
+    config.deepseek_model = {
+        let trimmed = config.deepseek_model.trim();
+        if trimmed.is_empty() {
+            "deepseek-flash".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
 
     let prev_cfg = state.config.lock().unwrap().clone();
     if config.ptt_hotkey != prev_cfg.ptt_hotkey {
@@ -2432,7 +2445,11 @@ fn dispatch_user_text_command_with_prefetched_ui(
     let (provider, allow_image_capture) = {
         let cfg = state.config.lock().unwrap();
         let allow_img = cfg.brain_provider != BrainProvider::DeepSeek
-            || skydive_brain::deepseek_model_supports_vision(&cfg.deepseek_model);
+            || skydive_brain::should_attempt_deepseek_vision(
+                &cfg.deepseek_model,
+                cfg.deepseek_vision_mode,
+                false,
+            );
         (cfg.brain_provider, allow_img)
     };
     if provider.uses_local_voice_pipeline() {

@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   DEFAULT_PTT_HOTKEY,
   type BrainProvider,
+  type DeepSeekVisionMode,
   type DomesticVendor,
   type PttHotkeySpec,
   type RuntimeSnapshot,
@@ -27,6 +28,11 @@ import {
 
 const GEMINI_LIVE_MODELS = ['gemini-live-1', 'gemini-live-duplex-1'];
 const WAKE_FOLLOWUP_OPTIONS = [10, 15, 25] as const;
+const DEEPSEEK_VISION_OPTIONS: Array<[DeepSeekVisionMode, string]> = [
+  ['auto', '自动'],
+  ['force_on', '强制看图'],
+  ['text_only', '纯文本'],
+];
 
 const PURE_PREFIX_MODIFIER_CODES = new Set([
   'ControlLeft',
@@ -458,7 +464,9 @@ export function SettingsDrawer({
                 void onSaveConfig({
                   ...config,
                   brain_provider: id,
-                  ...(id === 'deepseek' ? { deepseek_model: 'deepseek-flash' } : {}),
+                  ...(id === 'deepseek' && !config.deepseek_model?.trim()
+                    ? { deepseek_model: 'deepseek-flash' }
+                    : {}),
                 })
               }
             >
@@ -499,7 +507,19 @@ export function SettingsDrawer({
             <>
               <div className="setting-row">
                 <span className="row-label">接口模型</span>
-                <span className="row-static-val">deepseek-flash</span>
+                <input
+                  className="row-input"
+                  type="text"
+                  aria-label="DeepSeek 接口模型"
+                  placeholder="默认 deepseek-flash"
+                  value={config.deepseek_model ?? ''}
+                  onChange={(e) =>
+                    void onSaveConfig({
+                      ...config,
+                      deepseek_model: e.target.value,
+                    })
+                  }
+                />
               </div>
               <div className="setting-row">
                 <span className="row-label">DeepSeek 密钥</span>
@@ -512,7 +532,6 @@ export function SettingsDrawer({
                   onChange={(e) =>
                     void onSaveConfig({
                       ...config,
-                      deepseek_model: 'deepseek-flash',
                       deepseek_api_key: e.target.value,
                     })
                   }
@@ -528,11 +547,37 @@ export function SettingsDrawer({
                   onChange={(e) =>
                     void onSaveConfig({
                       ...config,
-                      deepseek_model: 'deepseek-flash',
                       deepseek_base_url: e.target.value,
                     })
                   }
                 />
+              </div>
+              <div className="setting-subblock">
+                <div className="setting-subrow">
+                  <span className="row-sublabel">看图模式</span>
+                  <div className="duration-pills" role="radiogroup" aria-label="DeepSeek 看图模式">
+                    {DEEPSEEK_VISION_OPTIONS.map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={(config.deepseek_vision_mode ?? 'auto') === mode}
+                        className="duration-pill"
+                        onClick={() =>
+                          void onSaveConfig({
+                            ...config,
+                            deepseek_vision_mode: mode,
+                          })
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="setting-helper">
+                  自动：自定义模型默认先试看图，网关不支持时自动降级纯文本并缓存。
+                </p>
               </div>
             </>
           )}

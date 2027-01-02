@@ -563,6 +563,22 @@ fn default_deepseek_model() -> String {
     "deepseek-flash".to_string()
 }
 
+/// Vision attachment strategy for the DeepSeek / OpenAI-compatible provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepSeekVisionMode {
+    /// Try attaching screenshots except for known text-only official IDs (`deepseek-chat` /
+    /// `deepseek-reasoner`), automatically caching per `(endpoint, model)` fallback to text+UIA
+    /// if an endpoint rejects `image_url` with HTTP 400/422.
+    #[default]
+    Auto,
+    /// Always try attaching screenshots (bypassing cached auto-fallback; still retries text-only
+    /// on a single HTTP 400/422 image rejection).
+    ForceOn,
+    /// Never attach screenshots; always send lightweight text + Windows UIA tree.
+    TextOnly,
+}
+
 /// Wake-word conversation window state in Hands-Free mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -608,6 +624,8 @@ pub struct SkydiveConfig {
     pub deepseek_model: String,
     #[serde(default)]
     pub deepseek_base_url: String,
+    #[serde(default)]
+    pub deepseek_vision_mode: DeepSeekVisionMode,
     pub domestic_vendor: DomesticVendor,
     pub domestic_api_key: String,
     pub domestic_endpoint: String,
@@ -657,6 +675,7 @@ impl Default for SkydiveConfig {
             deepseek_api_key: String::new(),
             deepseek_model: default_deepseek_model(),
             deepseek_base_url: String::new(),
+            deepseek_vision_mode: DeepSeekVisionMode::Auto,
             domestic_vendor: DomesticVendor::QwenOmniRealtime,
             domestic_api_key: String::new(),
             domestic_endpoint: String::new(),
@@ -1239,7 +1258,19 @@ mod tests {
         assert_eq!(parsed.deepseek_api_key, "");
         assert_eq!(parsed.deepseek_model, "deepseek-flash");
         assert_eq!(parsed.deepseek_base_url, "");
+        assert_eq!(parsed.deepseek_vision_mode, DeepSeekVisionMode::Auto);
         assert_eq!(parsed.preferred_input_device, None);
+
+        for (mode, expected_json) in [
+            (DeepSeekVisionMode::Auto, r#""auto""#),
+            (DeepSeekVisionMode::ForceOn, r#""force_on""#),
+            (DeepSeekVisionMode::TextOnly, r#""text_only""#),
+        ] {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(s, expected_json);
+            let d: DeepSeekVisionMode = serde_json::from_str(&s).unwrap();
+            assert_eq!(d, mode);
+        }
     }
 
     #[test]
