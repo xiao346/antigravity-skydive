@@ -42,7 +42,7 @@ use ducking::SystemAudioDucker;
 use extension::SpeechExtensionHooks;
 use playback::{AudioPlayer, PlaybackTelemetry};
 use skydive_protocol::VoiceTriggerMode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -87,6 +87,9 @@ pub enum VoiceEvent {
     /// Complete silence-trimmed 16kHz mono RIFF/WAV bytes produced on Right Alt PTT release
     /// or Hands-Free VAD end-of-utterance (ready to send inline to `agy acp`).
     UtteranceWav(Vec<u8>),
+    /// Push-to-Talk recording contained no audible signal (dead/muted/unplugged microphone),
+    /// so blank audio was suppressed instead of emitting `UtteranceWav`.
+    SilentCapture { duration_ms: u32, peak_rms: f32 },
     /// User started speaking (Right Alt pressed or VAD detected speech onset).
     SpeechStarted,
     /// User finished speaking (Right Alt released or VAD detected end of utterance).
@@ -95,6 +98,24 @@ pub enum VoiceEvent {
     BargeInDetected,
     /// Tracks whether AI TTS / PCM playback is currently outputting audio (`true` = speaking).
     PlaybackState(bool),
+}
+
+/// Returns `true` if a RIFF/WAVE PCM buffer contains any audible signal.
+///
+/// Decodes WAV PCM16 and checks if any 20ms frame has RMS >= `0.0015` OR peak `|sample| >= 48`
+/// — ultra-conservative so soft/far-field human voices (`0.005..0.008` RMS) always pass while
+/// muted/unplugged/wrong-jack mics producing digital zero or tiny floor `< 0.0015` are caught.
+pub fn wav_has_audible_signal(wav_bytes: &[u8]) -> bool {
+    let Ok(decoded) = decode_wav_pcm16(wav_bytes) else {
+        return false;
+    };
+    dsp::pcm16_has_audible_signal(&decoded.samples, decoded.sample_rate, decoded.channels)
+}
+
+fn normalize_preferred_input_device(preferred: Option<String>) -> Option<String> {
+    preferred
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Top-level configuration for [`VoiceEngine`].
@@ -268,6 +289,8 @@ struct VoiceEngineInner {
     capturing: Arc<AtomicBool>,
     ptt_active_flag: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
+    preferred_input_device: Arc<Mutex<Option<String>>>,
+    device_change_gen: Arc<AtomicU64>,
     active_input_device: Arc<Mutex<Option<String>>>,
     active_capture_backend: Arc<Mutex<Option<String>>>,
 }
@@ -344,6 +367,8 @@ impl VoiceEngine {
             on_barge_in,
         )));
 
+        let initial_preferred =
+            normalize_preferred_input_device(config.capture.preferred_input_device.clone());
         Self {
             inner: Arc::new(VoiceEngineInner {
                 trigger_mode: Mutex::new(config.trigger_mode),
@@ -362,6 +387,8 @@ impl VoiceEngine {
                 capturing: Arc::new(AtomicBool::new(false)),
                 ptt_active_flag,
                 mic_muted,
+                preferred_input_device: Arc::new(Mutex::new(initial_preferred)),
+                device_change_gen: Arc::new(AtomicU64::new(0)),
                 active_input_device: Arc::new(Mutex::new(None)),
                 active_capture_backend: Arc::new(Mutex::new(None)),
             }),
@@ -399,7 +426,8 @@ impl VoiceEngine {
         }
 
         let worker = CaptureWorker::spawn(
-            self.inner.config.capture.preferred_input_device.clone(),
+            Arc::clone(&self.inner.preferred_input_device),
+            Arc::clone(&self.inner.device_change_gen),
             Arc::clone(&self.inner.processor),
             Arc::clone(&self.inner.capturing),
             Arc::clone(&self.inner.active_input_device),
@@ -455,6 +483,44 @@ impl VoiceEngine {
             .ok()
             .and_then(|g| g.as_ref().map(|w| w.is_running()))
             .unwrap_or(false)
+    }
+
+    /// Returns the currently configured preferred input device override (`None` = auto-follow
+    /// Windows system default microphone).
+    pub fn preferred_input_device(&self) -> Option<String> {
+        self.inner
+            .preferred_input_device
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Updates the preferred microphone input device at runtime without restarting the engine.
+    ///
+    /// Empty or whitespace-only strings are normalized to `None` (auto-follow Windows system
+    /// default). When currently capturing, wakes the capture worker non-blockingly so it
+    /// re-evaluates and reconnects ONLY if the resolved target device actually changed.
+    pub fn set_preferred_input_device(&self, preferred: Option<String>) -> Result<(), VoiceError> {
+        let normalized = normalize_preferred_input_device(preferred);
+        {
+            let mut guard = self
+                .inner
+                .preferred_input_device
+                .lock()
+                .map_err(|_| {
+                    VoiceError::CaptureFailed("preferred_input_device mutex poisoned".into())
+                })?;
+            *guard = normalized;
+        }
+        self.inner.device_change_gen.fetch_add(1, Ordering::AcqRel);
+        if self.is_capturing() {
+            if let Ok(worker_guard) = self.inner.capture_worker.lock() {
+                if let Some(ref worker) = *worker_guard {
+                    worker.notify_device_change();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the exact OS input microphone device name currently opened by `start_capture()`.
@@ -4034,5 +4100,397 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&fresh_root);
+    }
+
+    #[test]
+    fn virtual_headset_and_ai_mics_are_trusted_while_loopback_traps_and_line_in_are_handled() {
+        // 1) Modern virtual-processed headsets and AI mics MUST NOT be blacklisted as loopback
+        //    AND MUST be recognized as valid real mics (`is_physical_mic_name`).
+        for real_mic in [
+            "HyperX Virtual Surround Sound",
+            "NVIDIA Broadcast (Virtual Microphone)",
+            "NVIDIA Broadcast Virtual Microphone",
+            "SteelSeries Sonar - Microphone (Virtual)",
+            "Krisp Microphone",
+            "RTX Voice (Virtual Audio Device)",
+            "Wave Link MicrophoneFX",
+            "Microphone (VB-Audio Virtual Cable)",
+            "麦克风 (Virtual Audio Cable)",
+            "Headset (WH-1000XM5 Hands-Free)",
+            "话筒 (USB Audio Device)",
+            "耳麦 (HyperX Cloud II)",
+        ] {
+            assert!(
+                !is_loopback_device_name(real_mic),
+                "real mic/headset MUST NOT be classified as loopback: {real_mic}"
+            );
+            assert!(
+                is_physical_mic_name(real_mic),
+                "real mic/headset MUST be recognized by is_physical_mic_name: {real_mic}"
+            );
+        }
+
+        // Generic virtual gaming/headset drivers without mic keywords are ALSO not loopback traps.
+        for generic_valid in [
+            "Logitech G HUB / Blue VO!CE Virtual",
+            "Razer THX",
+        ] {
+            assert!(
+                !is_loopback_device_name(generic_valid),
+                "generic non-loopback virtual device MUST NOT be treated as loopback: {generic_valid}"
+            );
+        }
+
+        // 2) Explicit system loopback / stereo-mix traps MUST still be caught cleanly.
+        for loopback in [
+            "立体声混音 (Realtek(R) Audio)",
+            "Stereo Mix (Realtek High Definition Audio)",
+            "StereoMix (Conexant Audio)",
+            "What U Hear (Sound Blaster)",
+            "您听到的声音 (Sound Blaster)",
+            "Wave Out Mix",
+            "Mixage stéréo (Realtek)",
+            "Loopback Virtual Audio",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            "VoiceMeeter Aux Output (VB-Audio VoiceMeeter AUX VAIO)",
+            "Line 1 (Virtual Audio Cable)",
+            "VB-Audio Virtual Cable",
+        ] {
+            assert!(
+                is_loopback_device_name(loopback),
+                "explicit loopback trap MUST be caught: {loopback}"
+            );
+            assert!(
+                !is_physical_mic_name(loopback),
+                "explicit loopback trap MUST NOT be considered a physical mic: {loopback}"
+            );
+        }
+
+        // 3) Trust Windows OS default input whenever it is NOT an explicit loopback trap.
+        let desktop_devs = vec![
+            "麦克风 (Realtek(R) Audio)".to_string(),
+            "HyperX Virtual Surround Sound".to_string(),
+            "NVIDIA Broadcast (Virtual Microphone)".to_string(),
+            "SteelSeries Sonar - Microphone (Virtual)".to_string(),
+            "Logitech G HUB / Blue VO!CE Virtual".to_string(),
+            "Razer THX".to_string(),
+            "Line In (Realtek(R) Audio)".to_string(),
+        ];
+        for default_dev in &desktop_devs {
+            assert_eq!(
+                choose_input_device(Some(default_dev), &desktop_devs, None),
+                Some(InputDeviceChoice::UseDefault),
+                "must trust non-loopback OS default: {default_dev}"
+            );
+        }
+
+        // 4) When escaping an explicit loopback default, real mics beat Line In / S/PDIF / aux ports.
+        let with_virtual_headset = vec![
+            "立体声混音 (Realtek(R) Audio)".to_string(),
+            "Line In (Realtek(R) Audio)".to_string(),
+            "S/PDIF Interface (Realtek)".to_string(),
+            "HyperX Virtual Surround Sound".to_string(),
+        ];
+        assert_eq!(
+            choose_input_device(
+                Some("立体声混音 (Realtek(R) Audio)"),
+                &with_virtual_headset,
+                None,
+            ),
+            Some(InputDeviceChoice::UseCandidate(3)),
+            "escaping 立体声混音 must pick HyperX Virtual Surround Sound over Line In & S/PDIF"
+        );
+
+        let with_krisp = vec![
+            "CABLE Output (VB-Audio Virtual Cable)".to_string(),
+            "线路输入 (Realtek(R) Audio)".to_string(),
+            "Digital Audio (S/PDIF)".to_string(),
+            "Krisp Microphone".to_string(),
+        ];
+        assert_eq!(
+            choose_input_device(
+                Some("CABLE Output (VB-Audio Virtual Cable)"),
+                &with_krisp,
+                None,
+            ),
+            Some(InputDeviceChoice::UseCandidate(3))
+        );
+
+        // 5) Generic non-loopback non-aux devices beat passive/often-unplugged ports.
+        let generic_vs_passive = vec![
+            "Stereo Mix (Realtek High Definition Audio)".to_string(),
+            "Line In (Realtek(R) Audio)".to_string(),
+            "线路输入 (Realtek(R) Audio)".to_string(),
+            "SPDIF In".to_string(),
+            "Digital Audio Interface".to_string(),
+            "Aux In (Sound Card)".to_string(),
+            "CD Audio".to_string(),
+            "MIDI Input".to_string(),
+            "Razer THX".to_string(),
+        ];
+        assert_eq!(
+            choose_input_device(
+                Some("Stereo Mix (Realtek High Definition Audio)"),
+                &generic_vs_passive,
+                None,
+            ),
+            Some(InputDeviceChoice::UseCandidate(8)),
+            "generic non-loopback non-aux device must beat passive Line In/S/PDIF/Aux/CD/MIDI ports"
+        );
+
+        // 6) Passive ports (Line In) are still usable as last-resort fallback when nothing else exists.
+        let only_loopback_and_line_in = vec![
+            "立体声混音 (Realtek(R) Audio)".to_string(),
+            "Line In (Realtek(R) Audio)".to_string(),
+        ];
+        assert_eq!(
+            choose_input_device(
+                Some("立体声混音 (Realtek(R) Audio)"),
+                &only_loopback_and_line_in,
+                None,
+            ),
+            Some(InputDeviceChoice::UseCandidate(1)),
+            "Line In must still be usable if no real mic or generic non-aux input exists"
+        );
+    }
+
+    #[test]
+    fn wav_has_audible_signal_catches_dead_mic_and_passes_soft_voice() {
+        // Invalid / empty WAV buffers -> false.
+        assert!(!wav_has_audible_signal(&[]));
+        assert!(!wav_has_audible_signal(b"not a wav"));
+        let empty_wav = encode_wav_pcm16(&[], TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(!wav_has_audible_signal(&empty_wav));
+
+        // Pure digital zero (dead/muted/unplugged mic) -> false.
+        let zero_pcm = vec![0i16; TARGET_CAPTURE_SAMPLE_RATE as usize];
+        let zero_wav = encode_wav_pcm16(&zero_pcm, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(
+            !wav_has_audible_signal(&zero_wav),
+            "pure digital silence must be flagged as non-audible"
+        );
+
+        // Tiny sub-floor electrical noise (< 0.0015 RMS and peak < 48) -> false.
+        let tiny_floor_pcm = vec![30i16; FRAME_SAMPLES_16K_20MS * 20];
+        let tiny_floor_wav = encode_wav_pcm16(&tiny_floor_pcm, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(
+            !wav_has_audible_signal(&tiny_floor_wav),
+            "tiny floor (<0.0015 RMS, <48 peak) must be flagged as non-audible"
+        );
+
+        // Exact boundary just under both thresholds (47 / 32768 = 0.001434 < 0.0015, peak 47 < 48).
+        let below_thresh_wav =
+            encode_wav_pcm16(&vec![47i16; FRAME_SAMPLES_16K_20MS * 4], TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(!wav_has_audible_signal(&below_thresh_wav));
+
+        // Peak sample >= 48 (including i16::MIN without overflow) -> true.
+        let peak_48_wav = encode_wav_pcm16(&[0, 0, 48, 0], TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(wav_has_audible_signal(&peak_48_wav));
+        let min_i16_wav = encode_wav_pcm16(&[0, i16::MIN, 0], TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(wav_has_audible_signal(&min_i16_wav));
+
+        // Soft / far-field human voices (0.005 and 0.008 RMS) MUST ALWAYS pass!
+        let soft_005 = sine_wave_i16(
+            TARGET_CAPTURE_SAMPLE_RATE,
+            440.0,
+            0.0071, // RMS ~0.005
+            FRAME_SAMPLES_16K_20MS * 25,
+        );
+        let soft_005_rms = compute_rms_i16(&soft_005);
+        assert!(
+            (0.0045..=0.0055).contains(&soft_005_rms),
+            "expected ~0.005 RMS fixture, got {soft_005_rms}"
+        );
+        let soft_005_wav = encode_wav_pcm16(&soft_005, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(
+            wav_has_audible_signal(&soft_005_wav),
+            "soft 0.005 RMS voice MUST pass wav_has_audible_signal"
+        );
+
+        let soft_008 = sine_wave_i16(
+            TARGET_CAPTURE_SAMPLE_RATE,
+            440.0,
+            0.0113, // RMS ~0.008
+            FRAME_SAMPLES_16K_20MS * 25,
+        );
+        let soft_008_rms = compute_rms_i16(&soft_008);
+        assert!(
+            (0.0075..=0.0085).contains(&soft_008_rms),
+            "expected ~0.008 RMS fixture, got {soft_008_rms}"
+        );
+        let soft_008_wav = encode_wav_pcm16(&soft_008, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(
+            wav_has_audible_signal(&soft_008_wav),
+            "soft 0.008 RMS voice MUST pass wav_has_audible_signal"
+        );
+
+        // A single 20ms soft syllable inside 2 seconds of silence MUST still pass!
+        let mut sparse = vec![0i16; TARGET_CAPTURE_SAMPLE_RATE as usize * 2];
+        let syllable = sine_wave_i16(TARGET_CAPTURE_SAMPLE_RATE, 500.0, 0.0085, FRAME_SAMPLES_16K_20MS);
+        sparse[16_000..16_000 + FRAME_SAMPLES_16K_20MS].copy_from_slice(&syllable);
+        let sparse_wav = encode_wav_pcm16(&sparse, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        assert!(
+            wav_has_audible_signal(&sparse_wav),
+            "20ms soft syllable inside long silence MUST pass wav_has_audible_signal"
+        );
+    }
+
+    #[test]
+    fn ptt_finish_emits_silent_capture_on_dead_mic_and_utterance_wav_on_soft_speech() {
+        let engine = VoiceEngine::new(VoiceConfig {
+            disable_hardware_audio: true,
+            trigger_mode: VoiceTriggerMode::PushToTalkRightAlt,
+            ..Default::default()
+        });
+        let mut rx = engine.subscribe();
+
+        // 1) Pure digital zero during PTT (500ms) -> SilentCapture, ZERO UtteranceWav!
+        engine.set_ptt_active(true);
+        let dead_mic = vec![0i16; FRAME_SAMPLES_16K_20MS * 25]; // 500ms
+        engine.feed_pcm_16k(&dead_mic);
+        engine.set_ptt_active(false);
+
+        let mut silent_ev: Option<(u32, f32)> = None;
+        let mut saw_wav = false;
+        let mut saw_end = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEvent::SpeechEnded => saw_end = true,
+                VoiceEvent::SilentCapture {
+                    duration_ms,
+                    peak_rms,
+                } => silent_ev = Some((duration_ms, peak_rms)),
+                VoiceEvent::UtteranceWav(_) => saw_wav = true,
+                _ => {}
+            }
+        }
+        assert!(saw_end, "expected SpeechEnded even on silent capture");
+        assert!(
+            !saw_wav,
+            "pure digital zero PTT capture MUST NOT emit UtteranceWav"
+        );
+        let (dur_ms, peak_rms) = silent_ev.expect("expected SilentCapture on dead/zero PTT audio");
+        assert_eq!(dur_ms, 500);
+        assert_eq!(peak_rms, 0.0);
+
+        // 2) Tiny sub-threshold electrical hum floor (amplitude 0.0006 -> peak ~20, RMS ~0.0004)
+        //    during PTT (400ms) -> SilentCapture, ZERO UtteranceWav!
+        let tiny_floor = pseudo_noise_i16(0xDEAD_BEEF, 0.0006, FRAME_SAMPLES_16K_20MS * 20);
+        engine.set_ptt_active(true);
+        engine.feed_pcm_16k(&tiny_floor);
+        engine.set_ptt_active(false);
+
+        let mut tiny_silent: Option<(u32, f32)> = None;
+        let mut tiny_wav = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEvent::SilentCapture {
+                    duration_ms,
+                    peak_rms,
+                } => tiny_silent = Some((duration_ms, peak_rms)),
+                VoiceEvent::UtteranceWav(_) => tiny_wav = true,
+                _ => {}
+            }
+        }
+        assert!(!tiny_wav, "sub-floor noise PTT MUST NOT emit UtteranceWav");
+        let (tiny_dur, tiny_rms) =
+            tiny_silent.expect("expected SilentCapture on sub-floor dead-mic PTT audio");
+        assert_eq!(tiny_dur, 400);
+        assert!(tiny_rms < 0.0015, "expected peak_rms < 0.0015, got {tiny_rms}");
+
+        // 3) Soft human speech (0.006 RMS) during PTT -> MUST emit UtteranceWav, NO SilentCapture!
+        let soft_speech = sine_wave_i16(
+            TARGET_CAPTURE_SAMPLE_RATE,
+            440.0,
+            0.0085, // RMS ~0.006
+            FRAME_SAMPLES_16K_20MS * 20,
+        );
+        let soft_rms = compute_rms_i16(&soft_speech);
+        assert!(
+            (0.005..=0.007).contains(&soft_rms),
+            "expected ~0.006 RMS soft speech fixture, got {soft_rms}"
+        );
+        engine.set_ptt_active(true);
+        engine.feed_pcm_16k(&soft_speech);
+        engine.set_ptt_active(false);
+
+        let mut soft_silent = false;
+        let mut soft_wav: Option<Vec<u8>> = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEvent::SilentCapture { .. } => soft_silent = true,
+                VoiceEvent::UtteranceWav(w) => soft_wav = Some(w),
+                _ => {}
+            }
+        }
+        assert!(
+            !soft_silent,
+            "soft 0.006 RMS human speech MUST NOT trigger SilentCapture"
+        );
+        let wav = soft_wav.expect("soft 0.006 RMS human speech MUST emit UtteranceWav");
+        assert!(
+            wav_has_audible_signal(&wav),
+            "emitted soft-speech WAV must pass wav_has_audible_signal"
+        );
+    }
+
+    #[test]
+    fn set_preferred_input_device_normalizes_and_tracks_generation() {
+        let mut cfg = VoiceConfig {
+            disable_hardware_audio: true,
+            ..Default::default()
+        };
+        cfg.capture.preferred_input_device = Some("   ".into());
+
+        let engine = VoiceEngine::new(cfg);
+        assert_eq!(
+            engine.preferred_input_device(),
+            None,
+            "whitespace-only initial preferred_input_device must normalize to None"
+        );
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 0);
+
+        let t0 = std::time::Instant::now();
+        engine
+            .set_preferred_input_device(Some("  HyperX Virtual Surround Sound  ".into()))
+            .expect("set_preferred_input_device should succeed");
+        assert!(
+            t0.elapsed() < Duration::from_millis(5),
+            "set_preferred_input_device must be non-blocking/fast"
+        );
+        assert_eq!(
+            engine.preferred_input_device().as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 1);
+
+        // Empty and whitespace strings normalize cleanly back to None (Auto-follow system default).
+        engine
+            .set_preferred_input_device(Some("".into()))
+            .expect("empty preferred should normalize to None");
+        assert_eq!(engine.preferred_input_device(), None);
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 2);
+
+        engine
+            .set_preferred_input_device(Some(" \t\r\n ".into()))
+            .expect("whitespace preferred should normalize to None");
+        assert_eq!(engine.preferred_input_device(), None);
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 3);
+
+        engine
+            .set_preferred_input_device(Some("NVIDIA Broadcast (Virtual Microphone)".into()))
+            .expect("should accept virtual mic name");
+        assert_eq!(
+            engine.preferred_input_device().as_deref(),
+            Some("NVIDIA Broadcast (Virtual Microphone)")
+        );
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 4);
+
+        engine
+            .set_preferred_input_device(None)
+            .expect("None should reset to auto");
+        assert_eq!(engine.preferred_input_device(), None);
+        assert_eq!(engine.inner.device_change_gen.load(Ordering::Acquire), 5);
     }
 }

@@ -2,9 +2,13 @@
 //! optional opt-in WASAPI `AudioCategory_Communications`) and clean 20ms framing pipeline.
 //!
 //! Features:
-//! - Smart physical microphone selection that automatically escapes Windows virtual/loopback
-//!   traps (`立体声混音`, `Stereo Mix`, `What U Hear`, `Virtual`, `CABLE Output`) and prefers a
-//!   real physical mic (`麦克风`, `Microphone`, `Mic`, `Array`, `Headset`, `USB Audio`).
+//! - Smart microphone selection that trusts Windows OS default input whenever it is not an
+//!   explicit system loopback/stereo-mix trap (`立体声混音`, `Stereo Mix`, `What U Hear`,
+//!   `CABLE Output`, `VoiceMeeter Output`) while protecting modern virtual-processed headsets
+//!   and microphones (`HyperX Virtual Surround Sound`, `NVIDIA Broadcast`, `SteelSeries Sonar`,
+//!   `Krisp`, etc.) and deprioritizing passive/often-unplugged ports (`Line In`, `S/PDIF`).
+//! - Zero-overhead hot-follow of Windows default capture endpoint changes plus non-blocking
+//!   runtime preferred-device switching without touching the real-time audio callback.
 //! - Rock-solid `cpal` default capture backend with automatic self-healing reconnect on stream
 //!   errors or audio stalls so microphone capture NEVER silently dies.
 //! - Transparent single-stage 80 Hz 2nd-order Butterworth high-pass filter (`BiquadHighPass`)
@@ -23,8 +27,9 @@
 use crate::aec::{AcousticEchoCanceller, LoopbackReferenceBuffer};
 use crate::dsp::{
     compute_rms_i16, compute_voice_band_ratio_16k, compute_zcr_i16, encode_wav_pcm16,
-    prepare_utterance_for_asr, trim_silence_pcm16, AmplitudeMeter, BiquadHighPass,
-    CascadedHighPass, LinearResampler, FRAME_SAMPLES_16K_20MS, TARGET_CAPTURE_SAMPLE_RATE,
+    pcm16_signal_peaks, prepare_utterance_for_asr, trim_silence_pcm16, AmplitudeMeter,
+    BiquadHighPass, CascadedHighPass, LinearResampler, AUDIBLE_MIN_FRAME_RMS,
+    AUDIBLE_MIN_PEAK_ABS, FRAME_SAMPLES_16K_20MS, TARGET_CAPTURE_SAMPLE_RATE,
 };
 use crate::ducking::SystemAudioDucker;
 use crate::extension::SpeechExtensionHooks;
@@ -59,6 +64,10 @@ const CLICK_VOICE_BAND_MIN_RATIO: f32 = 0.28;
 
 /// Maximum silence/callback stall duration before `cpal` capture triggers a self-healing reconnect.
 const CPAL_STREAM_STALL_TIMEOUT_MS: u64 = 4_000;
+
+/// Monitor loop tick interval for checking Windows default capture endpoint ID changes when
+/// auto-following (`16 * 120ms ≈ 1.92s`, <0.1ms per check with zero device enumeration when unchanged).
+const DEFAULT_ENDPOINT_CHECK_TICKS: u32 = 16;
 
 /// Duration (ms) after a physical keystroke or mouse click during which Hands-Free VAD arms
 /// stricter anti-keystroke acoustic verification.
@@ -810,6 +819,26 @@ impl CaptureProcessor {
             return;
         }
 
+        // Ultra-conservative dead-mic / pure-silence guard: never drop soft/far-field human
+        // speech (0.005..0.008 RMS), while cleanly catching muted/unplugged/wrong-jack mics so
+        // blank audio is never dispatched to the AI brain.
+        let (max_frame_rms, max_abs) = pcm16_signal_peaks(&raw, TARGET_CAPTURE_SAMPLE_RATE, 1);
+        if max_frame_rms < AUDIBLE_MIN_FRAME_RMS && max_abs < AUDIBLE_MIN_PEAK_ABS {
+            let duration_ms = ((raw.len() as u64 * 1000) / TARGET_CAPTURE_SAMPLE_RATE as u64)
+                .min(u32::MAX as u64) as u32;
+            debug!(
+                duration_ms,
+                peak_rms = max_frame_rms,
+                max_abs,
+                "PTT capture contained no audible signal; emitting SilentCapture instead of UtteranceWav"
+            );
+            let _ = self.events.send(VoiceEvent::SilentCapture {
+                duration_ms,
+                peak_rms: max_frame_rms,
+            });
+            return;
+        }
+
         let adaptive_trim_rms = self.cfg.trim_threshold_rms.max(trim_noise * 1.45);
         let trimmed = trim_silence_pcm16(
             &raw,
@@ -863,23 +892,29 @@ impl CaptureProcessor {
     }
 }
 
+pub(crate) enum CaptureControl {
+    Stop,
+    DevicePreferenceChanged,
+}
+
 /// Active input capture stream hosted on a dedicated OS thread.
 pub(crate) struct CaptureWorker {
     stop_flag: Arc<AtomicBool>,
-    stop_tx: mpsc::Sender<()>,
+    ctrl_tx: mpsc::Sender<CaptureControl>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CaptureWorker {
     pub fn spawn(
-        preferred_device: Option<String>,
+        preferred_device: Arc<Mutex<Option<String>>>,
+        device_change_gen: Arc<AtomicU64>,
         processor: Arc<Mutex<CaptureProcessor>>,
         active_flag: Arc<AtomicBool>,
         active_device_name: Arc<Mutex<Option<String>>>,
         active_backend_name: Arc<Mutex<Option<String>>>,
     ) -> Result<Self, VoiceError> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), VoiceError>>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<CaptureControl>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_bg = Arc::clone(&stop_flag);
 
@@ -889,12 +924,13 @@ impl CaptureWorker {
                 let mut ready_sent = false;
                 match open_and_run_cpal_capture(
                     preferred_device,
+                    device_change_gen,
                     processor,
                     Arc::clone(&active_device_name),
                     Arc::clone(&active_backend_name),
                     &ready_tx,
                     &mut ready_sent,
-                    stop_rx,
+                    ctrl_rx,
                     stop_flag_bg,
                 ) {
                     Ok(()) => {}
@@ -917,7 +953,7 @@ impl CaptureWorker {
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
-                stop_tx,
+                ctrl_tx,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -926,7 +962,7 @@ impl CaptureWorker {
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
-                let _ = stop_tx.send(());
+                let _ = ctrl_tx.send(CaptureControl::Stop);
                 let _ = thread.join();
                 Err(VoiceError::CaptureFailed(
                     "timed out waiting for microphone stream initialization".into(),
@@ -934,42 +970,25 @@ impl CaptureWorker {
             }
         }
     }
+
+    /// Wakes the capture monitor thread immediately (non-blocking) to re-evaluate the preferred
+    /// input device and reconnect only if the resolved target device actually changed.
+    pub fn notify_device_change(&self) {
+        let _ = self.ctrl_tx.send(CaptureControl::DevicePreferenceChanged);
+    }
 }
 
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        let _ = self.stop_tx.send(());
+        let _ = self.ctrl_tx.send(CaptureControl::Stop);
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
     }
 }
 
-/// Returns `true` if the audio endpoint name looks like a virtual loopback / stereo-mix trap
-/// (such as Windows `立体声混音 (Realtek(R) Audio)` or `Stereo Mix`) rather than a real mic.
-pub fn is_loopback_device_name(name: &str) -> bool {
-    let lc = name.to_lowercase();
-    const LOOPBACK_KEYWORDS: &[&str] = &[
-        "立体声混音",
-        "stereo mix",
-        "what u hear",
-        "loopback",
-        "virtual",
-        "cable output",
-        "wave out mix",
-        "mixage stéréo",
-        "voicemeeter out",
-    ];
-    LOOPBACK_KEYWORDS.iter().any(|kw| lc.contains(kw))
-}
-
-/// Returns `true` if the audio endpoint name strongly indicates a real physical microphone.
-pub fn is_physical_mic_name(name: &str) -> bool {
-    if is_loopback_device_name(name) {
-        return false;
-    }
-    let lc = name.to_lowercase();
+fn has_mic_or_headset_keyword(lc: &str) -> bool {
     const MIC_KEYWORDS: &[&str] = &[
         "麦克风",
         "话筒",
@@ -977,14 +996,78 @@ pub fn is_physical_mic_name(name: &str) -> bool {
         "阵列",
         "microphone",
         "headset",
-        "array",
+        "surround",
+        "hyperx",
+        "nvidia broadcast",
+        "rtx voice",
+        "krisp",
+        "sonar",
+        "wave link",
+        "hands-free",
         "usb audio",
+        "array",
     ];
     if MIC_KEYWORDS.iter().any(|kw| lc.contains(kw)) {
         return true;
     }
     lc.split(|c: char| !c.is_alphanumeric())
         .any(|token| token == "mic")
+}
+
+fn is_passive_aux_port_name(name: &str) -> bool {
+    let lc = name.to_lowercase();
+    const PASSIVE_AUX_KEYWORDS: &[&str] = &[
+        "line in",
+        "line-in",
+        "线路输入",
+        "spdif",
+        "s/pdif",
+        "digital audio",
+        "aux in",
+        "aux-in",
+        "cd audio",
+        "midi",
+    ];
+    PASSIVE_AUX_KEYWORDS.iter().any(|kw| lc.contains(kw))
+}
+
+/// Returns `true` if the audio endpoint name looks like an explicit system loopback / stereo-mix
+/// trap (such as Windows `立体声混音 (Realtek(R) Audio)`, `Stereo Mix`, or `CABLE Output`)
+/// rather than a real microphone or headset.
+pub fn is_loopback_device_name(name: &str) -> bool {
+    let lc = name.to_lowercase();
+    const EXPLICIT_LOOPBACK_KEYWORDS: &[&str] = &[
+        "立体声混音",
+        "stereo mix",
+        "stereomix",
+        "what u hear",
+        "您听到的声音",
+        "wave out mix",
+        "mixage stéréo",
+        "loopback",
+        "cable output",
+        "voicemeeter out",
+        "voicemeeter aux output",
+    ];
+    if EXPLICIT_LOOPBACK_KEYWORDS.iter().any(|kw| lc.contains(kw)) {
+        return true;
+    }
+    const VIRTUAL_CABLE_KEYWORDS: &[&str] = &["virtual audio cable", "vb-audio virtual"];
+    if VIRTUAL_CABLE_KEYWORDS.iter().any(|kw| lc.contains(kw)) {
+        return !has_mic_or_headset_keyword(&lc);
+    }
+    false
+}
+
+/// Returns `true` if the audio endpoint name strongly indicates a real microphone or headset
+/// (including driver-processed virtual mics/headsets like `HyperX Virtual Surround Sound`,
+/// `NVIDIA Broadcast (Virtual Microphone)`, `SteelSeries Sonar`, and `Krisp`).
+pub fn is_physical_mic_name(name: &str) -> bool {
+    if is_loopback_device_name(name) {
+        return false;
+    }
+    let lc = name.to_lowercase();
+    has_mic_or_headset_keyword(&lc)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,11 +1079,13 @@ pub(crate) enum InputDeviceChoice {
 /// Deterministic input device selector shared by live WASAPI / `cpal` capture and unit tests.
 ///
 /// Priority:
-/// 1. Explicit `preferred` substring match if provided and found.
-/// 2. OS `default_name` if present AND NOT a loopback/stereo-mix trap.
-/// 3. First real physical microphone (`is_physical_mic_name`) among `candidates`.
-/// 4. First non-loopback input device among `candidates`.
-/// 5. Fallback to `default_name` or first candidate if no non-loopback device exists.
+/// 1. Explicit `preferred` match (exact case-insensitive first, then substring) if found.
+/// 2. OS `default_name` (`UseDefault`) whenever present AND NOT an explicit loopback trap.
+/// 3. Escaping a missing or loopback default:
+///    a) First real microphone/headset (`is_physical_mic_name`) among `candidates`.
+///    b) First generic non-loopback, non-passive-aux device among `candidates`.
+///    c) First remaining non-loopback device (including passive ports like `Line In`/`S/PDIF`).
+/// 4. Fallback to `default_name` or first candidate if no non-loopback device exists.
 pub(crate) fn choose_input_device(
     default_name: Option<&str>,
     candidates: &[String],
@@ -1010,7 +1095,12 @@ pub(crate) fn choose_input_device(
         let pref_lc = pref.to_lowercase();
         if let Some(idx) = candidates
             .iter()
-            .position(|name| name.to_lowercase().contains(&pref_lc))
+            .position(|name| name.to_lowercase() == pref_lc)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|name| name.to_lowercase().contains(&pref_lc))
+            })
         {
             return Some(InputDeviceChoice::UseCandidate(idx));
         }
@@ -1022,8 +1112,15 @@ pub(crate) fn choose_input_device(
         }
     }
 
-    // Default input device is missing OR is a loopback/stereo-mix trap: actively hunt for a real mic!
+    // Default input device is missing OR is an explicit loopback/stereo-mix trap:
+    // rank fallback candidates with real mics first, generic inputs next, and passive ports last.
     if let Some(idx) = candidates.iter().position(|n| is_physical_mic_name(n)) {
+        return Some(InputDeviceChoice::UseCandidate(idx));
+    }
+    if let Some(idx) = candidates
+        .iter()
+        .position(|n| !is_loopback_device_name(n) && !is_passive_aux_port_name(n))
+    {
         return Some(InputDeviceChoice::UseCandidate(idx));
     }
     if let Some(idx) = candidates.iter().position(|n| !is_loopback_device_name(n)) {
@@ -1103,7 +1200,7 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device, VoiceErr
                     if is_loopback_device_name(def_name) {
                         warn!(
                             device = %def_name,
-                            "Only loopback/virtual default input device is available; using fallback"
+                            "Only loopback default input device is available; using fallback"
                         );
                     }
                 }
@@ -1118,12 +1215,13 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device, VoiceErr
             let (dev, chosen_name) = pool.into_iter().nth(idx).ok_or_else(|| {
                 VoiceError::DeviceUnavailable("selected microphone index out of bounds".into())
             })?;
+            let has_preferred = preferred.map(str::trim).is_some_and(|p| !p.is_empty());
             if let Some(ref def_name) = default_name {
-                if preferred.is_none() && is_loopback_device_name(def_name) {
+                if !has_preferred && is_loopback_device_name(def_name) {
                     info!(
                         skipped_default = %def_name,
                         chosen_mic = %chosen_name,
-                        "Escaped Windows loopback/stereo-mix trap; selected physical microphone"
+                        "Escaped Windows loopback/stereo-mix trap; selected microphone"
                     );
                 }
             }
@@ -1243,17 +1341,140 @@ fn open_cpal_input_stream(
     Ok((stream, dev_name))
 }
 
+#[cfg(windows)]
+mod default_endpoint {
+    use std::ffi::c_void;
+    use windows::core::PWSTR;
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, eMultimedia, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ,
+    };
+
+    struct ComMtaGuard(bool);
+    impl ComMtaGuard {
+        fn enter() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self(hr.is_ok())
+        }
+    }
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn pwstr_to_string_and_free(ptr: PWSTR) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { ptr.to_string().ok() };
+        unsafe { CoTaskMemFree(Some(ptr.0 as *const c_void)) };
+        s
+    }
+
+    fn device_friendly_name(device: &IMMDevice) -> Option<String> {
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+        let prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+        let pwstr = unsafe { PropVariantToStringAlloc(&prop) }.ok()?;
+        pwstr_to_string_and_free(pwstr)
+    }
+
+    /// Lightweight Windows default capture endpoint ID probe hosted strictly on the dedicated
+    /// `skydive-voice-capture` worker thread (NEVER touched by the real-time `cpal` audio callback).
+    pub(super) struct DefaultCaptureEndpointProbe {
+        // Declared BEFORE `_com` so the COM interface is released before `CoUninitialize()`.
+        enumerator: Option<IMMDeviceEnumerator>,
+        _com: ComMtaGuard,
+    }
+
+    impl DefaultCaptureEndpointProbe {
+        pub(super) fn new() -> Self {
+            let com = ComMtaGuard::enter();
+            let enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+            Self {
+                enumerator,
+                _com: com,
+            }
+        }
+
+        /// Queries only the current Windows default capture endpoint ID (`eCapture`, `eConsole`,
+        /// falling back to `eMultimedia`) with zero device-list enumeration (<0.1ms).
+        pub(super) fn current_default_capture_id(&self) -> Option<String> {
+            let enumerator = self.enumerator.as_ref()?;
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) })
+                .ok()?;
+            let id_pwstr = unsafe { device.GetId() }.ok()?;
+            pwstr_to_string_and_free(id_pwstr).filter(|s| !s.is_empty())
+        }
+
+        /// Checks whether the Windows default capture endpoint ID changed relative to `observed_id`.
+        ///
+        /// When unchanged (the 99.99% steady state), returns `None` immediately with zero
+        /// property-store queries and zero device enumeration. Only when the endpoint ID actually
+        /// changed does it update `*observed_id` and return `Some(friendly_name)`.
+        pub(super) fn check_default_capture_changed(
+            &self,
+            observed_id: &mut Option<String>,
+        ) -> Option<Option<String>> {
+            let enumerator = self.enumerator.as_ref()?;
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) })
+                .ok()?;
+            let id_pwstr = unsafe { device.GetId() }.ok()?;
+            let cur_id = pwstr_to_string_and_free(id_pwstr).filter(|s| !s.is_empty())?;
+            if observed_id.as_deref() == Some(cur_id.as_str()) {
+                return None;
+            }
+            *observed_id = Some(cur_id);
+            Some(device_friendly_name(&device))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod default_endpoint {
+    pub(super) struct DefaultCaptureEndpointProbe;
+
+    impl DefaultCaptureEndpointProbe {
+        pub(super) fn new() -> Self {
+            Self
+        }
+
+        pub(super) fn current_default_capture_id(&self) -> Option<String> {
+            None
+        }
+
+        pub(super) fn check_default_capture_changed(
+            &self,
+            _observed_id: &mut Option<String>,
+        ) -> Option<Option<String>> {
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_and_run_cpal_capture(
-    preferred_device: Option<String>,
+    preferred_device: Arc<Mutex<Option<String>>>,
+    device_change_gen: Arc<AtomicU64>,
     processor: Arc<Mutex<CaptureProcessor>>,
     active_device_name: Arc<Mutex<Option<String>>>,
     active_backend_name: Arc<Mutex<Option<String>>>,
     ready_tx: &mpsc::Sender<Result<(), VoiceError>>,
     ready_sent: &mut bool,
-    stop_rx: mpsc::Receiver<()>,
+    ctrl_rx: mpsc::Receiver<CaptureControl>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), VoiceError> {
+    let endpoint_probe = default_endpoint::DefaultCaptureEndpointProbe::new();
     let mut reconnect_backoff_ms = 250u64;
 
     loop {
@@ -1261,11 +1482,17 @@ fn open_and_run_cpal_capture(
             break;
         }
 
+        // Snapshot generation BEFORE reading preference and OS default ID BEFORE opening stream
+        // so any concurrent preference change or device switch is caught immediately in monitor loop.
+        let mut observed_gen = device_change_gen.load(Ordering::Acquire);
+        let cur_preferred = preferred_device.lock().ok().and_then(|g| g.clone());
+        let mut observed_default_id = endpoint_probe.current_default_capture_id();
+
         let stream_errored = Arc::new(AtomicBool::new(false));
         let last_callback_ms = Arc::new(AtomicU64::new(now_ms()));
 
         let (stream, dev_name) = match open_cpal_input_stream(
-            preferred_device.as_deref(),
+            cur_preferred.as_deref(),
             Arc::clone(&processor),
             Arc::clone(&stream_errored),
             Arc::clone(&last_callback_ms),
@@ -1281,11 +1508,15 @@ fn open_and_run_cpal_capture(
                     retry_ms = reconnect_backoff_ms,
                     "cpal microphone reconnect failed; retrying shortly"
                 );
-                match stop_rx.recv_timeout(Duration::from_millis(reconnect_backoff_ms)) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                match ctrl_rx.recv_timeout(Duration::from_millis(reconnect_backoff_ms)) {
+                    Ok(CaptureControl::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(CaptureControl::DevicePreferenceChanged) => {
+                        reconnect_backoff_ms = 250;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(2_000);
+                    }
                 }
-                reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(2_000);
                 continue;
             }
         };
@@ -1293,7 +1524,7 @@ fn open_and_run_cpal_capture(
         reconnect_backoff_ms = 250;
 
         if let Ok(mut name_guard) = active_device_name.lock() {
-            *name_guard = Some(dev_name);
+            *name_guard = Some(dev_name.clone());
         }
         if let Ok(mut backend_guard) = active_backend_name.lock() {
             *backend_guard = Some("cpal".into());
@@ -1303,32 +1534,117 @@ fn open_and_run_cpal_capture(
             let _ = ready_tx.send(Ok(()));
             *ready_sent = true;
         } else {
-            info!("cpal microphone capture self-healed and reconnected");
+            info!(device = %dev_name, "cpal microphone capture connected");
         }
 
-        // Monitor stream health cheaply until stopped or a stream error/stall occurs.
+        // Monitor stream health, runtime preference switches, and OS default hot-follow cheaply.
         let mut needs_reconnect = false;
+        let mut reconnect_delay_ms = 200u64;
+        let mut monitor_ticks: u32 = 0;
+
         loop {
-            match stop_rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
+            let mut pref_wakeup = false;
+            match ctrl_rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(CaptureControl::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(CaptureControl::DevicePreferenceChanged) => {
+                    pref_wakeup = true;
+                    // Coalesce rapid preference updates while respecting Stop immediately.
+                    let mut stop_requested = false;
+                    loop {
+                        match ctrl_rx.try_recv() {
+                            Ok(CaptureControl::DevicePreferenceChanged) => {}
+                            Ok(CaptureControl::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                                stop_requested = true;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
                     }
-                    if stream_errored.load(Ordering::Acquire) {
-                        needs_reconnect = true;
-                        break;
-                    }
-                    let stalled_ms = now_ms().saturating_sub(last_callback_ms.load(Ordering::Relaxed));
-                    if stalled_ms >= CPAL_STREAM_STALL_TIMEOUT_MS {
-                        warn!(
-                            stalled_ms,
-                            "cpal capture delivered no audio callbacks; triggering self-healing reconnect"
-                        );
-                        needs_reconnect = true;
+                    if stop_requested {
                         break;
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            if stream_errored.load(Ordering::Acquire) {
+                needs_reconnect = true;
+                break;
+            }
+
+            // 1) Runtime preferred-device switch: re-evaluate immediately when `device_change_gen`
+            //    advanced and reconnect ONLY if the resolved target device differs from `dev_name`.
+            let latest_gen = device_change_gen.load(Ordering::Acquire);
+            if latest_gen != observed_gen {
+                observed_gen = latest_gen;
+                let new_preferred = preferred_device.lock().ok().and_then(|g| g.clone());
+                let target = select_best_input_device_name(new_preferred.as_deref());
+                if target.as_deref() != Some(dev_name.as_str()) {
+                    info!(
+                        old_device = %dev_name,
+                        new_device = ?target,
+                        preferred = ?new_preferred,
+                        "Preferred input device changed; switching capture stream"
+                    );
+                    needs_reconnect = true;
+                    reconnect_delay_ms = 0;
+                    break;
+                }
+                if new_preferred.is_none() {
+                    observed_default_id = endpoint_probe.current_default_capture_id();
+                }
+            }
+            if pref_wakeup {
+                continue;
+            }
+
+            // 2) Auto-follow Windows default capture endpoint (~2s cadence, <0.1ms ID check,
+            //    0 device enumeration when unchanged).
+            monitor_ticks = monitor_ticks.wrapping_add(1);
+            if monitor_ticks.is_multiple_of(DEFAULT_ENDPOINT_CHECK_TICKS) {
+                let is_auto = preferred_device
+                    .lock()
+                    .ok()
+                    .map(|g| g.is_none())
+                    .unwrap_or(true);
+                if is_auto {
+                    if let Some(new_default_name) =
+                        endpoint_probe.check_default_capture_changed(&mut observed_default_id)
+                    {
+                        let target = select_best_input_device_name(None);
+                        let os_default_is_non_loopback = new_default_name
+                            .as_deref()
+                            .is_some_and(|n| !is_loopback_device_name(n));
+                        if target.as_deref() != Some(dev_name.as_str())
+                            || os_default_is_non_loopback
+                        {
+                            info!(
+                                old_device = %dev_name,
+                                new_default = ?new_default_name,
+                                resolved_target = ?target,
+                                "Windows default capture endpoint changed; hot-following new microphone"
+                            );
+                            needs_reconnect = true;
+                            reconnect_delay_ms = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3) Self-healing reconnect if audio callbacks stall.
+            let stalled_ms = now_ms().saturating_sub(last_callback_ms.load(Ordering::Relaxed));
+            if stalled_ms >= CPAL_STREAM_STALL_TIMEOUT_MS {
+                warn!(
+                    stalled_ms,
+                    "cpal capture delivered no audio callbacks; triggering self-healing reconnect"
+                );
+                needs_reconnect = true;
+                break;
             }
         }
 
@@ -1338,10 +1654,13 @@ fn open_and_run_cpal_capture(
             break;
         }
 
-        // Brief interruptible pause before rebuilding the audio input stream.
-        match stop_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        // Brief interruptible pause before rebuilding after stream error/stall (0ms on planned switch).
+        if reconnect_delay_ms > 0 {
+            match ctrl_rx.recv_timeout(Duration::from_millis(reconnect_delay_ms)) {
+                Ok(CaptureControl::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(CaptureControl::DevicePreferenceChanged)
+                | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 

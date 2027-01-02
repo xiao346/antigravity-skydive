@@ -21,6 +21,49 @@ pub const PLAYBACK_PCM_SAMPLE_RATE: u32 = 24_000;
 /// 20ms frame size at 16kHz mono (50 frames per second -> 50Hz amplitude & VAD cadence).
 pub const FRAME_SAMPLES_16K_20MS: usize = 320;
 
+/// Ultra-conservative minimum 20ms frame RMS required to consider captured PCM audible
+/// (well below soft/far-field human voices at `0.005..0.008` RMS).
+pub(crate) const AUDIBLE_MIN_FRAME_RMS: f32 = 0.0015;
+
+/// Ultra-conservative minimum peak absolute PCM16 sample magnitude (`~-56.7 dBFS`) required
+/// to consider captured PCM audible when RMS is below [`AUDIBLE_MIN_FRAME_RMS`].
+pub(crate) const AUDIBLE_MIN_PEAK_ABS: u16 = 48;
+
+/// Computes `(max_20ms_frame_rms, max_abs_sample)` over interleaved PCM16 samples.
+///
+/// Uses `unsigned_abs()` so `i16::MIN` never overflows.
+pub(crate) fn pcm16_signal_peaks(samples: &[i16], sample_rate: u32, channels: u16) -> (f32, u16) {
+    if samples.is_empty() {
+        return (0.0, 0);
+    }
+    let frame_samples = ((sample_rate.max(1) as usize * 20) / 1000)
+        .max(1)
+        .saturating_mul(channels.max(1) as usize);
+    let mut max_frame_rms = 0.0f32;
+    let mut max_abs = 0u16;
+    for chunk in samples.chunks(frame_samples) {
+        let rms = compute_rms_i16(chunk);
+        if rms > max_frame_rms {
+            max_frame_rms = rms;
+        }
+        for &s in chunk {
+            let a = s.unsigned_abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    (max_frame_rms, max_abs)
+}
+
+/// Returns `true` if `samples` contains any audible signal under ultra-conservative thresholds
+/// (`any 20ms frame RMS >= 0.0015` OR `max |sample| >= 48`).
+#[inline]
+pub(crate) fn pcm16_has_audible_signal(samples: &[i16], sample_rate: u32, channels: u16) -> bool {
+    let (max_frame_rms, max_abs) = pcm16_signal_peaks(samples, sample_rate, channels);
+    max_frame_rms >= AUDIBLE_MIN_FRAME_RMS || max_abs >= AUDIBLE_MIN_PEAK_ABS
+}
+
 /// Decoded PCM audio from a WAV container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedWav {
