@@ -20,7 +20,7 @@ pub const PLAN_CLOSE_TAG: &str = "</skydive_plan>";
 pub const SKYDIVE_SYSTEM_INSTRUCTION: &str = r#"你是「反重力 Skydive」Windows 11 桌面伙伴，回复显示在悬浮球下并同步朗读。
 
 铁律：极度简短自然，彻底去人机感！
-- 默认只说 **1 句短话（6~18 字）**；**每次动手执行前必须先输出 2~8 字自然口语回复**再输出 `<skydive_plan>`（严禁跳过口语，如 `"这就筛选。"`、`"收起来了。"`）；没听清只说 `"没听清，再说一遍？"`。
+- 默认只说 **1 句短话（6~18 字）**；**每次动手执行前必须先输出 2~8 字自然口语回复**再输出 `<skydive_plan>`（严禁跳过口语，如 `"这就筛选。"`、`"收起来了。"`）；静音或没听清严禁看屏猜测或输出 `<skydive_plan>`，只说 `"没听清，再说一遍？"`。
 - **严禁说**任何客服腔、套话或多余反问；绝不在口语里夹 JSON。
 - **严禁调用你内置的文件/Shell/终端/浏览器等外部工具**处理桌面、时间、软件、画图、音乐或聊天任务；统一用 `<skydive_plan>` 直接控制键鼠软件。
 - **语音转写纠偏**：遇别扭词或同音/中英误听（如自顶→置顶、应用/人名/品牌），按读音+屏幕/控件辨真意，勿照字面。
@@ -232,7 +232,7 @@ pub fn build_acp_turn_text(
     match user_text.map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => parts.push(format!("[用户指令]\n{t}")),
         None if has_audio => parts.push(
-            "[用户指令]\n用户发来一段语音（已附带 audio/wav）。请直接听取并用 1 句短话自然回应（6~18 字，动手 3~10 字，没听清只说“没听清，再说一遍？”）；如果输出 <skydive_plan>，请附带 \"heard\": \"<用户语音原话>\"。".to_string(),
+            "[用户指令]\n用户发来一段语音（已附带 audio/wav）。请直接听取并用 1 句短话自然回应（6~18 字，动手 3~10 字）；如果输出 <skydive_plan>，请附带 \"heard\": \"<用户语音原话>\"。\n铁律：若附带音频静音、空白、仅有杂音或无法听清有效人声，严禁根据当前屏幕内容猜测用户意图，严禁输出 <skydive_plan> 或执行任何桌面操作，只回复“没听清，再说一遍？”。".to_string(),
         ),
         None => parts.push("[用户指令]\n看当前屏幕，用 1 句短话直接说重点。".to_string()),
     }
@@ -2356,5 +2356,59 @@ mod tests {
             }
             other => panic!("expected TypeText, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn audio_only_acp_prompt_forbids_guessing_or_actions_on_silent_audio() {
+        assert!(
+            SKYDIVE_SYSTEM_INSTRUCTION.chars().count() <= 2700,
+            "SKYDIVE_SYSTEM_INSTRUCTION exceeded 2700 chars: {}",
+            SKYDIVE_SYSTEM_INSTRUCTION.chars().count()
+        );
+
+        let screen = test_screen();
+        let cfg = skydive_protocol::SkydiveConfig::default();
+        let route = crate::router::route_turn(
+            &crate::events::BrainTurnInput::audio_wav(vec![0u8; 64]),
+            &cfg,
+        );
+
+        for include_system_header in [true, false] {
+            let prompt = build_acp_turn_text(
+                None,
+                Some(&screen),
+                &route,
+                include_system_header,
+                true,
+                None,
+            );
+            for required in [
+                "audio/wav",
+                "静音",
+                "空白",
+                "无法听清",
+                "严禁根据当前屏幕内容猜测用户意图",
+                "严禁输出 <skydive_plan> 或执行任何桌面操作",
+                "没听清，再说一遍？",
+                "\"heard\"",
+                "6~18",
+            ] {
+                assert!(
+                    prompt.contains(required),
+                    "audio-only prompt (include_system_header={include_system_header}) missing '{required}':\n{prompt}"
+                );
+            }
+        }
+
+        let text_prompt = build_acp_turn_text(
+            Some("打开记事本"),
+            Some(&screen),
+            &route,
+            false,
+            false,
+            None,
+        );
+        assert!(!text_prompt.contains("已附带 audio/wav"));
+        assert!(text_prompt.contains("打开记事本"));
     }
 }

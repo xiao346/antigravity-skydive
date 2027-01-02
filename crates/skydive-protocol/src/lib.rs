@@ -624,6 +624,9 @@ pub struct SkydiveConfig {
     pub wake_word: String,
     #[serde(default = "default_wake_followup_secs")]
     pub wake_followup_secs: u32,
+    /// Optional preferred microphone device name (`None` = auto-follow Windows system default mic).
+    #[serde(default)]
+    pub preferred_input_device: Option<String>,
 }
 
 impl SkydiveConfig {
@@ -665,6 +668,7 @@ impl Default for SkydiveConfig {
             wake_word_enabled: default_true(),
             wake_word: default_wake_word(),
             wake_followup_secs: default_wake_followup_secs(),
+            preferred_input_device: None,
         }
     }
 }
@@ -693,6 +697,9 @@ pub struct RuntimeSnapshot {
     pub foreground_protection: Option<ForegroundProtectionNotice>,
     #[serde(default)]
     pub asr_engine: String,
+    /// Currently active OS microphone input device name opened by the voice capture engine.
+    #[serde(default)]
+    pub active_input_device: Option<String>,
 }
 
 /// Authenticated local IPC request from `skydive-mcp` thin proxy to the single Tauri engine.
@@ -913,6 +920,7 @@ mod tests {
         assert!(cfg.wake_word_enabled);
         assert_eq!(cfg.wake_word, "sky");
         assert_eq!(cfg.wake_followup_secs, 15);
+        assert_eq!(cfg.preferred_input_device, None);
     }
 
     #[test]
@@ -1109,6 +1117,7 @@ mod tests {
         assert!(cfg.wake_word_enabled);
         assert_eq!(cfg.wake_word, "sky");
         assert_eq!(cfg.wake_followup_secs, 15);
+        assert_eq!(cfg.preferred_input_device, None);
         assert_eq!(cfg.clamped_wake_followup_secs(), 15);
         assert_eq!(cfg.effective_wake_word(), "sky");
 
@@ -1148,6 +1157,7 @@ mod tests {
         assert_eq!(parsed.wake_window_remaining_secs, 0);
         assert_eq!(parsed.foreground_protection, None);
         assert_eq!(parsed.asr_engine, "");
+        assert_eq!(parsed.active_input_device, None);
 
         let updated = RuntimeSnapshot {
             mic_muted: true,
@@ -1160,6 +1170,7 @@ mod tests {
                 blocked_action: true,
             }),
             asr_engine: "sensevoice-small-int8".to_string(),
+            active_input_device: Some("HyperX Virtual Surround Sound".to_string()),
             ..parsed
         };
         let encoded = serde_json::to_string(&updated).unwrap();
@@ -1171,6 +1182,10 @@ mod tests {
         assert_eq!(decoded.wake_state, WakeState::Active);
         assert_eq!(decoded.wake_window_remaining_secs, 12);
         assert_eq!(decoded.asr_engine, "sensevoice-small-int8");
+        assert_eq!(
+            decoded.active_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
         assert_eq!(decoded.foreground_protection, updated.foreground_protection);
 
         // Verify blocked_action defaults to false when omitted in JSON
@@ -1224,5 +1239,68 @@ mod tests {
         assert_eq!(parsed.deepseek_api_key, "");
         assert_eq!(parsed.deepseek_model, "deepseek-flash");
         assert_eq!(parsed.deepseek_base_url, "");
+        assert_eq!(parsed.preferred_input_device, None);
+    }
+
+    #[test]
+    fn preferred_and_active_input_device_roundtrip_and_default_to_none() {
+        // 1. SkydiveConfig default (`None`) round-trips cleanly.
+        let default_cfg = SkydiveConfig::default();
+        assert_eq!(default_cfg.preferred_input_device, None);
+        let default_json = serde_json::to_string(&default_cfg).unwrap();
+        let decoded_default: SkydiveConfig = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded_default.preferred_input_device, None);
+
+        // 2. Explicit `Some("HyperX Virtual Surround Sound")` round-trips cleanly.
+        let custom_cfg = SkydiveConfig {
+            preferred_input_device: Some("HyperX Virtual Surround Sound".to_string()),
+            ..SkydiveConfig::default()
+        };
+        let custom_json = serde_json::to_string(&custom_cfg).unwrap();
+        assert!(custom_json.contains(r#""preferred_input_device":"HyperX Virtual Surround Sound""#));
+        let decoded_custom: SkydiveConfig = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(
+            decoded_custom.preferred_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
+
+        // 3. RuntimeSnapshot `active_input_device` round-trips both `None` and `Some(...)`.
+        let snap_none = RuntimeSnapshot {
+            state: AgentState::Idle,
+            mode: AgentMode::Act,
+            brain_provider: BrainProvider::AntigravityAcp,
+            subtitle: "就绪".to_string(),
+            capture_protected: false,
+            emergency_armed: true,
+            hook_active: true,
+            elevation: ElevationStatus {
+                foreground_title: "Desktop".to_string(),
+                foreground_elevated: false,
+                self_elevated: false,
+            },
+            pending_confirmation: None,
+            ipc_port: 49152,
+            mic_muted: false,
+            wake_state: WakeState::Off,
+            wake_window_remaining_secs: 0,
+            foreground_protection: None,
+            asr_engine: String::new(),
+            active_input_device: None,
+        };
+        let snap_none_json = serde_json::to_string(&snap_none).unwrap();
+        let decoded_snap_none: RuntimeSnapshot = serde_json::from_str(&snap_none_json).unwrap();
+        assert_eq!(decoded_snap_none.active_input_device, None);
+
+        let snap_some = RuntimeSnapshot {
+            active_input_device: Some("HyperX Virtual Surround Sound".to_string()),
+            ..snap_none
+        };
+        let snap_some_json = serde_json::to_string(&snap_some).unwrap();
+        assert!(snap_some_json.contains(r#""active_input_device":"HyperX Virtual Surround Sound""#));
+        let decoded_snap_some: RuntimeSnapshot = serde_json::from_str(&snap_some_json).unwrap();
+        assert_eq!(
+            decoded_snap_some.active_input_device.as_deref(),
+            Some("HyperX Virtual Surround Sound")
+        );
     }
 }
